@@ -36,6 +36,20 @@ pub(crate) fn body_for(plain: usize) -> Result<usize, StegoError> {
         .ok_or(StegoError::MessageLong)
 }
 
+/// The largest body whose record has at most `bits` bits.
+pub(crate) fn largest_body_bits(bits: usize) -> Option<usize> {
+    bodies()
+        .take_while(|&body| record_bits(body) <= bits)
+        .last()
+}
+
+/// The largest body whose whole record takes at most `bytes` bytes.
+pub(crate) fn largest_body_bytes(bytes: usize) -> Option<usize> {
+    bodies()
+        .take_while(|&body| record_bytes(body) <= bytes)
+        .last()
+}
+
 /// Bits of a record whose body has `body` bytes.
 pub(crate) const fn record_bits(body: usize) -> usize {
     (NONCE_BYTES + body + TAG_BYTES) * 8
@@ -53,9 +67,23 @@ pub(crate) fn associated(context: &[u8; KEY_BYTES], layer: u8, rule: u8, body: u
     aad
 }
 
-/// Encrypts `plain` into a record with a body of `body` bytes.
+/// Encrypts `plain` into a record with a body of `body` bytes; the padding is random.
 pub(crate) fn seal(
     plain_in: &[u8],
+    body: usize,
+    key: &[u8],
+    aad: &[u8],
+    random: &mut dyn Random,
+) -> Result<Plain, StegoError> {
+    seal_with(plain_in, &[], body, key, aad, random)
+}
+
+/// [`seal`] with `inner` at the start of the padding, right after the message, and random bytes
+/// after it: the nested mode puts a secret's own record there. Fails with
+/// [`StegoError::HiddenLong`] when `inner` does not fit the padding.
+pub(crate) fn seal_with(
+    plain_in: &[u8],
+    inner: &[u8],
     body: usize,
     key: &[u8],
     aad: &[u8],
@@ -65,11 +93,15 @@ pub(crate) fn seal(
     if LENGTH_BYTES + length > body {
         return Err(StegoError::MessageLong);
     }
-    let mut record = Plain::zeros(NONCE_BYTES + body + TAG_BYTES);
+    if LENGTH_BYTES + length + inner.len() > body {
+        return Err(StegoError::HiddenLong);
+    }
+    let mut record = Plain::zeros(NONCE_BYTES + body + TAG_BYTES)?;
     random.fill(&mut record[..NONCE_BYTES + body])?;
     let plain = &mut record[NONCE_BYTES..NONCE_BYTES + body];
     plain[..LENGTH_BYTES].copy_from_slice(&(length as u32).to_be_bytes());
     plain[LENGTH_BYTES..LENGTH_BYTES + length].copy_from_slice(plain_in);
+    plain[LENGTH_BYTES + length..LENGTH_BYTES + length + inner.len()].copy_from_slice(inner);
     let (head, rest) = record.split_at_mut(NONCE_BYTES);
     let nonce = XNonce::try_from(&head[..]).map_err(|_| StegoError::Crypto)?;
     let (plain, tag_out) = rest.split_at_mut(body);
@@ -83,10 +115,17 @@ pub(crate) fn seal(
 
 /// Decrypts a record; `None` when the key, the size class or the photo does not match.
 pub(crate) fn open(record: &[u8], key: &[u8], aad: &[u8]) -> Option<Plain> {
+    open_padded(record, key, aad).map(|(message, _)| message)
+}
+
+/// [`open`] that also gives the padding after the message, where the nested mode keeps its
+/// secret's record. Pages a strict job refuses give `None` too; the strict call answers with the
+/// refusal.
+pub(crate) fn open_padded(record: &[u8], key: &[u8], aad: &[u8]) -> Option<(Plain, Plain)> {
     let body = record.len().checked_sub(NONCE_BYTES + TAG_BYTES)?;
     let nonce = XNonce::try_from(&record[..NONCE_BYTES]).ok()?;
     let tag = Tag::try_from(&record[NONCE_BYTES + body..]).ok()?;
-    let mut plain = Plain::gathered(&[&record[NONCE_BYTES..NONCE_BYTES + body]]);
+    let mut plain = Plain::read_from(&[&record[NONCE_BYTES..NONCE_BYTES + body]]).ok()?;
     let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
     cipher
         .decrypt_inout_detached(&nonce, aad, plain.as_mut_slice().into(), &tag)
@@ -95,8 +134,17 @@ pub(crate) fn open(record: &[u8], key: &[u8], aad: &[u8]) -> Option<Plain> {
         plain.get(..LENGTH_BYTES)?.try_into().ok()?,
     ))
     .ok()?;
-    let message = plain.get(LENGTH_BYTES..LENGTH_BYTES.checked_add(length)?)?;
-    Some(Plain::gathered(&[message]))
+    let end = LENGTH_BYTES.checked_add(length)?;
+    let message = plain.get(LENGTH_BYTES..end)?;
+    Some((
+        Plain::read_from(&[message]).ok()?,
+        Plain::read_from(&[&plain[end..]]).ok()?,
+    ))
+}
+
+/// Bytes of a whole record whose body has `body` bytes.
+pub(crate) const fn record_bytes(body: usize) -> usize {
+    NONCE_BYTES + body + TAG_BYTES
 }
 
 /// Bits of `bytes`, most significant first, one per byte, as the coders take them. The bytes

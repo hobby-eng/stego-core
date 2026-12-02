@@ -15,6 +15,21 @@ disallowed-methods = [
   { path = "std::thread::Builder::spawn_scoped", reason = "the host sets how many threads a job may use; only the trellis's parallel_map starts them" },
   { path = "std::fs::read", reason = "the host reads files" },
   { path = "std::fs::write", reason = "the host writes files" },
+  # Every page for a secret comes from src/strict.rs, which a strict job checks (admitted).
+  { path = "secret_protection_core::Secret::zeroed", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::Secret::try_zeroed", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::Secret::with_capacity", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::Secret::try_with_capacity", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::Secret::locked", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::WorkArea::new", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::WorkArea::locked", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::SecretVec::with_capacity", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::SecretVec::try_with_capacity", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::SecretVec::locked", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::SecretVec::from_vec", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::SecretLine::with_capacity", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::ClosedSecret::with_capacity", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::ClosedSecret::locked", reason = "pages for a secret come from crate::strict" },
 ]
 disallowed-types = [
   { path = "std::fs::File", reason = "the host reads and writes files" },

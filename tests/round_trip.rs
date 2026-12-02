@@ -5,62 +5,15 @@
     reason = "the helpers fail the test on a broken fixture"
 )]
 
-use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+#[path = "support/photos.rs"]
+mod photos;
+
+use jpeg_encoder::SamplingFactor;
+use photos::{TestRandom, password, photo, styled};
 use stego_core::{
-    Addition, Content, Cover, Mode, Password, Place, Random, Reading, Secret, SetError, Settings,
+    Addition, Content, Cover, Mode, Password, Place, Reading, Secret, SetError, Settings,
     StegoError, WorkFactor, extend, fit, hide, reveal,
 };
-
-/// A deterministic source for tests only (SplitMix64).
-struct TestRandom(u64);
-
-impl Random for TestRandom {
-    fn fill(&mut self, bytes: &mut [u8]) -> Result<(), StegoError> {
-        for chunk in bytes.chunks_mut(8) {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
-        }
-        Ok(())
-    }
-}
-
-/// A textured colour photo: gradients plus noise, so that most blocks have AC coefficients.
-fn photo(width: u16, height: u16, seed: u64) -> Cover {
-    styled(width, height, seed, SamplingFactor::F_1_1, 0)
-}
-
-/// [`photo`] with chroma subsampling and restart markers.
-fn styled(width: u16, height: u16, seed: u64, sampling: SamplingFactor, restart: u16) -> Cover {
-    let mut noise = TestRandom(seed);
-    let mut pixels = vec![0_u8; usize::from(width) * usize::from(height) * 3];
-    noise.fill(&mut pixels).unwrap();
-    for (i, pixel) in pixels.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-        let x = (i % usize::from(width)) as u32;
-        let y = (i / usize::from(width)) as u32;
-        let base = ((x * 3 + y * 2) % 200) as u8;
-        for channel in pixel.iter_mut() {
-            *channel = base.saturating_add(*channel / 3);
-        }
-    }
-    let mut bytes = Vec::new();
-    let mut encoder = Encoder::new(&mut bytes, 90);
-    encoder.set_sampling_factor(sampling);
-    if restart > 0 {
-        encoder.set_restart_interval(restart);
-    }
-    encoder
-        .encode(&pixels, width, height, ColorType::Rgb)
-        .unwrap();
-    Cover::new(bytes).unwrap()
-}
-
-fn password(text: &str) -> Password {
-    Password::new(text).unwrap()
-}
 
 fn reread(files: &[Vec<u8>], pick: &[usize]) -> Vec<Cover> {
     pick.iter()
@@ -314,19 +267,28 @@ fn the_room_the_core_reports_is_the_room_writing_finds() {
         &mut TestRandom(18),
     )
     .unwrap();
-    let over = Content::text(&"z".repeat(room.maximum + 1)).unwrap();
-    let error = hide(
-        &[&cover],
-        &Settings::default(),
-        Secret {
-            content: &over,
-            password: &key,
-        },
-        None,
-        &mut TestRandom(19),
-    )
-    .unwrap_err();
-    assert_eq!(error, StegoError::MessageLong);
+    // The maximum the room promises is written too.
+    let most = Content::text(&"m".repeat(room.maximum)).unwrap();
+    let written = |content: &Content, seed| {
+        hide(
+            &[&cover],
+            &Settings::default(),
+            Secret {
+                content,
+                password: &key,
+            },
+            None,
+            &mut TestRandom(seed),
+        )
+    };
+    // Writing takes more than the room, so the record itself shows the room was kept.
+    let sites = cover.capacity(&Settings::default()).sites;
+    let result = written(&most, 20).unwrap();
+    let bits = result.report().files[0].secret.record_bits;
+    assert!(bits <= sites / 4, "{bits} bits over {sites} movable sites");
+    // Writing takes up to twice the promised room; well past that it refuses before any work.
+    let over = Content::text(&"z".repeat(3 * room.maximum)).unwrap();
+    assert_eq!(written(&over, 19).unwrap_err(), StegoError::MessageLong);
 }
 
 #[test]

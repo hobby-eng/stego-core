@@ -41,6 +41,10 @@ pub enum Layer {
     Decoy,
     /// The secret behind a decoy.
     Hidden,
+    /// The secret inside the padding of a nested decoy, which is a standard record.
+    Inner,
+    /// The secret of the separate mode, in its own part of the photo.
+    Separate,
 }
 
 impl Layer {
@@ -51,6 +55,8 @@ impl Layer {
             Self::Standard => "standard (ternary STC)",
             Self::Decoy => "binary STC (decoy mode)",
             Self::Hidden => "behind the decoy (wet paper on change directions)",
+            Self::Inner => "inside the decoy's padding (nested mode)",
+            Self::Separate => "ternary STC in its own part of the photo (separate mode)",
         }
     }
 
@@ -60,6 +66,8 @@ impl Layer {
             Self::Standard => 1,
             Self::Decoy => 2,
             Self::Hidden => 3,
+            Self::Inner => 4,
+            Self::Separate => 5,
         }
     }
 }
@@ -92,7 +100,8 @@ pub struct RecordReport {
 pub struct FileReport {
     /// The written photo.
     pub photo: PhotoInfo,
-    /// Sites the coder could use.
+    /// The rule's sites in the photo, those that never change included; [`crate::Capacity`]
+    /// counts only the sites a record may change.
     pub sites: usize,
     /// Coefficients changed by ±1.
     pub changes: usize,
@@ -131,8 +140,8 @@ pub struct HideReport {
 /// it they are used unlocked. The counts are the process's while the job ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Locking {
-    /// Every buffer that held a password, the message, a part of it or a key lay in locked pages,
-    /// the caller's own included.
+    /// Every buffer that held a password, the message, a part of it, a key, or a set's ciphertext
+    /// or shard lay in locked pages, the caller's own included.
     pub secrets: bool,
     /// The password stretch's work area did; at the default 128 MiB it is above the default limit.
     pub stretch: bool,

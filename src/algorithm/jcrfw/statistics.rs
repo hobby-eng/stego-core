@@ -5,6 +5,7 @@
 use crate::algorithm::jmipod::sampling::{BlockRect, Dct, Raster, SIDE, Selection, TILE_BLOCKS};
 use crate::algorithm::jmipod::statistics::global_noise;
 use crate::algorithm::model::{BLOCK, DctPlane};
+use crate::progress::{Meter, Stopped};
 
 /// Window side `p` of the variance estimator.
 const P: usize = 5;
@@ -75,10 +76,14 @@ impl Basis {
 }
 
 /// Variances of the selected positions and block correlations around their blocks.
-pub(crate) fn model(plane: &DctPlane, selection: &Selection<'_>) -> Model {
+pub(crate) fn model(
+    plane: &DctPlane,
+    selection: &Selection<'_>,
+    meter: &Meter<'_>,
+) -> Result<Model, Stopped> {
     let dct = Dct::new();
     let basis = Basis::new();
-    let noise = global_noise(plane, &dct);
+    let noise = global_noise(plane, &dct, meter)?;
     let blocks = plane.blocks_wide * plane.blocks_high;
     let mut out = Model {
         variance: vec![0.0; selection.len()],
@@ -88,30 +93,39 @@ pub(crate) fn model(plane: &DctPlane, selection: &Selection<'_>) -> Model {
     for y in (0..plane.blocks_high).step_by(TILE_BLOCKS) {
         for x in (0..plane.blocks_wide).step_by(TILE_BLOCKS) {
             let tile = BlockRect::tile(plane, x, y, TILE_BLOCKS);
-            tile_model(plane, selection, tile, (&dct, &basis, noise), &mut out);
+            meter.add(tile_model(
+                plane,
+                selection,
+                tile,
+                (&dct, &basis, noise),
+                &mut out,
+            ))?;
         }
     }
-    out
+    Ok(out)
 }
 
-/// One tile: decode the blocks around the position blocks, fit windows, write the model.
+/// One tile: decode the blocks around the position blocks, fit windows, write the model; returns
+/// the tile's positions.
 fn tile_model(
     plane: &DctPlane,
     selection: &Selection<'_>,
     tile: BlockRect,
     (dct, basis, noise): (&Dct, &Basis, f64),
     out: &mut Model,
-) {
+) -> u64 {
     let rect = tile.expanded(plane);
     // Modes needed per position block of the tile, indexed in `rect`.
     let mut modes = vec![0u64; rect.width * rect.height];
+    let mut count = 0;
     selection.visit(tile, plane.blocks_wide, |position, _| {
+        count += 1;
         let block = position / BLOCK;
         modes[rect.index(block % plane.blocks_wide, block / plane.blocks_wide)] |=
             1 << (position % BLOCK);
     });
     if modes.iter().all(|&m| m == 0) {
-        return;
+        return count;
     }
     // Blocks whose noise is needed: position blocks and their four neighbours.
     let mut noisy = vec![false; modes.len()];
@@ -146,6 +160,7 @@ fn tile_model(
         }
     }
     write_tile(plane, selection, tile, rect, (&modes, &fits, dct), out);
+    count
 }
 
 /// Pixel variances and noises of block `(bx, by)`, row-major. The row projections of the

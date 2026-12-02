@@ -26,7 +26,7 @@ pub enum ZeroRule {
 /// respected, and zeros treated by `rule`.
 pub fn permitted(
     plane: &DctPlane,
-    positions: &[usize],
+    positions: &[u32],
     rule: ZeroRule,
 ) -> Result<Vec<Permitted>, CostError> {
     plane.validate()?;
@@ -35,9 +35,9 @@ pub fn permitted(
         .map(|&position| {
             let value = *plane
                 .coefficients
-                .get(position)
+                .get(position as usize)
                 .ok_or(CostError::Permission)?;
-            Ok(one(position % BLOCK, value, rule))
+            Ok(one(position as usize % BLOCK, value, rule))
         })
         .collect()
 }

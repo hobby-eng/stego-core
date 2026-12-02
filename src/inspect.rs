@@ -1,7 +1,10 @@
 //! Everything a file shows about itself, for the details window: never refuses a file, and says
-//! whether the core can use it and why not.
+//! what it is, whether the core can use it and why not.
+
+mod format;
 
 use crate::{Cover, PhotoInfo, StegoError};
+pub use format::Format;
 
 /// Largest number of segments listed; a longer list is cut and marked.
 const SEGMENTS_MAX: usize = 4096;
@@ -61,8 +64,8 @@ pub struct Segment {
 pub struct Inspection {
     /// File size in bytes.
     pub file_bytes: usize,
-    /// Whether it starts like a JPEG file.
-    pub jpeg: bool,
+    /// What its first bytes say it is; the core takes JPEG only for now.
+    pub format: Format,
     /// The coding process.
     pub coding: Coding,
     /// `Ok` when the core can hide in it; otherwise why not.
@@ -80,7 +83,8 @@ pub struct Inspection {
 /// Inspects `bytes`. Cheap for any file; the full admission of a usable photo decodes it.
 #[must_use]
 pub fn inspect(bytes: &[u8]) -> Inspection {
-    let jpeg = bytes.starts_with(&[0xFF, 0xD8]);
+    let format = Format::of(bytes);
+    let jpeg = format == Format::Jpeg;
     let (segments, end, truncated) = if jpeg {
         walk(bytes)
     } else {
@@ -92,7 +96,7 @@ pub fn inspect(bytes: &[u8]) -> Inspection {
         .unwrap_or(Coding::Unknown);
     let (usable, photo) = if jpeg {
         match Cover::new(bytes.to_vec()) {
-            Ok(cover) => (Ok(()), Some(cover.info())),
+            Ok(cover) => (cover.writable(), Some(cover.info())),
             Err(error) => (Err(error), None),
         }
     } else {
@@ -100,7 +104,7 @@ pub fn inspect(bytes: &[u8]) -> Inspection {
     };
     Inspection {
         file_bytes: bytes.len(),
-        jpeg,
+        format,
         coding,
         usable,
         photo,
@@ -245,11 +249,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_non_jpeg_file_is_described_not_refused() {
+    fn a_non_jpeg_file_is_named_not_refused() {
         let report = inspect(b"\x89PNG\r\n\x1a\n");
-        assert!(!report.jpeg);
+        assert_eq!(report.format, Format::Png);
         assert_eq!(report.coding, Coding::Unknown);
         assert_eq!(report.usable, Err(StegoError::Jpeg));
+        assert!(report.segments.is_empty());
     }
 
     #[test]
@@ -261,6 +266,7 @@ mod tests {
         file.extend_from_slice(&[0xFF, 0xC2, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
         file.extend_from_slice(&[0xFF, 0xD9, 1, 2, 3]);
         let report = inspect(&file);
+        assert_eq!(report.format, Format::Jpeg);
         assert_eq!(report.coding, Coding::Progressive);
         assert_eq!(report.segments[1].label, "Exif");
         assert_eq!(report.segments[2].label, "hi");

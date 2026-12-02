@@ -39,51 +39,67 @@ pub(crate) fn spread(
         .ok_or(StegoError::Carriers)?;
     let mut set = [0; SET_BYTES];
     random.fill(&mut set)?;
-    let encoded = content.encoded();
+    let encoded = content.encoded()?;
     let (scheme, payloads) = match needed {
         Some(needed) => (
             THRESHOLD,
             threshold::split(&encoded, needed, weights.len(), &set, random)?,
         ),
-        None => (SPLIT, slices(&encoded, weights)),
+        None => (SPLIT, slices(&encoded, weights)?),
     };
-    Ok((0_u16..)
+    (0_u16..)
         .zip(payloads)
         .map(|(index, payload)| part(&set, scheme, (index, count), &payload))
-        .collect())
+        .collect()
 }
 
 /// A part as a record holds it: the set, the scheme, the part's number and the count, then its
 /// payload.
-fn part(set: &[u8; SET_BYTES], scheme: u8, (index, count): (u16, u16), payload: &[u8]) -> Plain {
+fn part(
+    set: &[u8; SET_BYTES],
+    scheme: u8,
+    (index, count): (u16, u16),
+    payload: &[u8],
+) -> Result<Plain, StegoError> {
     let (index, count) = (index.to_be_bytes(), count.to_be_bytes());
     Plain::gathered(&[set, &[scheme], &index, &count, payload])
 }
 
-fn slices(encoded: &[u8], weights: &[usize]) -> Vec<Plain> {
-    let total: u128 = weights.iter().map(|&w| w as u128).sum::<u128>().max(1);
+fn slices(encoded: &[u8], weights: &[usize]) -> Result<Vec<Plain>, StegoError> {
     let mut start = 0;
-    let mut cumulative: u128 = 0;
-    weights
-        .iter()
-        .enumerate()
-        .map(|(index, &weight)| {
-            cumulative += weight as u128;
-            let end = if index + 1 == weights.len() {
-                encoded.len()
-            } else {
-                // At most `encoded.len()`: cumulative <= total.
-                (encoded.len() as u128 * cumulative / total) as usize
-            };
-            let slice = Plain::gathered(&[&encoded[start..end]]);
-            start = end;
+    slice_lengths(encoded.len(), weights)
+        .map(|length| {
+            let slice = Plain::gathered(&[&encoded[start..start + length]]);
+            start += length;
             slice
         })
         .collect()
 }
 
+/// The slice lengths of a message of `length` bytes over photos of `weights`: in proportion to
+/// the weights, the last photo taking what is left. Writing cuts by them, and the room counts by
+/// them.
+pub(crate) fn slice_lengths(length: usize, weights: &[usize]) -> impl Iterator<Item = usize> {
+    let total: u128 = weights.iter().map(|&w| w as u128).sum::<u128>().max(1);
+    let mut start = 0;
+    let mut cumulative: u128 = 0;
+    let last = weights.len().saturating_sub(1);
+    weights.iter().enumerate().map(move |(index, &weight)| {
+        cumulative += weight as u128;
+        let end = if index == last {
+            length
+        } else {
+            (length as u128 * cumulative / total) as usize
+        };
+        let slice = end - start;
+        start = end;
+        slice
+    })
+}
+
 impl Part {
-    /// Reads a part's header; `None` for a record that holds none.
+    /// Reads a part's header; `None` for a record that holds none, or for pages a strict job
+    /// refuses, which the strict call answers with.
     pub(crate) fn parse(plain: &[u8]) -> Option<Self> {
         let header = plain.get(..PART_HEADER)?;
         let set: [u8; SET_BYTES] = header[..SET_BYTES].try_into().ok()?;
@@ -96,12 +112,15 @@ impl Part {
             THRESHOLD => threshold::THRESHOLD_MAX,
             _ => return None,
         };
-        (index < count && usize::from(count) <= most).then(|| Self {
+        if index >= count || usize::from(count) > most {
+            return None;
+        }
+        Some(Self {
             set,
             scheme,
             index,
             count,
-            payload: Plain::gathered(&[&plain[PART_HEADER..]]),
+            payload: Plain::read_from(&[&plain[PART_HEADER..]]).ok()?,
             source: 0,
         })
     }
@@ -166,18 +185,29 @@ pub(crate) fn assemble(parts: Vec<Part>) -> Option<Assembled> {
         (std::cmp::Reverse(distinct(set)), first_photo)
     });
     let others = sets.len().saturating_sub(1);
-    let mut answer = None;
-    for set in sets {
+    pick(sets.into_iter().map(|set| {
         let sources = set.iter().map(|p| p.source).collect();
-        let assembled = Assembled {
+        Assembled {
             outcome: join(set),
             sources,
             others,
-        };
+        }
+    }))
+}
+
+/// The first complete set, joined in turn; without one, the first set refused memory, which may
+/// have been the whole one; else the first set.
+fn pick(sets: impl Iterator<Item = Assembled>) -> Option<Assembled> {
+    let mut answer: Option<Assembled> = None;
+    for assembled in sets {
         if matches!(assembled.outcome, Assembly::Complete(_)) {
             return Some(assembled);
         }
-        if answer.is_none() {
+        let memory = |outcome: &Assembly| matches!(outcome, Assembly::Memory);
+        if answer
+            .as_ref()
+            .is_none_or(|kept| memory(&assembled.outcome) && !memory(&kept.outcome))
+        {
             answer = Some(assembled);
         }
     }
@@ -305,7 +335,7 @@ fn message(set: &Checked) -> Result<Plain, Flawed> {
     }
     if first.scheme != THRESHOLD {
         let payloads: Vec<&[u8]> = set.parts.iter().map(|part| &*part.payload).collect();
-        return Ok(Plain::gathered(&payloads));
+        return Plain::gathered(&payloads).map_err(|_| Flawed::Memory);
     }
     match threshold::join(&set.payloads(), &first.set) {
         threshold::Joined::Message(encoded) => Ok(encoded),
@@ -386,7 +416,7 @@ impl Quorum {
             .map(|p| (usize::from(p.index), p.payload.as_slice()))
             .collect();
         let payload = threshold::issue(&payloads, usize::from(index))?;
-        Ok(part(&self.set, THRESHOLD, (index, count), &payload))
+        part(&self.set, THRESHOLD, (index, count), &payload).map_err(|_| threshold::Refused::Memory)
     }
 }
 
@@ -429,6 +459,38 @@ mod tests {
     /// The outcome alone, for the tests that give one set.
     fn outcome(parts: Vec<Part>) -> Option<Assembly> {
         assemble(parts).map(|assembled| assembled.outcome)
+    }
+
+    #[test]
+    fn a_set_refused_memory_is_the_answer_unless_another_set_is_complete() {
+        let set = |outcome| Assembled {
+            outcome,
+            sources: Vec::new(),
+            others: 1,
+        };
+        let short = || Assembly::Incomplete {
+            found: 1,
+            needed: 2,
+        };
+        let picked = |sets: Vec<Assembled>| pick(sets.into_iter()).map(|a| a.outcome);
+        assert!(matches!(
+            picked(vec![set(short()), set(Assembly::Memory)]),
+            Some(Assembly::Memory)
+        ));
+        assert!(matches!(
+            picked(vec![set(Assembly::Memory), set(Assembly::Conflict)]),
+            Some(Assembly::Memory)
+        ));
+        assert!(matches!(
+            picked(vec![set(short()), set(Assembly::Conflict)]),
+            Some(Assembly::Incomplete { .. })
+        ));
+        let whole = Assembly::Complete(Content::text("whole").unwrap());
+        assert!(matches!(
+            picked(vec![set(Assembly::Memory), set(whole)]),
+            Some(Assembly::Complete(_))
+        ));
+        assert!(picked(Vec::new()).is_none());
     }
 
     /// `parts` as read from the photos at `places`.

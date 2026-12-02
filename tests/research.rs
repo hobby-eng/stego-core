@@ -1,0 +1,143 @@
+//! The measurements' entry points (feature `research`): every mode writes a real file at the
+//! planned rate that reads back with the real reader, and the statistics agree with the file.
+
+#![cfg(feature = "research")]
+#![allow(
+    clippy::unwrap_used,
+    reason = "the helpers fail the test on a broken fixture"
+)]
+
+#[path = "support/photos.rs"]
+mod photos;
+
+use photos::photo;
+use stego_core::research::{Plan, selection_channel, write};
+use stego_core::{Cover, Mode, Settings, SiteRule, Tuning};
+
+fn plan(mode: Mode, rule: SiteRule, rate: f64, share: f64) -> Plan {
+    Plan {
+        settings: Settings {
+            mode,
+            site_rule: rule,
+            tuning: Tuning::parse("loop=2").unwrap(),
+            ..Settings::default()
+        },
+        rate,
+        share,
+        seed: 11,
+    }
+}
+
+#[test]
+fn every_mode_writes_a_file_that_reads_back_at_no_less_than_its_rate() {
+    let cover = photo(480, 352, 21);
+    for (mode, share) in [
+        (Mode::Standard, 0.0),
+        (Mode::Decoy, 0.0),
+        (Mode::Decoy, 0.1),
+        (Mode::Nested, 0.0),
+        (Mode::Nested, 0.25),
+        (Mode::Separate, 0.0),
+        (Mode::Separate, 0.25),
+    ] {
+        let plan = plan(mode, SiteRule::Grow1, 0.1, share);
+        let measured = write(&cover, &plan).unwrap();
+        assert!(measured.read_back, "{mode:?} {share}");
+        let bits: usize = measured.records.iter().map(|r| r.bits).sum();
+        assert!(
+            bits as f64 >= 0.1 * measured.nonzero_ac as f64 * 0.99,
+            "{mode:?}"
+        );
+        // The change list is the difference of the files, and the records counted the same.
+        let counted: usize = measured.records.iter().map(|r| r.changes).sum();
+        assert_eq!(measured.changes.len(), counted, "{mode:?}");
+        let new = Cover::new(measured.file.clone()).unwrap();
+        assert_eq!(new.info().width, cover.info().width);
+    }
+}
+
+#[test]
+fn the_same_plan_makes_the_same_file() {
+    let cover = photo(320, 240, 22);
+    let plan = plan(Mode::Standard, SiteRule::Shrink1, 0.05, 0.0);
+    assert_eq!(
+        write(&cover, &plan).unwrap().file,
+        write(&cover, &plan).unwrap().file
+    );
+    let other = Plan { seed: 12, ..plan };
+    assert_ne!(
+        write(&cover, &plan).unwrap().file,
+        write(&cover, &other).unwrap().file
+    );
+}
+
+#[test]
+fn the_selection_channel_covers_the_full_blocks_and_expects_the_record_s_changes() {
+    let cover = photo(320, 240, 23);
+    let settings = Settings {
+        site_rule: SiteRule::Full,
+        ..Settings::default()
+    };
+    let beta = selection_channel(&cover, &settings, 0.05).unwrap();
+    assert_eq!(beta.len(), (320 / 8) * (240 / 8) * 64);
+    assert!(beta.iter().all(|&p| (0.0..=1.0).contains(&p)));
+    let expected: f64 = beta.iter().map(|&p| f64::from(p)).sum();
+    let measured = write(
+        &cover,
+        &Plan {
+            settings,
+            rate: 0.05,
+            share: 0.0,
+            seed: 3,
+        },
+    )
+    .unwrap();
+    let simulated = measured.records[0].expected_changes;
+    assert!(
+        (expected - simulated).abs() < 0.2 * simulated,
+        "{expected} vs {simulated}"
+    );
+}
+
+#[test]
+fn the_separate_mode_keeps_each_block_s_share_of_ones_over_both_records() {
+    use stego_core::research::coefficients;
+    let cover = photo(640, 480, 24);
+    let before = coefficients(&cover);
+    for rule in [SiteRule::Shrink1, SiteRule::Ones10] {
+        let measured = write(&cover, &plan(Mode::Separate, rule, 0.05, 0.2)).unwrap();
+        assert!(measured.read_back, "{rule:?}");
+        let after = coefficients(&Cover::new(measured.file.clone()).unwrap());
+        for (block, (old, new)) in before.chunks(64).zip(after.chunks(64)).enumerate() {
+            let ones = old[1..].iter().filter(|q| q.abs() == 1).count();
+            let moved = (1..64)
+                .filter(|&i| old[i].abs() == 1 && new[i] != old[i])
+                .count();
+            let to_zero = (1..64)
+                .filter(|&i| old[i].abs() == 1 && new[i] == 0)
+                .count();
+            assert!(
+                new[1..]
+                    .iter()
+                    .zip(&old[1..])
+                    .all(|(n, o)| *o != 0 || *n == 0),
+                "{rule:?} {block}"
+            );
+            match rule {
+                SiteRule::Shrink1 => assert!(to_zero <= 1, "{block}: {to_zero}"),
+                _ => assert!(moved <= ones / 10, "{block}: {moved} of {ones}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn no_selection_map_is_given_for_a_rate_the_writer_refuses() {
+    let cover = photo(320, 240, 25);
+    // Under frozen1 only coefficients of magnitude 2 and more move: half a bit per non-zero
+    // coefficient is past what they carry.
+    assert_eq!(
+        selection_channel(&cover, &Settings::default(), 0.5).err(),
+        Some(stego_core::StegoError::MessageLong)
+    );
+}

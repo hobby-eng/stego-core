@@ -4,21 +4,51 @@ use crate::StegoError;
 use crate::algorithm::model::DctPlane;
 use crate::coding::{HIDDEN_CAP, HIDDEN_MARGIN};
 use crate::content::CONTENT_HEADER;
-use crate::jpeg::{COEFFICIENTS, Jpeg};
+use crate::hide::{decoy_body, largest_inner_part, largest_outer_part, slot_of};
+use crate::jpeg::{COEFFICIENTS, Jpeg, Tail, Trailer};
 use crate::keys::KEY_BYTES;
 use crate::mode::{Mode, Settings};
 use crate::parts::PART_HEADER;
-use crate::record::{LENGTH_BYTES, bodies, record_bits};
+use crate::record::{LENGTH_BYTES, largest_body_bits, record_bits};
 use crate::sites::Sites;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
-/// Most message bits per site a record may use: above it the trellis codes stop finding cheap
-/// solutions.
+/// Most record bits per site that may move that writing takes: above it a record is refused
+/// before any work. The trellis may still fail below it on a photo that carries less.
 pub(crate) const MAX_BITS_PER_SITE: f64 = 0.5;
-/// The rate the simple view recommends, in bits per non-zero AC coefficient. Provisional: the
-/// detectability measurements replace it with the largest rate that trained detectors cannot
-/// tell from clean photos.
-pub const RECOMMENDED_BPNZAC: f64 = 0.05;
+/// Record bits per site that may move that the room of a photo promises. On a 12-megapixel phone
+/// photo under `frozen1` the trellis, with the record split in half between its two layers, placed
+/// 0.31 bits per such site and failed from 0.35; a quarter keeps a margin.
+pub(crate) const ROOM_BITS_PER_SITE: f64 = 0.25;
+
+/// Most record bits `sites` sites carry at [`MAX_BITS_PER_SITE`].
+pub(crate) fn most_bits(sites: usize) -> usize {
+    (sites as f64 * MAX_BITS_PER_SITE) as usize
+}
+
+/// The record bits `movable` sites promise in a photo's room, at [`ROOM_BITS_PER_SITE`].
+pub(crate) fn room_bits(movable: usize) -> usize {
+    (movable as f64 * ROOM_BITS_PER_SITE) as usize
+}
+
+/// Fewest movable sites whose room holds `bits` record bits.
+pub(crate) fn sites_for_room(bits: usize) -> usize {
+    (bits as f64 / ROOM_BITS_PER_SITE).ceil() as usize
+}
+
+/// Record bits at `rate` per non-zero AC coefficient, within `maximum`.
+pub(crate) fn recommended_bits(nonzero_ac: usize, rate: f64, maximum: usize) -> usize {
+    ((nonzero_ac as f64 * rate) as usize).min(maximum)
+}
+
+/// Bits a hidden record may use behind a decoy record of `decoy_bits` bits: a share of its
+/// changes' free directions, less the solver's margin, within the solver's cap.
+pub(crate) fn hidden_bits(decoy_bits: usize) -> usize {
+    ((decoy_bits as f64 * HIDDEN_SHARE) as usize)
+        .saturating_sub(HIDDEN_MARGIN)
+        .min(HIDDEN_CAP)
+}
 /// The share of a decoy's bits the hidden record can expect to use: binary STC changes about
 /// one site in nine bits at low rates, and about half of the changed sites can move both ways.
 pub(crate) const HIDDEN_SHARE: f64 = 0.05;
@@ -51,6 +81,39 @@ pub struct PhotoInfo {
     pub nonzero_ac: usize,
     /// File size in bytes.
     pub file_bytes: usize,
+    /// Images and data blocks the file holds besides the main one, kept byte for byte when it is
+    /// written: MPF previews and gain maps, previews and blocks the EXIF block points at (OM
+    /// System's focus block, Sony's hidden block).
+    pub extra_images: usize,
+    /// What the file holds after its last image, kept byte for byte when it is written.
+    pub after_image: AfterImage,
+    /// The camera leaves bytes of its memory in its files: pieces of the photos it took before,
+    /// at their own places. The photo it takes next holds pieces of this one in the same way,
+    /// so whoever has the original or the photos taken just before or after can tell a written
+    /// file was changed; a host says so before writing.
+    pub camera_memory: bool,
+}
+
+/// What a photo holds after its last image. Anything else there is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterImage {
+    /// Nothing.
+    Nothing,
+    /// Zeros, as some cameras leave.
+    Zeros,
+    /// The rest of the last 512-byte sector of a camera that writes whole sectors, after its
+    /// aligned preview: the camera's memory, so the photo is written only when it is blank.
+    SectorRest,
+    /// Samsung's SEF records of capture details.
+    SamsungRecords,
+    /// Photo Mechanic's soft edits: crop, rotation, rating.
+    PhotoMechanic,
+    /// The Pixel camera's debug records.
+    PixelDebug,
+    /// Huawei's camera trace.
+    HuaweiTrace,
+    /// The rest of a OnePlus camera's output buffer.
+    OnePlusBuffer,
 }
 
 /// How much a photo holds in one mode.
@@ -58,27 +121,36 @@ pub struct PhotoInfo {
 pub struct Capacity {
     /// The mode it was computed for.
     pub mode: Mode,
-    /// Coefficients that may carry the record.
+    /// Coefficients the record may change under the rule; a site that never changes carries
+    /// nothing.
     pub sites: usize,
-    /// Largest message the coder can place, in bytes of text.
+    /// Largest message the room promises, in bytes of text: placed with a margin below where the
+    /// trellis stops; writing may take somewhat more.
     pub max_bytes: usize,
-    /// Largest message at the recommended rate, in bytes of text.
+    /// Largest message at the settings' planned rate, in bytes of text.
     pub recommended_bytes: usize,
-    /// In the decoy mode, the expected room for the secret behind a decoy of the recommended
-    /// size; the actual room is known only after writing.
+    /// In the decoy and nested modes, the expected room for the secret behind or inside a decoy
+    /// of the recommended size; [`crate::fit`] gives it for an actual decoy, and in the decoy
+    /// mode it is known only after writing.
     pub hidden_bytes: Option<usize>,
-    /// About how much memory hiding in this photo or reading it takes at the default work
-    /// factor, in bytes; add the memory of a higher work factor. Photos of a set are written one
-    /// after another, so a set needs its largest photo's figure. A host warns when the device
-    /// has less free memory; nothing refuses a large photo.
+    /// About how much memory hiding in this photo alone under these settings, or reading it with
+    /// any password, takes at the default work factor and with the settings' threads, in bytes;
+    /// add the memory of a higher work factor. A host warns when the device has less free memory.
     pub memory_bytes: u64,
+    /// The part of `memory_bytes` this photo keeps through the whole job of a set: its file and
+    /// coefficients, and the new file and its coefficients, which the check that reads a set back
+    /// decodes all at once. A set needs about the sum of its photos' `photo_bytes` and the largest
+    /// `memory_bytes - photo_bytes` among them.
+    pub photo_bytes: u64,
 }
 
-/// Roughly how much memory hiding in or reading this photo would take, from its header alone, so a
-/// host can warn before decoding it. An upper bound: about 0.8 GB for 12 MP and 2.9 GB for 48 MP.
-/// Fails with [`StegoError::Jpeg`] or [`StegoError::JpegProfile`] when the header is unreadable.
+/// Roughly how much memory hiding in or reading this photo could take under any settings, from its
+/// header alone, so that a host can warn before decoding it: every AC position counted as a site,
+/// with balancing rounds, in the separate mode. [`Capacity::memory_bytes`] gives the figure of the
+/// settings chosen. Fails with [`StegoError::Jpeg`] or [`StegoError::JpegProfile`] when the header
+/// is unreadable.
 pub fn memory_estimate(bytes: &[u8]) -> Result<u64, StegoError> {
-    crate::jpeg::estimate_file(bytes)
+    Ok(crate::memory::bound(crate::jpeg::sizes_of_file(bytes)?))
 }
 
 /// An admitted baseline JPEG photo.
@@ -89,9 +161,22 @@ pub struct Cover {
 }
 
 impl Cover {
-    /// Parses `bytes` and checks that the photo can be rewritten without any other change. Fails for a
-    /// photo this crate cannot use, or with [`StegoError::Memory`] when there is no memory to decode it.
+    /// Parses `bytes` and checks that the photo codes again to its own bytes; whether a message
+    /// can be written into it is [`Cover::writable`]. Fails for a photo this crate cannot use, or
+    /// with [`StegoError::Memory`] when there is no memory to decode it or, in the WebAssembly
+    /// build, for the most demanding job on it.
     pub fn new(bytes: Vec<u8>) -> Result<Self, StegoError> {
+        #[cfg(target_arch = "wasm32")]
+        if crate::memory::bound(crate::jpeg::sizes_of_file(&bytes)?) > crate::memory::BROWSER_MEMORY
+        {
+            return Err(StegoError::Memory);
+        }
+        Self::admit(bytes)
+    }
+
+    /// [`Cover::new`] without the browser's limit, for the new files of a job whose photos
+    /// passed it: a new file's length differs a little from its photo's.
+    pub(crate) fn admit(bytes: Vec<u8>) -> Result<Self, StegoError> {
         let jpeg = Jpeg::read(bytes)?;
         let context = context(&jpeg)?;
         let sha256 = Sha256::digest(jpeg.bytes()).into();
@@ -129,31 +214,97 @@ impl Cover {
             restart_interval: self.jpeg.restart_interval(),
             nonzero_ac: sites.nonzero_ac,
             file_bytes: self.jpeg.bytes().len(),
+            extra_images: self.jpeg.extra_images(),
+            camera_memory: self.jpeg.camera_memory(),
+            after_image: match self.jpeg.tail() {
+                Tail::None => AfterImage::Nothing,
+                Tail::Zeros => AfterImage::Zeros,
+                Tail::SectorRest => AfterImage::SectorRest,
+                Tail::Trailer(Trailer::Samsung) => AfterImage::SamsungRecords,
+                Tail::Trailer(Trailer::PhotoMechanic) => AfterImage::PhotoMechanic,
+                Tail::Trailer(Trailer::PixelDebug) => AfterImage::PixelDebug,
+                Tail::Trailer(Trailer::HuaweiTrace) => AfterImage::HuaweiTrace,
+                Tail::Trailer(Trailer::OnePlusBuffer) => AfterImage::OnePlusBuffer,
+            },
         }
     }
 
-    /// The room for a message under `settings`.
+    /// Whether a message can be written into this photo as far as its file goes: fails with
+    /// [`StegoError::Layout`] when the camera's layout after the image cannot be kept for a new
+    /// length of the image. Reading never needs it.
+    pub fn writable(&self) -> Result<(), StegoError> {
+        if self.jpeg.writable() {
+            Ok(())
+        } else {
+            Err(StegoError::Layout)
+        }
+    }
+
+    /// The room for a message under `settings`: none when writing would refuse the photo, for a
+    /// site rule that moves zeros its Huffman table cannot code, or for a layout after the image
+    /// that a change cannot keep ([`Cover::writable`]).
     #[must_use]
     pub fn capacity(&self, settings: &Settings) -> Capacity {
-        let sites = Sites::find(&self.jpeg, self.jpeg.luma(), settings.rule());
-        let n = sites.positions.len();
-        let max_bits = (n as f64 * MAX_BITS_PER_SITE) as usize;
-        let recommended_bits =
-            ((sites.nonzero_ac as f64 * RECOMMENDED_BPNZAC) as usize).min(max_bits);
-        let hidden_bytes = (settings.mode == Mode::Decoy).then(|| {
-            let bits = ((recommended_bits as f64 * HIDDEN_SHARE) as usize)
-                .saturating_sub(HIDDEN_MARGIN)
-                .min(HIDDEN_CAP);
-            text_bytes(bits)
-        });
+        let rule = settings.rule();
+        let sites = Sites::find(&self.jpeg, self.jpeg.luma(), rule);
+        let movable = if self.writable().is_ok() {
+            sites
+                .movable(&self.jpeg, self.jpeg.luma(), rule)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let max_bits = room_bits(movable);
+        let recommended = recommended_bits(sites.nonzero_ac, settings.rate.bits(), max_bits);
+        // A nested message fills at most three quarters of its body.
+        let room = |bits: usize| match settings.mode {
+            Mode::Nested => text_of(largest_outer_part(bits)),
+            Mode::Standard | Mode::Decoy | Mode::Separate => text_bytes(bits),
+        };
+        let hidden_bytes = match settings.mode {
+            // Behind a decoy padded to the recommended size.
+            Mode::Decoy => Some(text_bytes(
+                decoy_body(0, recommended).map_or(0, |body| hidden_bits(record_bits(body))),
+            )),
+            // The padding of a nested decoy of the recommended size.
+            Mode::Nested => Some(text_of(largest_inner_part(slot_of(largest_outer_part(
+                recommended,
+            ))))),
+            Mode::Standard | Mode::Separate => None,
+        };
+        let memory = self.job_memory(&sites, settings);
         Capacity {
             mode: settings.mode,
-            sites: n,
-            max_bytes: text_bytes(max_bits),
-            recommended_bytes: text_bytes(recommended_bits),
+            sites: movable,
+            max_bytes: room(max_bits),
+            recommended_bytes: room(recommended),
             hidden_bytes,
-            memory_bytes: self.jpeg.estimate(),
+            memory_bytes: memory.total,
+            photo_bytes: memory.photo,
         }
+    }
+
+    /// The memory of a job on this photo under `settings`, as [`Cover::capacity`] gives it.
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        allow(
+            dead_code,
+            reason = "a browser module checks a set's memory before a job"
+        )
+    )]
+    pub(crate) fn memory(&self, settings: &Settings) -> crate::memory::Memory {
+        let sites = Sites::find(&self.jpeg, self.jpeg.luma(), settings.rule());
+        self.job_memory(&sites, settings)
+    }
+
+    /// A writer's lists cover every site of the rule, movable or not.
+    fn job_memory(&self, sites: &Sites, settings: &Settings) -> crate::memory::Memory {
+        crate::memory::job(
+            self.jpeg.sizes(),
+            sites.positions.len() as u64,
+            sites.nonzero_ac as u64,
+            settings,
+        )
     }
 
     pub(crate) const fn jpeg(&self) -> &Jpeg {
@@ -164,13 +315,17 @@ impl Cover {
         &self.context
     }
 
-    /// The luminance as the cost models take it.
-    pub(crate) fn plane(&self) -> Result<DctPlane, StegoError> {
+    /// `luma`, this photo's luminance or one with a record in it, as the cost models read it: in
+    /// place, with the photo's frame and tables.
+    pub(crate) fn plane_of<'a>(&self, luma: &'a [i16]) -> Result<DctPlane<'a>, StegoError> {
         let c = &self.jpeg.frame().components[0];
+        if luma.len() != self.jpeg.luma().len() {
+            return Err(StegoError::Coding);
+        }
         Ok(DctPlane {
             blocks_wide: c.stride,
             blocks_high: c.padded_rows,
-            coefficients: self.jpeg.luma().to_vec(),
+            coefficients: Cow::Borrowed(luma),
             quant: self.jpeg.quant(0)?,
         })
     }
@@ -178,12 +333,12 @@ impl Cover {
 
 /// Text bytes that fit into a record of at most `bits` bits.
 fn text_bytes(bits: usize) -> usize {
-    bodies()
-        .take_while(|&body| record_bits(body) <= bits)
-        .last()
-        .map_or(0, |body| {
-            body.saturating_sub(LENGTH_BYTES + PART_HEADER + CONTENT_HEADER)
-        })
+    largest_body_bits(bits).map_or(0, |body| text_of(body - LENGTH_BYTES))
+}
+
+/// Text bytes of a part of `part` bytes: what is left after its header and the content's.
+const fn text_of(part: usize) -> usize {
+    part.saturating_sub(PART_HEADER + CONTENT_HEADER)
 }
 
 /// The salt of every key: a hash of what no rule ever changes (the frame, the tables, the

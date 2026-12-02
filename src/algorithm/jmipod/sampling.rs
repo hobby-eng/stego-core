@@ -7,7 +7,7 @@ pub(crate) const TILE_BLOCKS: usize = 64;
 
 /// Validated positions with the permutation that sorts them.
 pub(crate) struct Selection<'a> {
-    positions: &'a [usize],
+    positions: &'a [u32],
     permitted: &'a [Permitted],
     /// Indexes into `positions` in ascending position order; `None` when already ascending.
     order: Option<Vec<u32>>,
@@ -19,7 +19,7 @@ pub(crate) struct Selection<'a> {
 impl<'a> Selection<'a> {
     pub(crate) fn new(
         plane: &DctPlane,
-        positions: &'a [usize],
+        positions: &'a [u32],
         permitted: &'a [Permitted],
     ) -> Result<Self, CostError> {
         // The shared validator currently leaves this last multiplication unchecked.
@@ -31,7 +31,9 @@ impl<'a> Selection<'a> {
             .ok_or(CostError::Shape)?;
         plane.validate()?;
         if positions.len() != permitted.len()
-            || positions.iter().any(|&p| p >= plane.coefficients.len())
+            || positions
+                .iter()
+                .any(|&p| p as usize >= plane.coefficients.len())
         {
             return Err(CostError::Permission);
         }
@@ -87,7 +89,7 @@ impl<'a> Selection<'a> {
         let mut high = self.len();
         while low < high {
             let middle = low + (high - low) / 2;
-            if self.positions[self.original(middle)] < position {
+            if (self.positions[self.original(middle)] as usize) < position {
                 low = middle + 1;
             } else {
                 high = middle;
@@ -101,7 +103,7 @@ impl<'a> Selection<'a> {
             return Some(position);
         }
         let rank = self.lower_bound(position);
-        (rank < self.len() && self.positions[self.original(rank)] == position)
+        (rank < self.len() && self.positions[self.original(rank)] as usize == position)
             .then(|| self.original(rank))
     }
     /// Permission of the position at `index` into `positions`.
@@ -120,7 +122,7 @@ impl<'a> Selection<'a> {
             for rank in self.lower_bound(start)..self.lower_bound(end) {
                 let index = self.original(rank);
                 if self.permitted[index] == Permitted::Both {
-                    f(self.positions[index], index);
+                    f(self.positions[index] as usize, index);
                 }
             }
         }

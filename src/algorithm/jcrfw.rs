@@ -13,6 +13,8 @@ use std::f64::consts::LN_2;
 use crate::algorithm::jmipod::probability::{self, Output, View};
 use crate::algorithm::jmipod::sampling::{Selection, Sum};
 use crate::algorithm::model::{BLOCK, CostError, CostModel, Costs, DctPlane, Permitted};
+use crate::algorithm::stc::STOP_CHECK;
+use crate::progress::{Meter, Stopped};
 
 /// Updates of the coupled solve at most, the exact one included.
 const MAX_ITERATIONS: usize = 60;
@@ -123,17 +125,45 @@ impl JCrfw {
     pub fn change_probabilities(
         &self,
         plane: &DctPlane,
-        positions: &[usize],
+        positions: &[u32],
         permitted: &[Permitted],
         payload_bits: f64,
+    ) -> Result<Solution, CostError> {
+        self.change_probabilities_by(plane, positions, permitted, payload_bits, &Meter::idle())
+    }
+
+    /// [`JCrfw::change_probabilities`], counting the positions of the statistics pass on `meter`
+    /// and asking it before each update whether to stop.
+    fn change_probabilities_by(
+        &self,
+        plane: &DctPlane,
+        positions: &[u32],
+        permitted: &[Permitted],
+        payload_bits: f64,
+        meter: &Meter<'_>,
     ) -> Result<Solution, CostError> {
         let selection = Selection::new(plane, positions, permitted)?;
         probability::validate_payload(selection.capacity(), payload_bits)?;
         if payload_bits == 0.0 {
             return Ok(zero_payload(permitted));
         }
-        let coupling = Coupling::new(self, plane, positions, &selection);
-        coupling.solve(payload_bits, self.iterations)
+        let coupling = Coupling::new(self, plane, positions, &selection, meter)?;
+        coupling.solve(payload_bits, self.iterations, meter)
+    }
+
+    /// [`CostModel::costs`] with [`JCrfw::change_probabilities_by`]'s `meter`.
+    pub(crate) fn costs_by(
+        &self,
+        plane: &DctPlane,
+        positions: &[u32],
+        permitted: &[Permitted],
+        payload_bits: f64,
+        meter: &Meter<'_>,
+    ) -> Result<Costs, CostError> {
+        let price = self
+            .change_probabilities_by(plane, positions, permitted, payload_bits, meter)?
+            .rho;
+        Costs::shared(price, permitted.to_vec()).ok_or(CostError::Permission)
     }
 }
 
@@ -141,15 +171,11 @@ impl CostModel for JCrfw {
     fn costs(
         &self,
         plane: &DctPlane,
-        positions: &[usize],
+        positions: &[u32],
         permitted: &[Permitted],
         payload_bits: f64,
     ) -> Result<Costs, CostError> {
-        let plus = self
-            .change_probabilities(plane, positions, permitted, payload_bits)?
-            .rho;
-        let minus = plus.clone();
-        Ok(Costs { plus, minus })
+        self.costs_by(plane, positions, permitted, payload_bits, &Meter::idle())
     }
 }
 
@@ -196,8 +222,8 @@ fn ternary_bits(beta: f64, rho: f64) -> f64 {
 
 /// Everything the effective Fisher information of a position needs.
 struct Coupling<'a> {
-    plane: &'a DctPlane,
-    positions: &'a [usize],
+    plane: &'a DctPlane<'a>,
+    positions: &'a [u32],
     selection: &'a Selection<'a>,
     /// Variance in quantization steps per position.
     variance: Vec<f64>,
@@ -228,16 +254,17 @@ struct Diagnostics {
 impl<'a> Coupling<'a> {
     fn new(
         model: &JCrfw,
-        plane: &'a DctPlane,
-        positions: &'a [usize],
+        plane: &'a DctPlane<'a>,
+        positions: &'a [u32],
         selection: &'a Selection<'a>,
-    ) -> Self {
-        let statistics = statistics::model(plane, selection);
+        meter: &Meter<'_>,
+    ) -> Result<Self, Stopped> {
+        let statistics = statistics::model(plane, selection, meter)?;
         let (wide, high) = (plane.blocks_wide, plane.blocks_high);
         let mut needed = vec![false; wide * high];
         for (index, &position) in positions.iter().enumerate() {
             if selection.permission(index) == Permitted::Both {
-                let block = position / BLOCK;
+                let block = position as usize / BLOCK;
                 needed[block] = true;
                 for (nx, ny) in statistics::cross(block % wide, block / wide, plane)
                     .into_iter()
@@ -279,7 +306,7 @@ impl<'a> Coupling<'a> {
                 blocks[block].down = q;
             }
         }
-        Self {
+        Ok(Self {
             plane,
             positions,
             selection,
@@ -287,14 +314,14 @@ impl<'a> Coupling<'a> {
             blocks,
             mode_weight,
             ln_mode_weight: mode_weight.map(f64::ln),
-        }
+        })
     }
 
     /// The two parts of `FI_i β_i / w_u` at position `index`: the uncoupled factor
     /// `A_i = w_b/σ⁴ + Σ w_ij/(σ⁴(1−ϱ²)²)` and the coupled sum `Σ_j c_ij x_j` with
     /// `c_ij = w_ij ϱ²/(σ_i²σ_j²(1−ϱ²)²)` and `x_j = β_j`, or 1 when `first`.
     fn terms(&self, index: usize, beta: &[f64], first: bool) -> (f64, f64) {
-        let position = self.positions[index];
+        let position = self.positions[index] as usize;
         let (block, mode) = (position / BLOCK, position % BLOCK);
         let wide = self.plane.blocks_wide;
         let (bx, by) = (block % wide, block / wide);
@@ -326,7 +353,7 @@ impl<'a> Coupling<'a> {
     /// `ln FI` of position `index` with the ratios `β_j/β_i` of `beta` (1 when `first`).
     fn ln_information(&self, index: usize, beta: &[f64], first: bool) -> f64 {
         let (uncoupled, coupled) = self.terms(index, beta, first);
-        let scale = self.ln_mode_weight[self.positions[index] % BLOCK];
+        let scale = self.ln_mode_weight[self.positions[index] as usize % BLOCK];
         if first {
             scale + (uncoupled + coupled).ln()
         } else {
@@ -335,15 +362,26 @@ impl<'a> Coupling<'a> {
         }
     }
 
-    /// Recomputes `ln FI` of every permitted position from `β` (ratio 1 when `first`).
-    fn refresh(&self, beta: &[f64], first: bool, ln_fi: &mut [f64]) {
+    /// Recomputes `ln FI` of every permitted position from `β` (ratio 1 when `first`), asking
+    /// `meter` every so many positions whether to stop.
+    fn refresh(
+        &self,
+        beta: &[f64],
+        first: bool,
+        ln_fi: &mut [f64],
+        meter: &Meter<'_>,
+    ) -> Result<(), Stopped> {
         for (index, value) in ln_fi.iter_mut().enumerate() {
+            if index % STOP_CHECK == 0 {
+                meter.check()?;
+            }
             *value = if self.selection.permission(index) == Permitted::Both {
                 self.ln_information(index, beta, first)
             } else {
                 f64::NEG_INFINITY
             };
         }
+        Ok(())
     }
 
     fn view<'v>(&'v self, ln_fi: &'v [f64]) -> View<'v> {
@@ -355,14 +393,20 @@ impl<'a> Coupling<'a> {
 
     /// The coupled updates. All but the last use only the entropy table and stop once the map moves by
     /// less than `CONVERGED` (or after `fixed − 1` updates); the last one is exact.
-    fn solve(&self, payload: f64, fixed: Option<usize>) -> Result<Solution, CostError> {
+    fn solve(
+        &self,
+        payload: f64,
+        fixed: Option<usize>,
+        meter: &Meter<'_>,
+    ) -> Result<Solution, CostError> {
         let n = self.positions.len();
         let mut ln_fi = vec![f64::NEG_INFINITY; n];
         let mut beta = vec![0.0; n];
         let table_limit = fixed.map_or(MAX_ITERATIONS, |count| count.max(1)) - 1;
         let (mut updates, mut converged) = (0, false);
         while updates < table_limit {
-            self.refresh(&beta, updates == 0, &mut ln_fi);
+            meter.check()?;
+            self.refresh(&beta, updates == 0, &mut ln_fi, meter)?;
             let view = self.view(&ln_fi);
             let ln_lambda = probability::table_lambda(view, payload)?;
             let (moved, total) = probability::table_beta(view, ln_lambda, &mut beta);
@@ -372,7 +416,7 @@ impl<'a> Coupling<'a> {
                 break;
             }
         }
-        self.refresh(&beta, updates == 0, &mut ln_fi);
+        self.refresh(&beta, updates == 0, &mut ln_fi, meter)?;
         let ln_lambda = probability::solve(self.view(&ln_fi), payload, &mut beta, Output::Beta)?;
         // The ln FI buffer becomes the costs; all of them are read from the same β first, so
         // the order of the positions does not matter.
@@ -412,7 +456,7 @@ impl<'a> Coupling<'a> {
         if coupled == 0.0 {
             return rho;
         }
-        let ln_weight = self.ln_mode_weight[self.positions[index] % BLOCK];
+        let ln_weight = self.ln_mode_weight[self.positions[index] as usize % BLOCK];
         let ln_a = LN_2.ln() + ln_weight + uncoupled.ln() - ln_lambda;
         let shift = (LN_2.ln() + ln_weight + coupled.ln() - ln_lambda).exp();
         if !shift.is_finite() {
@@ -460,7 +504,7 @@ impl<'a> Coupling<'a> {
                 continue;
             }
             let (uncoupled, coupled) = self.terms(index, beta, false);
-            let weight = self.mode_weight[self.positions[index] % BLOCK];
+            let weight = self.mode_weight[self.positions[index] as usize % BLOCK];
             let left = weight * uncoupled.mul_add(beta[index], coupled);
             let right = lambda * rho[index] / LN_2;
             let scale = left.max(right);

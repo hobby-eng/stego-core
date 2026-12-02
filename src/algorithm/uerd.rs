@@ -4,6 +4,8 @@
 
 use crate::algorithm::juniward::check_positions;
 use crate::algorithm::model::{BLOCK, CostError, CostModel, Costs, DctPlane, Permitted};
+use crate::algorithm::stc::STOP_CHECK;
+use crate::progress::{Meter, Stopped};
 
 /// The UERD cost model. Stateless; costs do not depend on the payload.
 #[derive(Clone, Copy, Debug, Default)]
@@ -13,30 +15,28 @@ impl CostModel for Uerd {
     fn costs(
         &self,
         plane: &DctPlane,
-        positions: &[usize],
+        positions: &[u32],
         permitted: &[Permitted],
         _payload_bits: f64,
     ) -> Result<Costs, CostError> {
         check_positions(plane, positions, permitted)?;
-        let cost = distortions(plane, positions);
-        let mut plus = Vec::with_capacity(positions.len());
-        let mut minus = Vec::with_capacity(positions.len());
-        for (c, rule) in cost.iter().zip(permitted) {
-            let (p, m) = match rule {
-                Permitted::None => (f64::INFINITY, f64::INFINITY),
-                Permitted::Plus => (*c, f64::INFINITY),
-                Permitted::Minus => (f64::INFINITY, *c),
-                Permitted::Both => (*c, *c),
-            };
-            plus.push(p);
-            minus.push(m);
-        }
-        Ok(Costs { plus, minus })
+        Costs::shared(distortions(plane, positions), permitted.to_vec())
+            .ok_or(CostError::Permission)
     }
 }
 
 /// UERD cost of a unit change at each position (positions already validated).
-pub fn distortions(plane: &DctPlane, positions: &[usize]) -> Vec<f64> {
+pub fn distortions(plane: &DctPlane, positions: &[u32]) -> Vec<f64> {
+    // An idle meter never stops.
+    distortions_by(plane, positions, &Meter::idle()).unwrap_or_default()
+}
+
+/// [`distortions`], counting the positions priced on `meter`; fails when the host asks it to stop.
+pub(crate) fn distortions_by(
+    plane: &DctPlane,
+    positions: &[u32],
+    meter: &Meter<'_>,
+) -> Result<Vec<f64>, Stopped> {
     let (wide, high) = (plane.blocks_wide, plane.blocks_high);
     let q: Vec<f64> = plane.quant.iter().map(|&s| f64::from(s)).collect();
     let energy: Vec<f64> = plane
@@ -69,22 +69,26 @@ pub fn distortions(plane: &DctPlane, positions: &[usize]) -> Vec<f64> {
         energy[b] + 0.25 * neighbours
     };
     let dc_step = (q[1] + q[8]) / 2.0;
-    positions
-        .iter()
-        .map(|&p| {
-            let (block, mode) = (p / BLOCK, p % BLOCK);
-            let step = if mode == 0 { dc_step } else { q[mode] };
-            let d = complexity(block);
-            if d > 0.0 { step / d } else { f64::INFINITY }
-        })
-        .collect()
+    let cost = |p: u32| {
+        let p = p as usize;
+        let (block, mode) = (p / BLOCK, p % BLOCK);
+        let step = if mode == 0 { dc_step } else { q[mode] };
+        let d = complexity(block);
+        if d > 0.0 { step / d } else { f64::INFINITY }
+    };
+    let mut out = Vec::with_capacity(positions.len());
+    for part in positions.chunks(STOP_CHECK) {
+        out.extend(part.iter().map(|&p| cost(p)));
+        meter.add(part.len() as u64)?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn plane(wide: usize, high: usize, fill: impl Fn(usize) -> i16) -> DctPlane {
+    fn plane(wide: usize, high: usize, fill: impl Fn(usize) -> i16) -> DctPlane<'static> {
         DctPlane {
             blocks_wide: wide,
             blocks_high: high,
@@ -99,7 +103,7 @@ mod tests {
         let p = plane(3, 3, |i| i16::from(i % BLOCK != 0));
         let energy: f64 = (1..BLOCK).map(|m| f64::from(p.quant[m])).sum();
         let centre = 4 * BLOCK + 9; // block (1, 1), mode (1, 1)
-        let cost = distortions(&p, &[centre])[0];
+        let cost = distortions(&p, &[centre as u32])[0];
         let expected = f64::from(p.quant[9]) / (energy + 0.25 * 8.0 * energy);
         assert!(
             (cost - expected).abs() <= 1e-15 * expected,

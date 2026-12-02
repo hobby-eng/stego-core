@@ -1,15 +1,23 @@
 use super::sampling::{BlockRect, Dct, Raster, SIDE, Selection, Sum, TILE_BLOCKS};
 use crate::algorithm::model::{BLOCK, DctPlane};
+use crate::progress::{Meter, Stopped};
 
-pub(super) fn fisher_information(plane: &DctPlane, selection: &Selection<'_>) -> Vec<f64> {
+/// The smoothed Fisher information of each selected position, tile by tile; `meter` counts the
+/// positions done and stops the pass when the host asks.
+pub(super) fn fisher_information(
+    plane: &DctPlane,
+    selection: &Selection<'_>,
+    meter: &Meter<'_>,
+) -> Result<Vec<f64>, Stopped> {
     let dct = Dct::new();
-    let noise = global_noise(plane, &dct);
-    selected_information(plane, selection, &dct, noise, TILE_BLOCKS)
+    let noise = global_noise(plane, &dct, meter)?;
+    selected_information(plane, selection, (&dct, noise, TILE_BLOCKS), meter)
 }
 
-pub(crate) fn global_noise(plane: &DctPlane, dct: &Dct) -> f64 {
+pub(crate) fn global_noise(plane: &DctPlane, dct: &Dct, meter: &Meter<'_>) -> Result<f64, Stopped> {
     let mut sum = Sum::new();
     for y in (0..plane.blocks_high).step_by(TILE_BLOCKS) {
+        meter.check()?;
         for x in (0..plane.blocks_wide).step_by(TILE_BLOCKS) {
             let tile = BlockRect::tile(plane, x, y, TILE_BLOCKS);
             let image = Raster::reconstruct(plane, tile.expanded(plane), dct, None);
@@ -20,16 +28,15 @@ pub(crate) fn global_noise(plane: &DctPlane, dct: &Dct) -> f64 {
             }
         }
     }
-    sum.value() / plane.coefficients.len() as f64
+    Ok(sum.value() / plane.coefficients.len() as f64)
 }
 
 fn selected_information(
     plane: &DctPlane,
     selection: &Selection<'_>,
-    dct: &Dct,
-    noise: f64,
-    tile_blocks: usize,
-) -> Vec<f64> {
+    (dct, noise, tile_blocks): (&Dct, f64, usize),
+    meter: &Meter<'_>,
+) -> Result<Vec<f64>, Stopped> {
     let mut information = vec![0.0; selection.len()];
     for y in (0..plane.blocks_high).step_by(tile_blocks) {
         for x in (0..plane.blocks_wide).step_by(tile_blocks) {
@@ -51,7 +58,9 @@ fn selected_information(
                 continue;
             }
             let variances = tile_variances(plane, rect, &modes, dct, noise);
+            let mut done = 0_u64;
             selection.visit(tile, plane.blocks_wide, |position, output| {
+                done += 1;
                 let block = position / BLOCK;
                 let mode = position % BLOCK;
                 let mut weighted = 0.0;
@@ -68,9 +77,10 @@ fn selected_information(
                 information[output] =
                     f64::from(plane.quant[mode]).powi(4) * weighted / weight_sum as f64;
             });
+            meter.add(done)?;
         }
     }
-    information
+    Ok(information)
 }
 
 fn tile_variances(

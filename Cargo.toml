@@ -9,6 +9,11 @@ license = "MIT OR Apache-2.0"
 # Not published until the record format is frozen after the detectability measurements.
 publish = false
 
+[workspace]
+# The measurements' tool, the one crate that turns on the `research` feature. A plain build of
+# the library (`cargo build`, `cargo test` here) leaves it out; `--workspace` takes it in.
+members = ["lab"]
+
 # Exact versions (CORE-25); the reasons are in THIRD_PARTY_NOTICES.md.
 [dependencies]
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
@@ -21,16 +26,22 @@ chacha20poly1305 = { version = "=0.11.0", default-features = false, features = [
 hkdf = "=0.13.0"
 sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
 vsss-rs = { version = "=6.0.1", default-features = false, features = ["std", "zeroize"] }
+roxmltree = "=0.21.2"
 unicode-normalization = "=0.1.26"
-zeroize = { version = "=1.9.1", features = ["zeroize_derive"] }
-# Pages for secrets and the isolation of the process. Not on crates.io yet: pinned to a commit of
-# its repository.
-secret-protection-core = { version = "=0.1.0", git = "https://github.com/hobby-eng/secret-protection-core", rev = "fb2a6d345caf8eb58097f013f12e43985402150f" }
-# The Reed–Solomon shards of a k-of-n set. They are ciphertext, so they lie in the allocator's
-# memory, wiped, and leave the lock limit to the secrets. Not on crates.io yet.
-reed-solomon-core = { version = "=0.1.0", git = "https://github.com/hobby-eng/reed-solomon-core", rev = "f6e2888aca317699b94eaa4b0facc27a5f3a169a", default-features = false, features = [
-  "alloc",
-] }
+zeroize = { version = "=1.9.2", features = ["zeroize_derive"] }
+# Pages for secrets and the isolation of the process.
+secret-protection-core = "=0.3.1"
+# The Reed–Solomon shards of a k-of-n set, in protected pages though they hold no secret: the
+# crate's default feature `protect`, which clears the stack after its calls through the same
+# secret-protection-core.
+reed-solomon-core = "=0.3.0"
+
+[features]
+# The detectability measurements' entry points (`stego_core::research`): keys from a seed instead
+# of a password's stretch and random bytes from a seeded stream, so that every measured file can be
+# made again. Whoever enables it can open such records and recompute their coins; a program that
+# hides secrets never enables it.
+research = []
 
 [dev-dependencies]
 # Synthetic test photos only; no photo file is committed.

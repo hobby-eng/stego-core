@@ -37,34 +37,59 @@ impl Content {
     ///
     /// # Errors
     ///
-    /// [`StegoError::MessageEmpty`] for an empty text.
+    /// [`StegoError::MessageEmpty`] for an empty text, [`StegoError::Memory`] where the system
+    /// gives no pages for it, in a [`crate::strict`] call [`StegoError::NotGuaranteed`].
     pub fn text(text: &str) -> Result<Self, StegoError> {
-        Self::new(Kind::Text, "", text.as_bytes())
+        Self::new(Kind::Text, "", text.as_bytes(), false)
     }
 
     /// A file's bytes with its name. `name` is the bare file name, without any folder.
     ///
     /// # Errors
     ///
-    /// [`StegoError::FileName`] for an unusable name, [`StegoError::MessageEmpty`] for no bytes.
+    /// As [`Content::file_from`]. `bytes` is wiped whatever the outcome, so a retry reads the
+    /// file again.
     pub fn file(name: &str, mut bytes: Vec<u8>) -> Result<Self, StegoError> {
-        let made = if usable_name(name) {
-            Self::new(Kind::File, name, &bytes)
-        } else {
-            Err(StegoError::FileName)
-        };
+        let made = Self::file_from(name, &bytes);
         // The caller's buffer is wiped once its bytes sit in the locked owner.
         bytes.zeroize();
         made
     }
 
-    fn new(kind: Kind, name: &str, bytes: &[u8]) -> Result<Self, StegoError> {
+    /// A file's bytes, copied from the host's own memory, such as a `protect::Secret` it read
+    /// the file into, which stays as it is; `name` as for [`Content::file`].
+    ///
+    /// # Errors
+    ///
+    /// [`StegoError::FileName`] for an unusable name, [`StegoError::MessageEmpty`] for no bytes,
+    /// [`StegoError::Memory`] where the system gives no pages for them, in a [`crate::strict`]
+    /// call [`StegoError::NotGuaranteed`].
+    pub fn file_from(name: &str, bytes: &[u8]) -> Result<Self, StegoError> {
+        if usable_name(name) {
+            Self::new(Kind::File, name, bytes, false)
+        } else {
+            Err(StegoError::FileName)
+        }
+    }
+
+    /// The host's bytes are refused with [`StegoError::Memory`] where the system gives no pages,
+    /// rather than ending its process; bytes read from a photo already in memory, which bounds
+    /// their size, take their pages as a `Vec` does. A strict job refuses pages it does not
+    /// protect before a byte goes in.
+    fn new(kind: Kind, name: &str, bytes: &[u8], from_photo: bool) -> Result<Self, StegoError> {
         if bytes.is_empty() {
             return Err(StegoError::MessageEmpty);
         }
-        let mut data = Secret::with_capacity(bytes.len());
+        let pages = |size| {
+            if from_photo {
+                crate::strict::with_capacity_for_reading(size)
+            } else {
+                crate::strict::with_capacity(size)
+            }
+        };
+        let mut data = pages(bytes.len())?;
         data.push(bytes)?;
-        let mut held = Secret::with_capacity(name.len());
+        let mut held = pages(name.len())?;
         held.push(name.as_bytes())?;
         crate::plain::note(data.is_locked() && held.is_locked());
         Ok(Self {
@@ -125,11 +150,11 @@ impl Content {
         out[name_end..name_end + self.data.as_bytes().len()].copy_from_slice(self.data.as_bytes());
     }
 
-    /// The encoded form in a wiped buffer.
-    pub(crate) fn encoded(&self) -> Plain {
-        let mut out = Plain::zeros(self.encoded_len());
+    /// The encoded form in a wiped buffer; fails as [`Plain::zeros`] does.
+    pub(crate) fn encoded(&self) -> Result<Plain, StegoError> {
+        let mut out = Plain::zeros(self.encoded_len())?;
         self.encode_into(&mut out);
-        out
+        Ok(out)
     }
 
     /// Reads the encoded form back; `None` when it is not one this crate writes.
@@ -141,9 +166,9 @@ impl Content {
         let data = rest.get(name_len..)?;
         match kind {
             KIND_TEXT if name.is_empty() && std::str::from_utf8(data).is_ok() => {
-                Self::new(Kind::Text, "", data).ok()
+                Self::new(Kind::Text, "", data, true).ok()
             }
-            KIND_FILE if usable_name(name) => Self::new(Kind::File, name, data).ok(),
+            KIND_FILE if usable_name(name) => Self::new(Kind::File, name, data, true).ok(),
             _ => None,
         }
     }
@@ -158,6 +183,11 @@ impl Content {
     /// Whether its pages are locked.
     pub(crate) fn is_locked(&self) -> bool {
         self.data.is_locked() && self.name.is_locked()
+    }
+
+    /// The first guarantee of the strict mode that its pages lack.
+    pub(crate) fn lacking(&self) -> Option<crate::protect::Guarantee> {
+        crate::strict::lacking_in(&self.name).or_else(|| crate::strict::lacking_in(&self.data))
     }
 }
 

@@ -1,19 +1,19 @@
 //! Any k of n photos (Krawczyk, "Secret sharing made short", CRYPTO 1993): the message is
 //! encrypted once with a random key; the ciphertext is cut into n Reed–Solomon shards of which
 //! any k rebuild it, so each photo carries about 1/k of it; the key is shared with Shamir's scheme
-//! over GF(256) (vsss-rs, constant time), so fewer than k photos say nothing about it.
+//! over GF(256) (vsss-rs's constant-time field), so fewer than k photos say nothing about it.
 
 use crate::StegoError;
 use crate::plain::{Plain, same};
 use crate::random::Random;
 use chacha20::ChaCha20Rng;
-use chacha20::rand_core::SeedableRng;
+use chacha20::rand_core::{Rng, SeedableRng};
 use chacha20poly1305::aead::inout::InOutBuf;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use reed_solomon_core::{Buffer, Code, CodeError, Field, Redundancy};
 use vsss_rs::Gf256;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const KEY_BYTES: usize = 32;
 const NONCE_BYTES: usize = 24;
@@ -28,8 +28,17 @@ pub(crate) const PAYLOAD_OVERHEAD: usize = 1 + 2 + SHARE_BYTES + NONCE_BYTES + L
 /// Most photos of a threshold set: kept at 16 so that every choice of pieces can be tested.
 pub const THRESHOLD_MAX: usize = 16;
 
+/// Refuses a threshold `needed` that a set of `count` photos cannot have, before any work.
+pub(crate) fn check_needed(needed: Option<u8>, count: usize) -> Result<(), StegoError> {
+    match needed {
+        Some(k) if k < 2 || usize::from(k) > count || count > THRESHOLD_MAX => {
+            Err(StegoError::Threshold)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Bytes of each shard of an encoded message of `length` bytes split for `needed` photos.
-#[cfg(test)]
 pub(crate) const fn shard_bytes(length: usize, needed: usize) -> usize {
     (length + TAG_BYTES).div_ceil(needed)
 }
@@ -48,63 +57,65 @@ pub(crate) fn split(
     if k < 2 || k > count || count > THRESHOLD_MAX {
         return Err(StegoError::Threshold);
     }
-    let mut key = Plain::zeros(KEY_BYTES);
+    let sealed_length = encoded.len() + TAG_BYTES;
+    let stated = u32::try_from(sealed_length).map_err(|_| StegoError::MessageLong)?;
+    let mut key = Plain::zeros(KEY_BYTES)?;
     random.fill(&mut key)?;
     let mut nonce = [0; NONCE_BYTES];
     random.fill(&mut nonce)?;
-    // The ciphertext goes from the protected message straight into ordinary memory: it holds no
-    // secret, and the lock limit is left to what does.
-    let mut sealed = vec![0; encoded.len() + TAG_BYTES];
-    let (body, tag_out) = sealed.split_at_mut(encoded.len());
+    // The shares before the ciphertext, so that secrets take the lock limit first; randomness
+    // is drawn in the same order either way.
+    let shares = shares(&key, needed, count, random)?;
+    // The ciphertext lies in protected pages too, though it holds no secret, padded with zeros to
+    // `k` pieces of one size: the data shards themselves.
+    let size = shard_bytes(encoded.len(), k);
+    let mut sealed = Plain::zeros(size * k)?;
+    let (body, rest) = sealed.split_at_mut(encoded.len());
     let buffers = InOutBuf::new(encoded, body).map_err(|_| StegoError::Crypto)?;
     let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| StegoError::Crypto)?;
     let tag = cipher
         .encrypt_inout_detached(&XNonce::from(nonce), &aad(set), buffers)
         .map_err(|_| StegoError::Crypto)?;
-    tag_out.copy_from_slice(&tag);
-    let sealed_length = u32::try_from(sealed.len()).map_err(|_| StegoError::MessageLong)?;
+    rest[..TAG_BYTES].copy_from_slice(&tag);
     let shards = shards(&sealed, k, count)?;
-    let shares = shares(&key, needed, count, random)?;
-    Ok(shares
+    drop(sealed);
+    // Each shard is let go as soon as its payload holds it.
+    shares
         .iter()
-        .zip(&shards)
+        .zip(shards)
         .map(|(share, shard)| {
             // A share of a 32-byte key is 33 bytes.
             let share_length = (share.len() as u16).to_be_bytes();
-            let sealed_length = sealed_length.to_be_bytes();
+            let sealed_length = stated.to_be_bytes();
             Plain::gathered(&[
                 &[needed],
                 &share_length,
                 share,
                 &nonce,
                 &sealed_length,
-                shard,
+                &shard,
             ])
         })
-        .collect())
+        .collect()
 }
 
-/// The ciphertext cut into `k` data shards and `count - k` parity shards of equal size.
+/// The `k` data shards, the pieces of the padded ciphertext `sealed`, and `count - k` parity
+/// shards of their size, each in protected pages of its own.
 fn shards(sealed: &[u8], k: usize, count: usize) -> Result<Vec<Buffer>, StegoError> {
-    let size = sealed.len().div_ceil(k);
-    let data: Vec<Vec<u8>> = (0..k)
-        .map(|i| {
-            let start = (i * size).min(sealed.len());
-            let mut shard = sealed[start..(start + size).min(sealed.len())].to_vec();
-            shard.resize(size, 0);
-            shard
-        })
-        .collect();
+    let refs: Vec<&[u8]> = sealed.chunks(sealed.len() / k).collect();
     let code = Code::new(Field::Gf256, k).map_err(|_| StegoError::Threshold)?;
-    let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
     let numbers = (0..count)
         .map(u16::try_from)
         .collect::<Result<Vec<u16>, _>>()
         .map_err(|_| StegoError::Threshold)?;
-    code.encode(&refs, &numbers).map_err(|error| match error {
+    let made = code.encode(&refs, &numbers).map_err(|error| match error {
         CodeError::Memory => StegoError::Memory,
         _ => StegoError::Threshold,
-    })
+    })?;
+    for shard in &made {
+        crate::plain::note(shard.is_locked());
+    }
+    Ok(made)
 }
 
 /// The shards of a set's photos as the code takes them: each under its photo's number.
@@ -121,41 +132,44 @@ fn data_numbers(k: usize) -> Vec<u16> {
 }
 
 /// One share of `key` per photo, any `needed` of which restore it; photo `i` gets the share
-/// numbered `i + 1`. The polynomial's coefficients come from a ChaCha20 generator seeded with the
-/// host's fresh randomness; the generator wipes its state and its buffer when dropped (chacha20's
-/// `zeroize` feature), so nothing that could make the coefficients again stays behind.
+/// numbered `i + 1`: its number, then per key byte the value at that number of a polynomial whose
+/// constant is the byte. The other coefficients come from a ChaCha20 generator seeded with the
+/// host's fresh randomness, the low byte of a 32-bit word each, as vsss-rs 6 draws them, so the
+/// shares are those of its `split_bytes`; they are worked out here, in protected pages, where
+/// vsss-rs would use the allocator's memory. The generator wipes its state when dropped.
 fn shares(
     key: &[u8],
     needed: u8,
     count: usize,
     random: &mut dyn Random,
 ) -> Result<Vec<Plain>, StegoError> {
+    let k = usize::from(needed);
+    if k < 2 || k > count || count > THRESHOLD_MAX {
+        return Err(StegoError::Threshold);
+    }
     let mut seed = Zeroizing::new([0; KEY_BYTES]);
     random.fill(seed.as_mut())?;
     let mut generator = ChaCha20Rng::from_seed(*seed);
-    // vsss-rs shares a secret byte by byte and frees the last byte's polynomial without wiping
-    // it. A public zero byte after the key takes that place; its share byte is cut off again, and
-    // the shares of the key are what they would have been without it.
-    let padded = Plain::gathered(&[key, &[0]]);
-    let split = Gf256::split_bytes(
-        usize::from(needed),
-        count,
-        padded.as_slice(),
-        &mut generator,
-    );
-    drop(generator);
-    let mut shares = split.map_err(|_| StegoError::Threshold)?;
-    // The reader holds every share to its photo's number, so the writer checks the same.
-    let out = shares
-        .iter()
-        .zip(1_u8..)
-        .map(|(share, number)| {
-            (share.len() == SHARE_BYTES + 1 && share[0] == number)
-                .then(|| Plain::gathered(&[&share[..SHARE_BYTES]]))
-        })
-        .collect::<Option<Vec<_>>>();
-    shares.iter_mut().for_each(Zeroize::zeroize);
-    out.ok_or(StegoError::Threshold)
+    let mut shares = (1..=count as u8)
+        .map(|number| Plain::gathered(&[&[number], &[0; KEY_BYTES]]))
+        .collect::<Result<Vec<Plain>, StegoError>>()?;
+    let mut coefficients = Zeroizing::new([0_u8; THRESHOLD_MAX]);
+    for (place, &byte) in key.iter().enumerate() {
+        coefficients[0] = byte;
+        for coefficient in &mut coefficients[1..k] {
+            *coefficient = generator.next_u32() as u8;
+        }
+        for share in &mut shares {
+            let x = Gf256(share[0]);
+            // Horner's rule, from the highest coefficient down.
+            let value = coefficients[..k]
+                .iter()
+                .rev()
+                .fold(Gf256(0), |sum, &c| sum * x + Gf256(c));
+            share[1 + place] = value.0;
+        }
+    }
+    Ok(shares)
 }
 
 /// A payload's fields.
@@ -299,34 +313,40 @@ fn open(parsed: &Parsed<'_>, set: &[u8]) -> Option<Joined> {
     let code = Code::new(Field::Gf256, k).ok()?;
     // Every piece beyond k must agree with the others, or the set is mixed. With exactly k there
     // is nothing to compare them with.
-    if code.redundancy(&pieces).ok()? == Redundancy::Differs {
-        return Some(Joined::Inconsistent);
+    match code.redundancy(&pieces) {
+        Ok(Redundancy::Differs) => return Some(Joined::Inconsistent),
+        Ok(_) => {}
+        Err(CodeError::Memory) => return Some(Joined::Memory),
+        Err(_) => return None,
     }
     // `fields` held every shard to the ciphertext's length over k, so the k data pieces hold it.
+    // The pages of the message come before the shards', so that the lock limit goes to them
+    // first. The ciphertext is gathered into them and opened in place.
+    let size = pieces.first()?.1.len();
+    let Ok(mut plain) = Plain::zeros(size * k) else {
+        return Some(Joined::Memory);
+    };
     let data = match code.rebuild(&pieces, &data_numbers(k)) {
         Ok(data) => data,
         Err(CodeError::Memory) => return Some(Joined::Memory),
         Err(_) => return None,
     };
-    let mut sealed = Vec::with_capacity(parsed.sealed_length.next_multiple_of(k));
-    for shard in &data {
-        sealed.extend_from_slice(shard);
+    for (shard, out) in data.iter().zip(plain.chunks_mut(size)) {
+        crate::plain::note(shard.is_locked());
+        out.copy_from_slice(shard);
     }
-    sealed.truncate(parsed.sealed_length);
-    let body_length = sealed.len().checked_sub(TAG_BYTES)?;
-    let tag = Tag::try_from(&sealed[body_length..]).ok()?;
+    drop(data);
+    plain.truncate(parsed.sealed_length);
+    let body_length = plain.len().checked_sub(TAG_BYTES)?;
+    let tag = Tag::try_from(&plain[body_length..]).ok()?;
+    plain.truncate(body_length);
     let nonce = XNonce::try_from(parsed.nonce).ok()?;
-    // Wiped on every return, early ones included.
-    let shares: Zeroizing<Vec<Vec<u8>>> = Zeroizing::new(
-        parsed
-            .parts
-            .iter()
-            .map(|&(_, share, _)| share.to_vec())
-            .collect(),
-    );
-    let key = Zeroizing::new(Gf256::combine_bytes(&*shares).ok()?);
-    let mut plain = Plain::gathered(&[&sealed[..body_length]]);
-    let cipher = XChaCha20Poly1305::new_from_slice(&key).ok()?;
+    // The key is the shares' value at the point 0, in protected pages.
+    let shares: Vec<&[u8]> = parsed.parts.iter().map(|&(_, share, _)| share).collect();
+    let Ok(key) = share_at(&shares, 0) else {
+        return Some(Joined::Memory);
+    };
+    let cipher = XChaCha20Poly1305::new_from_slice(&key[1..]).ok()?;
     cipher
         .decrypt_inout_detached(&nonce, &aad(set), plain.as_mut_slice().into(), &tag)
         .ok()?;
@@ -368,9 +388,10 @@ pub(crate) fn issue(payloads: &[(usize, &[u8])], index: usize) -> Result<Plain, 
         .ok_or(Refused::Number)?;
     let pieces = numbered(&parsed.parts).ok_or(Refused::Malformed)?;
     let code = Code::new(Field::Gf256, k).map_err(|_| Refused::Malformed)?;
-    let agree = code
-        .redundancy(&pieces)
-        .map_err(|_| Refused::Inconsistent)?;
+    let agree = code.redundancy(&pieces).map_err(|error| match error {
+        CodeError::Memory => Refused::Memory,
+        _ => Refused::Inconsistent,
+    })?;
     if agree == Redundancy::Differs {
         return Err(Refused::Inconsistent);
     }
@@ -380,12 +401,13 @@ pub(crate) fn issue(payloads: &[(usize, &[u8])], index: usize) -> Result<Plain, 
     let sources: Vec<&[u8]> = first.iter().map(|&(_, share, _)| share).collect();
     for &(_, share, _) in further {
         let point = share.first().copied().unwrap_or(0);
-        if !same(&share_at(&sources, point), share) {
+        let at = share_at(&sources, point).map_err(|_| Refused::Memory)?;
+        if !same(&at, share) {
             return Err(Refused::Inconsistent);
         }
     }
     if let Some(&(_, payload)) = payloads.iter().find(|&&(i, _)| i == index) {
-        return Ok(Plain::gathered(&[payload]));
+        return Plain::gathered(&[payload]).map_err(|_| Refused::Memory);
     }
     let target = u16::try_from(index).map_err(|_| Refused::Number)?;
     let mut made = code
@@ -395,27 +417,29 @@ pub(crate) fn issue(payloads: &[(usize, &[u8])], index: usize) -> Result<Plain, 
             _ => Refused::Inconsistent,
         })?;
     let shard = made.pop().ok_or(Refused::Inconsistent)?;
-    let share = share_at(&sources, number);
+    crate::plain::note(shard.is_locked());
+    let share = share_at(&sources, number).map_err(|_| Refused::Memory)?;
     let length = u32::try_from(parsed.sealed_length).map_err(|_| Refused::Malformed)?;
     let (share_length, length) = ((SHARE_BYTES as u16).to_be_bytes(), length.to_be_bytes());
-    Ok(Plain::gathered(&[
+    Plain::gathered(&[
         &[parsed.needed],
         &share_length,
         &share,
         parsed.nonce,
         &length,
         &shard,
-    ]))
+    ])
+    .map_err(|_| Refused::Memory)
 }
 
 /// The share at point `x` of the polynomials that `shares` lie on, each share a point and then
 /// one value per key byte: Lagrange's formula byte by byte, with the field arithmetic of
 /// vsss-rs, which shared the key. The points of `shares` are different; at one of them the
 /// result is that share.
-pub(crate) fn share_at(shares: &[&[u8]], x: u8) -> Plain {
+pub(crate) fn share_at(shares: &[&[u8]], x: u8) -> Result<Plain, StegoError> {
     let point = |share: &[u8]| Gf256(share.first().copied().unwrap_or(0));
     let target = Gf256(x);
-    let mut out = Plain::zeros(SHARE_BYTES);
+    let mut out = Plain::zeros(SHARE_BYTES)?;
     if let Some(first) = out.first_mut() {
         *first = x;
     }
@@ -435,7 +459,7 @@ pub(crate) fn share_at(shares: &[&[u8]], x: u8) -> Plain {
             *sum ^= (Gf256(value) * weight).0;
         }
     }
-    out
+    Ok(out)
 }
 
 /// The inverse of a nonzero element: its 254th power, by the chain of squarings and
@@ -463,6 +487,32 @@ mod tests {
 
     fn pairs<'a>(parts: &'a [Plain], pick: &[usize]) -> Vec<(usize, &'a [u8])> {
         pick.iter().map(|&i| (i, parts[i].as_slice())).collect()
+    }
+
+    /// The shares are those vsss-rs's `split_bytes` makes from the same generator, for every
+    /// shape of a set, and their value at the point 0 is the key, as its `combine_bytes` gives.
+    #[test]
+    fn the_shares_are_those_of_vsss_rs() {
+        for count in 2..=THRESHOLD_MAX {
+            for k in 2..=count {
+                let mut random = Counter((count * 17 + k) as u8);
+                let key: Vec<u8> = (0..KEY_BYTES as u8)
+                    .map(|b| b.wrapping_mul(29) ^ k as u8)
+                    .collect();
+                let mut seed = [0; KEY_BYTES];
+                Counter(random.0).fill(&mut seed).unwrap();
+                let ours = shares(&key, k as u8, count, &mut random).unwrap();
+                let theirs =
+                    Gf256::split_bytes(k, count, &key, ChaCha20Rng::from_seed(seed)).unwrap();
+                for (mine, other) in ours.iter().zip(&theirs) {
+                    assert_eq!(mine.as_slice(), other.as_slice(), "{k} of {count}");
+                }
+                let some: Vec<&[u8]> = ours.iter().skip(count - k).map(Plain::as_slice).collect();
+                assert_eq!(share_at(&some, 0).unwrap()[1..], key[..], "{k} of {count}");
+                let combined = Gf256::combine_bytes(&theirs[count - k..]).unwrap();
+                assert_eq!(combined, key);
+            }
+        }
     }
 
     /// The payloads of a set are bytes of the record format, whichever code makes the

@@ -1,15 +1,18 @@
 //! J-UNIWARD costs (Holub, Fridrich, Denemark 2014) for ±1 changes: the change of three
-//! Daubechies-8 wavelet residuals, each divided by `σ + |residual|` with `σ = 2⁻⁶`. Residual
-//! changes per frequency are precomputed once; cover residuals are computed in 512-pixel tiles.
+//! Daubechies-8 wavelet residuals, each divided by `σ + |residual|` with the published `σ = 2⁻⁶`
+//! ([`distortions_with`] takes another, for the measurements). Residual changes per frequency are
+//! precomputed once; cover residuals are computed in 512-pixel tiles.
 
 use crate::algorithm::model::{BLOCK, CostError, CostModel, Costs, DctPlane, Permitted};
+use crate::progress::{Meter, Stopped};
 
 const SIDE: usize = 8;
 const TILE: usize = 512;
 const HALO: usize = 16;
 const TAPS: usize = 16;
 const IMPACT: usize = SIDE + TAPS - 1;
-const SIGMA: f64 = 1.0 / 64.0;
+/// The stabilizing constant of the J-UNIWARD paper.
+pub const SIGMA: f64 = 1.0 / 64.0;
 /// Daubechies-8 decomposition low-pass filter.
 const LOW: [f64; TAPS] = [
     -0.000_117_476_784_124_769_53,
@@ -38,87 +41,103 @@ impl CostModel for JUniward {
     fn costs(
         &self,
         plane: &DctPlane,
-        positions: &[usize],
+        positions: &[u32],
         permitted: &[Permitted],
         _payload_bits: f64,
     ) -> Result<Costs, CostError> {
         check_positions(plane, positions, permitted)?;
-        let distortion = distortions(plane, positions);
-        let mut plus = Vec::with_capacity(positions.len());
-        let mut minus = Vec::with_capacity(positions.len());
-        for (cost, rule) in distortion.iter().zip(permitted) {
-            let (p, m) = match rule {
-                Permitted::None => (f64::INFINITY, f64::INFINITY),
-                Permitted::Plus => (*cost, f64::INFINITY),
-                Permitted::Minus => (f64::INFINITY, *cost),
-                Permitted::Both => (*cost, *cost),
-            };
-            plus.push(p);
-            minus.push(m);
-        }
-        Ok(Costs { plus, minus })
+        Costs::shared(distortions(plane, positions), permitted.to_vec())
+            .ok_or(CostError::Permission)
     }
 }
 
 /// Validates the plane, that positions are in range and distinct, and the permission count.
 pub fn check_positions(
     plane: &DctPlane,
-    positions: &[usize],
+    positions: &[u32],
     permitted: &[Permitted],
 ) -> Result<(), CostError> {
     plane.validate()?;
     if permitted.len() != positions.len() {
         return Err(CostError::Permission);
     }
+    // A list in ascending order, as the sites come, is checked in place; another is sorted first.
+    let in_range =
+        |last: Option<&u32>| last.is_none_or(|&p| (p as usize) < plane.coefficients.len());
+    if positions.windows(2).all(|w| w[0] < w[1]) {
+        return if in_range(positions.last()) {
+            Ok(())
+        } else {
+            Err(CostError::Permission)
+        };
+    }
     let mut sorted = positions.to_vec();
     sorted.sort_unstable();
-    if sorted.windows(2).any(|w| w[0] == w[1])
-        || sorted
-            .last()
-            .is_some_and(|&p| p >= plane.coefficients.len())
-    {
+    if sorted.windows(2).any(|w| w[0] == w[1]) || !in_range(sorted.last()) {
         return Err(CostError::Permission);
     }
     Ok(())
 }
 
 /// J-UNIWARD distortion of a unit change at each position (positions already validated).
-pub fn distortions(plane: &DctPlane, positions: &[usize]) -> Vec<f64> {
+pub fn distortions(plane: &DctPlane, positions: &[u32]) -> Vec<f64> {
+    distortions_with(plane, positions, SIGMA)
+}
+
+/// [`distortions`] with the stabilizing constant `sigma` in place of [`SIGMA`].
+pub fn distortions_with(plane: &DctPlane, positions: &[u32], sigma: f64) -> Vec<f64> {
+    // An idle meter never stops.
+    distortions_by(plane, positions, sigma, &Meter::idle()).unwrap_or_default()
+}
+
+/// [`distortions_with`], counting the positions priced on `meter` tile by tile; fails when the host
+/// asks it to stop.
+pub(crate) fn distortions_by(
+    plane: &DctPlane,
+    positions: &[u32],
+    sigma: f64,
+    meter: &Meter<'_>,
+) -> Result<Vec<f64>, Stopped> {
     let filters = Filters::new();
     let width = plane.blocks_wide * SIDE;
     let tiles_x = width.div_ceil(TILE);
-    let mut order: Vec<(usize, usize)> = positions
-        .iter()
-        .enumerate()
-        .map(|(index, &position)| {
-            let block = position / BLOCK;
-            let x = (block % plane.blocks_wide) * SIDE;
-            let y = (block / plane.blocks_wide) * SIDE;
-            ((y / TILE) * tiles_x + x / TILE, index)
-        })
-        .collect();
-    order.sort_unstable();
+    let tile_of = |position: usize| {
+        let block = position / BLOCK;
+        let x = (block % plane.blocks_wide) * SIDE;
+        let y = (block / plane.blocks_wide) * SIDE;
+        (y / TILE) * tiles_x + x / TILE
+    };
     let mut out = vec![0.0; positions.len()];
-    let mut start = 0;
-    while start < order.len() {
-        let tile = order[start].0;
-        let end = start
-            + order[start..]
-                .iter()
-                .take_while(|(t, _)| *t == tile)
-                .count();
-        let residuals = Residuals::new(
-            plane,
-            &filters,
-            (tile % tiles_x) * TILE,
-            (tile / tiles_x) * TILE,
-        );
-        for &(_, index) in &order[start..end] {
-            out[index] = residuals.cost(plane, &filters, positions[index]);
+    // Positions are grouped by tile through 4-byte indexes, the tile computed again where needed;
+    // a list longer than such an index reaches is taken in parts.
+    let part = u32::MAX as usize;
+    for (number, chunk) in positions.chunks(part).enumerate() {
+        let mut order: Vec<u32> = (0..chunk.len()).map(|i| i as u32).collect();
+        order.sort_unstable_by_key(|&i| (tile_of(chunk[i as usize] as usize), i));
+        let mut start = 0;
+        while start < order.len() {
+            let tile = tile_of(chunk[order[start] as usize] as usize);
+            let end = start
+                + order[start..]
+                    .iter()
+                    .take_while(|&&i| tile_of(chunk[i as usize] as usize) == tile)
+                    .count();
+            let residuals = Residuals::new(
+                plane,
+                &filters,
+                (tile % tiles_x) * TILE,
+                (tile / tiles_x) * TILE,
+                sigma,
+            );
+            for &i in &order[start..end] {
+                out[number * part + i as usize] =
+                    residuals.cost(plane, &filters, chunk[i as usize] as usize);
+            }
+            meter.add((end - start) as u64)?;
+            start = end;
         }
-        start = end;
     }
-    out
+    Ok(out)
 }
 
 /// The 1-D DCT basis and the absolute filter responses to each basis vector.
@@ -179,7 +198,7 @@ struct Residuals {
 }
 
 impl Residuals {
-    fn new(plane: &DctPlane, filters: &Filters, left: usize, top: usize) -> Self {
+    fn new(plane: &DctPlane, filters: &Filters, left: usize, top: usize, sigma: f64) -> Self {
         let full_w = plane.blocks_wide * SIDE;
         let full_h = plane.blocks_high * SIDE;
         let width = TILE.min(full_w - left) + 2 * HALO;
@@ -200,7 +219,7 @@ impl Residuals {
             vertical(&high_rows, row_length, height, &filters.low),
             vertical(&high_rows, row_length, height, &filters.high),
         ]
-        .map(|band| band.into_iter().map(|w| 1.0 / (w.abs() + SIGMA)).collect());
+        .map(|band| band.into_iter().map(|w| 1.0 / (w.abs() + sigma)).collect());
         Self {
             left,
             top,
@@ -339,7 +358,7 @@ fn vertical(rows: &[f64], columns: usize, height: usize, filter: &[f64; TAPS]) -
 mod tests {
     use super::*;
 
-    fn plane(blocks_wide: usize, blocks_high: usize, seed: u64) -> DctPlane {
+    fn plane(blocks_wide: usize, blocks_high: usize, seed: u64) -> DctPlane<'static> {
         let mut state = seed;
         let mut next = || {
             state = state
@@ -383,7 +402,7 @@ mod tests {
             height,
         );
         let mut changed = plane.clone();
-        changed.coefficients[position] += 1;
+        changed.coefficients.to_mut()[position] += 1;
         let block = position / BLOCK;
         let decoded = decode_block(&changed, &filters, block);
         let original = decode_block(plane, &filters, block);
@@ -420,10 +439,10 @@ mod tests {
     #[test]
     fn fast_costs_equal_the_definition() {
         let plane = plane(5, 4, 7);
-        let positions: Vec<usize> = (0..plane.coefficients.len()).step_by(7).collect();
+        let positions: Vec<u32> = (0..plane.coefficients.len() as u32).step_by(7).collect();
         let fast = distortions(&plane, &positions);
         for (&position, &cost) in positions.iter().zip(&fast) {
-            let reference = brute(&plane, position);
+            let reference = brute(&plane, position as usize);
             assert!(
                 (cost - reference).abs() <= 1e-9 * reference,
                 "position {position}: {cost} vs {reference}"
@@ -434,10 +453,10 @@ mod tests {
     #[test]
     fn tiles_do_not_change_costs() {
         let plane = plane(70, 3, 11);
-        let positions: Vec<usize> = (0..plane.coefficients.len()).step_by(97).collect();
+        let positions: Vec<u32> = (0..plane.coefficients.len() as u32).step_by(97).collect();
         let fast = distortions(&plane, &positions);
         for (&position, &cost) in positions.iter().zip(&fast).step_by(5) {
-            let reference = brute(&plane, position);
+            let reference = brute(&plane, position as usize);
             assert!(
                 (cost - reference).abs() <= 1e-9 * reference,
                 "position {position}"
@@ -456,11 +475,11 @@ mod tests {
             Permitted::Both,
         ];
         let costs = JUniward.costs(&plane, &positions, &rules, 0.0).unwrap();
-        assert!(costs.plus[0].is_infinite() && costs.minus[0].is_infinite());
-        assert!(costs.plus[1].is_finite() && costs.minus[1].is_infinite());
-        assert!(costs.plus[2].is_infinite() && costs.minus[2].is_finite());
-        assert_eq!(costs.plus[3], costs.minus[3]);
-        assert!(costs.plus[3] > 0.0);
+        assert!(costs.plus(0).is_infinite() && costs.minus(0).is_infinite());
+        assert!(costs.plus(1).is_finite() && costs.minus(1).is_infinite());
+        assert!(costs.plus(2).is_infinite() && costs.minus(2).is_finite());
+        assert_eq!(costs.plus(3), costs.minus(3));
+        assert!(costs.plus(3) > 0.0);
         assert_eq!(
             JUniward
                 .costs(&plane, &[1, 1], &rules[..2], 0.0)
