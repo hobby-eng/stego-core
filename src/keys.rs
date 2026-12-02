@@ -1,7 +1,9 @@
 //! One Argon2id stretch per password and photo; separate keys for each layer's order, coder and
 //! cipher.
 
-use crate::protect::{Secret, WorkArea};
+use crate::algorithm::stc::STOP_CHECK;
+use crate::progress::Meter;
+use crate::protect::Secret;
 use crate::report::Layer;
 use crate::{Password, StegoError};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
@@ -102,7 +104,7 @@ impl Keys {
         context: &[u8; KEY_BYTES],
     ) -> Result<Self, StegoError> {
         let work = password.work();
-        let mut root = Secret::zeroed(KEY_BYTES);
+        let mut root = crate::strict::zeroed(KEY_BYTES)?;
         crate::plain::note(root.is_locked());
         stretch(
             password.bytes(),
@@ -113,13 +115,33 @@ impl Keys {
         Ok(Self { root })
     }
 
+    /// The root key of a measurement: SHA-256 of `label` and `seed` in place of a password's
+    /// stretch, so that the measurements can make the same file again. Anyone with the seed has
+    /// the keys, so only the `research` feature has this.
+    #[cfg(feature = "research")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a measurement's key is public: nothing for the strict mode to protect"
+    )]
+    pub(crate) fn from_seed(seed: u64, label: &[u8]) -> Self {
+        use sha2::Digest as _;
+        let mut root = Secret::zeroed(KEY_BYTES);
+        let digest = Sha256::new()
+            .chain_update(b"stego-core 1 measurement root")
+            .chain_update(label)
+            .chain_update(seed.to_le_bytes())
+            .finalize();
+        root.as_mut_bytes().copy_from_slice(&digest);
+        Self { root }
+    }
+
     /// The keys of `layer` with site rule byte `rule`.
     pub(crate) fn layer(&self, layer: Layer, rule: u8) -> Result<LayerKeys, StegoError> {
         let hkdf = Hkdf::<Sha256>::new(Some(ROOT_LABEL), self.root.as_bytes());
         let info = [layer.id(), rule];
-        let mut order = Secret::zeroed(KEY_BYTES);
+        let mut order = crate::strict::zeroed(KEY_BYTES)?;
         let mut coder = Zeroizing::new([0; 8]);
-        let mut cipher = Secret::zeroed(KEY_BYTES);
+        let mut cipher = crate::strict::zeroed(KEY_BYTES)?;
         crate::plain::note(order.is_locked() && cipher.is_locked());
         hkdf.expand_multi_info(&[ORDER_LABEL, &info], order.as_mut_bytes())
             .map_err(|_| StegoError::Crypto)?;
@@ -148,13 +170,25 @@ impl LayerKeys {
 
     /// A keyed shuffle of `0..count`: the order in which the coder visits the sites, so that
     /// the changes spread over the whole photo.
-    pub(crate) fn order(&self, count: usize) -> Result<Vec<u32>, StegoError> {
+    pub(crate) fn order(&self, count: usize, meter: &Meter<'_>) -> Result<Vec<u32>, StegoError> {
         let count32 = u32::try_from(count).map_err(|_| StegoError::ImageLarge)?;
         let mut order: Vec<u32> = (0..count32).collect();
+        self.shuffle(&mut order, meter)?;
+        Ok(order)
+    }
+
+    /// Puts `items` in the keyed order by the same swaps: afterwards item `k` is the one that was
+    /// at `order(items.len())[k]`, and no list of indexes is needed. Fails when the host asks
+    /// `meter` to stop.
+    pub(crate) fn shuffle<T>(&self, items: &mut [T], meter: &Meter<'_>) -> Result<(), StegoError> {
+        u32::try_from(items.len()).map_err(|_| StegoError::ImageLarge)?;
         let mut stream = ChaCha20::new_from_slices(self.order.as_bytes(), &[0; 12])
             .map_err(|_| StegoError::Crypto)?;
         let mut buffer = [0_u8; 8];
-        for i in (1..order.len()).rev() {
+        for i in (1..items.len()).rev() {
+            if i % STOP_CHECK == 0 {
+                meter.check()?;
+            }
             // Rejection sampling keeps every permutation equally likely.
             let bound = i as u64 + 1;
             let zone = u64::MAX - u64::MAX % bound;
@@ -167,50 +201,71 @@ impl LayerKeys {
                 }
             };
             // `j <= i < count`, which fits `usize`.
-            order.swap(i, j as usize);
+            items.swap(i, j as usize);
         }
-        Ok(order)
+        Ok(())
     }
 }
 
 /// Argon2id of `password` with `salt` at `(memory KiB, passes)` and [`KDF_LANES`] lanes into
-/// `out`. The work area holds every intermediate block of the stretch: pages of its own, locked
-/// where the limit allows and wiped before they are given back. The self-test runs this same
-/// path at a small memory.
+/// `out`. The work area holds every intermediate block of the stretch: on a native system pages
+/// of its own, locked where the limit allows, and wiped before they are given back. The self-test
+/// runs this same path at a small memory.
 pub(crate) fn stretch(
     password: &[u8],
     salt: &[u8],
     (memory_kib, passes): (u32, u32),
     out: &mut [u8],
 ) -> Result<(), StegoError> {
+    // The strict mode's tests run each job many times, on 64 KiB and one pass.
+    #[cfg(test)]
+    let (memory_kib, passes) = if crate::strict::tests::light_stretch() {
+        (64, 1)
+    } else {
+        (memory_kib, passes)
+    };
     let parameters = Params::new(memory_kib, passes, KDF_LANES, Some(out.len()))
         .map_err(|_| StegoError::Crypto)?;
+    // A Block's alignment more, for an area on WebAssembly's heap, which aligns it less.
     let area_bytes = parameters
         .block_count()
         .checked_mul(Block::SIZE)
+        .and_then(|bytes| bytes.checked_add(align_of::<Block>()))
         .ok_or(StegoError::Memory)?;
-    let mut area = WorkArea::new(area_bytes).ok_or(StegoError::Memory)?;
+    let mut area = crate::strict::work_area(area_bytes)?;
     crate::plain::note_stretch(area.is_locked());
     let stretched = Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters)
-        .hash_password_into_with_memory(password, salt, out, blocks(&mut area));
+        .hash_password_into_with_memory(password, salt, out, blocks(area.as_mut_slice()));
     area.as_mut_slice().zeroize();
     stretched.map_err(|_| StegoError::Crypto)
 }
 
-/// The work area as Argon2 blocks (a deliberate copy of `blocks` in mhfe_core's
-/// `src/engine/native.rs`, CORE-10: a change goes to both).
+/// The area as Argon2 blocks, from its first byte where a Block may start: pages start on a page
+/// boundary, but WebAssembly's heap aligns less than a Block's 64. A deliberate copy of `blocks`
+/// in mhfe_core's `src/engine/native.rs`, which runs on pages only (CORE-10).
 #[allow(
     unsafe_code,
     reason = "RustCrypto takes its memory as Blocks, and bytes become Blocks through a raw pointer"
 )]
-fn blocks(work_area: &mut WorkArea) -> &mut [Block] {
-    let area = work_area.as_mut_slice();
-    let count = area.len() / Block::SIZE;
-    // SAFETY: pages start on a page boundary, which meets a Block's alignment of 64; `count`
-    // Blocks fit in the area; a Block is 128 u64, of which every bit pattern is valid; and the
-    // result borrows the pages exclusively, as `area` did.
-    unsafe { std::slice::from_raw_parts_mut(area.as_mut_ptr().cast::<Block>(), count) }
+fn blocks(area: &mut [u8]) -> &mut [Block] {
+    let skip = area
+        .as_ptr()
+        .align_offset(align_of::<Block>())
+        .min(area.len());
+    let room = &mut area[skip..];
+    let count = room.len() / Block::SIZE;
+    // An area too short for one Block may end before the boundary; Argon2 then refuses.
+    if count == 0 {
+        return &mut [];
+    }
+    // SAFETY: `room` starts at a Block's alignment; `count` Blocks fit in it, a Block being
+    // exactly `Block::SIZE` bytes (asserted below); a Block is 128 u64, of which every bit
+    // pattern is valid; and the result borrows `room` exclusively.
+    unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast::<Block>(), count) }
 }
+
+// `blocks` counts a Block as exactly its 1 KiB of words.
+const _: () = assert!(size_of::<Block>() == Block::SIZE);
 
 #[cfg(test)]
 mod tests {
@@ -237,7 +292,7 @@ mod tests {
     fn layers_and_rules_get_different_keys_and_orders() {
         let keys = Keys {
             root: {
-                let mut root = Secret::with_capacity(KEY_BYTES);
+                let mut root = crate::strict::with_capacity(KEY_BYTES).unwrap();
                 root.push(&[7; KEY_BYTES]).unwrap();
                 root
             },
@@ -247,11 +302,31 @@ mod tests {
         let c = keys.layer(Layer::Hidden, 1).unwrap();
         assert_ne!(a.coder, b.coder);
         assert_ne!(a.cipher(), c.cipher());
-        let order = a.order(1000).unwrap();
+        let order = a.order(1000, &Meter::idle()).unwrap();
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, (0..1000).collect::<Vec<u32>>());
-        assert_ne!(order, b.order(1000).unwrap());
+        assert_ne!(order, b.order(1000, &Meter::idle()).unwrap());
+        // Shuffled in place, any list ends in the keyed order: what a reader takes for the lane.
+        let items: Vec<i32> = (0..1000).map(|i| i * 7 - 300).collect();
+        let mut shuffled = items.clone();
+        a.shuffle(&mut shuffled, &Meter::idle()).unwrap();
+        let by_order: Vec<i32> = order.iter().map(|&i| items[i as usize]).collect();
+        assert_eq!(shuffled, by_order);
+    }
+
+    #[test]
+    fn blocks_start_on_a_block_boundary_wherever_the_area_starts() {
+        let mut bytes = vec![0_u8; 3 * Block::SIZE + 2 * align_of::<Block>()];
+        for start in 0..align_of::<Block>() {
+            let blocks = blocks(&mut bytes[start..]);
+            assert_eq!(blocks.as_ptr().addr() % align_of::<Block>(), 0);
+            assert_eq!(blocks.len(), 3);
+        }
+        // Shorter than one Block, wherever it starts: no Blocks.
+        let aligned = bytes.as_ptr().align_offset(align_of::<Block>());
+        assert!(blocks(&mut bytes[aligned + 1..aligned + 11]).is_empty());
+        assert!(blocks(&mut bytes[..0]).is_empty());
     }
 
     #[test]

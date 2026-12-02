@@ -1,0 +1,354 @@
+//! stego-lab writes and checks the files of the detectability measurements through stego-core
+//! itself, so that what is measured is what the program writes. Its commands (`write`, `read`,
+//! `selection`, `admit`) are described in the crate's docs/TECHNICAL.md, "The stego-lab tool". No
+//! secret passes through it (synthetic messages, keys from seeds), so it isolates nothing; it reads
+//! and writes only the files named on its command line and opens no network connection.
+
+mod json;
+
+use json::{Object, number, numbers, string};
+use std::process::ExitCode;
+use std::time::Instant;
+use stego_core::research::{Measurement, Plan, RecordStats, read_back, selection_channel, write};
+use stego_core::{Cover, Settings, StegoError};
+
+/// Why the tool stopped.
+enum Failure {
+    /// A wrong command line; the text says what is expected.
+    Usage(String),
+    /// stego-core refused the job.
+    Refused(StegoError),
+    /// A file could not be read or written.
+    File(String, std::io::Error),
+}
+
+impl From<StegoError> for Failure {
+    fn from(error: StegoError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(code) => code,
+        Err(Failure::Usage(text)) => {
+            eprintln!("stego-lab: {text}");
+            ExitCode::from(2)
+        }
+        Err(Failure::Refused(error)) => {
+            println!(
+                "{}",
+                Object::default().text("error", &error.to_string()).finish()
+            );
+            ExitCode::from(3)
+        }
+        Err(Failure::File(path, error)) => {
+            eprintln!("stego-lab: {path}: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<ExitCode, Failure> {
+    match args.first().map(String::as_str) {
+        Some("write") => command_write(&args[1..]),
+        Some("read") => command_read(&args[1..]),
+        Some("selection") => command_selection(&args[1..]),
+        Some("admit") => command_admit(&args[1..]),
+        Some("--version") => {
+            println!("stego-lab {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => Err(Failure::Usage(
+            "usage: stego-lab write|read|selection|admit … (see the crate's documentation)"
+                .to_owned(),
+        )),
+    }
+}
+
+fn read_cover(path: &str) -> Result<Cover, Failure> {
+    let bytes = std::fs::read(path).map_err(|e| Failure::File(path.to_owned(), e))?;
+    Ok(Cover::new(bytes)?)
+}
+
+fn save(path: &str, bytes: &[u8]) -> Result<(), Failure> {
+    std::fs::write(path, bytes).map_err(|e| Failure::File(path.to_owned(), e))
+}
+
+/// The settings of a profile, `MODE/RULE/MODEL[,KEY=VALUE…]` as stego-core reads it; the planned
+/// rate is the command's RATE, so a profile names none.
+fn profile(text: &str) -> Result<Settings, Failure> {
+    // Any rate key, even the default's: the measurement's rate is RATE alone.
+    if text
+        .split(',')
+        .any(|pair| pair == "rate" || pair.starts_with("rate="))
+    {
+        return Err(Failure::Usage(format!(
+            "profile {text:?} names a rate; give it as RATE"
+        )));
+    }
+    Settings::from_profile(text).map_err(|error| match error {
+        StegoError::Profile => Failure::Usage(format!(
+            "profile {text:?} is not MODE/RULE/MODEL[,KEY=VALUE…] with a known mode, rule and model, or names a rule its mode does not use"
+        )),
+        other => Failure::Refused(other),
+    })
+}
+
+fn number_arg<T: std::str::FromStr>(name: &str, text: &str) -> Result<T, Failure> {
+    text.parse()
+        .map_err(|_| Failure::Usage(format!("{name} {text:?} is not a number")))
+}
+
+fn plan(profile_text: &str, rate: &str, share: &str, seed: &str) -> Result<Plan, Failure> {
+    Ok(Plan {
+        settings: profile(profile_text)?,
+        rate: number_arg("RATE", rate)?,
+        share: number_arg("SHARE", share)?,
+        seed: number_arg("SEED", seed)?,
+    })
+}
+
+fn command_write(args: &[String]) -> Result<ExitCode, Failure> {
+    let [
+        cover,
+        profile_text,
+        rate,
+        share,
+        seed,
+        out_jpeg,
+        out_changes,
+        out_pmap,
+    ] = args
+    else {
+        return Err(Failure::Usage(
+            "usage: stego-lab write COVER PROFILE RATE SHARE SEED OUT_JPEG OUT_CHANGES OUT_PMAP"
+                .to_owned(),
+        ));
+    };
+    let plan = plan(profile_text, rate, share, seed)?;
+    let cover = read_cover(cover)?;
+    let started = Instant::now();
+    let measured = write(&cover, &plan)?;
+    let seconds = started.elapsed().as_secs_f64();
+    save(out_jpeg, &measured.file)?;
+    save(out_changes, &change_file(&measured))?;
+    save(out_pmap, &floats(&measured.expected_per_block))?;
+    println!("{}", report(&measured, &plan, profile_text, seconds));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn command_read(args: &[String]) -> Result<ExitCode, Failure> {
+    let [
+        stego,
+        profile_text,
+        rate,
+        share,
+        seed,
+        secret_bytes,
+        decoy_bytes,
+    ] = args
+    else {
+        return Err(Failure::Usage(
+            "usage: stego-lab read STEGO PROFILE RATE SHARE SEED SECRET_BYTES DECOY_BYTES|-"
+                .to_owned(),
+        ));
+    };
+    let plan = plan(profile_text, rate, share, seed)?;
+    let decoy = match decoy_bytes.as_str() {
+        "-" => None,
+        text => Some(number_arg("DECOY_BYTES", text)?),
+    };
+    let recovered = read_back(
+        &read_cover(stego)?,
+        &plan,
+        number_arg("SECRET_BYTES", secret_bytes)?,
+        decoy,
+    )?;
+    println!(
+        "{}",
+        Object::default()
+            .raw("recovered", if recovered { "true" } else { "false" })
+            .finish()
+    );
+    Ok(if recovered {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(4)
+    })
+}
+
+fn command_selection(args: &[String]) -> Result<ExitCode, Failure> {
+    let [cover, profile_text, rate, out_beta] = args else {
+        return Err(Failure::Usage(
+            "usage: stego-lab selection COVER PROFILE RATE OUT_BETA".to_owned(),
+        ));
+    };
+    let settings = profile(profile_text)?;
+    let rate: f64 = number_arg("RATE", rate)?;
+    let beta = selection_channel(&read_cover(cover)?, &settings, rate)?;
+    save(out_beta, &floats(&beta))?;
+    let expected: f64 = beta.iter().map(|&p| f64::from(p)).sum();
+    println!(
+        "{}",
+        Object::default()
+            .text("profile", profile_text)
+            .num("rate", rate)
+            .num("expected_changes", expected)
+            .int("coefficients", beta.len() as i128)
+            .finish()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One line per file: taken or refused, and what it holds besides the main image.
+fn command_admit(files: &[String]) -> Result<ExitCode, Failure> {
+    if files.is_empty() {
+        return Err(Failure::Usage("usage: stego-lab admit FILE…".to_owned()));
+    }
+    for file in files {
+        let line = Object::default().text("file", file);
+        let line = match std::fs::read(file) {
+            Err(error) => line.text("unreadable", &error.to_string()),
+            Ok(bytes) => match Cover::new(bytes) {
+                Err(error) => line.text("refused", &format!("{error:?}")),
+                Ok(cover) => {
+                    let info = cover.info();
+                    let writable = cover
+                        .writable()
+                        .map_or_else(|e| format!("{e:?}"), |()| "yes".to_owned());
+                    line.int("extra_images", info.extra_images as i128)
+                        .text("after_image", &format!("{:?}", info.after_image))
+                        .int("file_bytes", info.file_bytes as i128)
+                        .text("writable", &writable)
+                        .text(
+                            "camera_memory",
+                            if info.camera_memory { "yes" } else { "no" },
+                        )
+                }
+            },
+        };
+        println!("{}", line.finish());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The changes as `u64` count, then for each `u32` block row, `u32` block column, `u8` position in
+/// natural order and `i8` change, all little-endian.
+fn change_file(measured: &Measurement) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + measured.changes.len() * 10);
+    out.extend((measured.changes.len() as u64).to_le_bytes());
+    for &(row, column, position, delta) in &measured.changes {
+        // Block rows and columns of a JPEG fit 16 bits.
+        out.extend((row as u32).to_le_bytes());
+        out.extend((column as u32).to_le_bytes());
+        out.push(position);
+        out.extend(delta.to_le_bytes());
+    }
+    out
+}
+
+/// `f32` values, little-endian.
+fn floats(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn record_json(r: &RecordStats) -> String {
+    Object::default()
+        .text("coder", r.coder)
+        .int("bits", r.bits as i128)
+        .raw("layer_bits", &numbers(&r.layer_bits, |b| b.to_string()))
+        .int("sites", r.sites as i128)
+        .int("one_way", r.one_way as i128)
+        .int("wet", r.wet as i128)
+        .int("changes", r.changes as i128)
+        .raw("free", &r.free.map_or("null".to_owned(), |f| f.to_string()))
+        .num("distortion", r.distortion)
+        .num("lambda", r.lambda)
+        .num("expected_changes", r.expected_changes)
+        .num("expected_distortion", r.expected_distortion)
+        .raw("balance", &numbers(&r.balance, number))
+        .int("kept_round", r.kept_round as i128)
+        .finish()
+}
+
+fn report(measured: &Measurement, plan: &Plan, profile_text: &str, seconds: f64) -> String {
+    let settings = &plan.settings;
+    let records: Vec<String> = measured.records.iter().map(record_json).collect();
+    let mut flows = Object::default();
+    for (b, row) in measured.flows.iter().enumerate() {
+        flows = flows.raw(&format!("b{b}{}", b + 1), &numbers(row, |v| v.to_string()));
+    }
+    let bits: usize = measured.records.iter().map(|r| r.bits).sum();
+    Object::default()
+        .text("payload", &format!("rate:{}", plan.rate))
+        .int("seed", plan.seed)
+        .text("profile", profile_text)
+        .text("mode", settings.mode.short_name())
+        .text("rule", measured.rule.name())
+        .text("model", settings.cost_model.short_name())
+        .text("tuning", &settings.tuning.to_string())
+        .num("share", plan.share)
+        .int("sites", measured.sites as i128)
+        .int("nonzero_ac", measured.nonzero_ac as i128)
+        .raw(
+            "full_blocks",
+            &numbers(&[measured.full_blocks.0, measured.full_blocks.1], |v| {
+                v.to_string()
+            }),
+        )
+        .int("bits", bits as i128)
+        .num(
+            "rate_coded",
+            bits as f64 / measured.nonzero_ac.max(1) as f64,
+        )
+        .int("changes", measured.changes.len() as i128)
+        .int("secret_bytes", measured.secret_bytes as i128)
+        .raw(
+            "decoy_bytes",
+            &measured
+                .decoy_bytes
+                .map_or("null".to_owned(), |d| d.to_string()),
+        )
+        .raw("records", &format!("[{}]", records.join(",")))
+        .raw("flows", &flows.finish())
+        .raw("delta", &numbers(&measured.delta, |v| v.to_string()))
+        .num("shift", measured.shift)
+        .raw(
+            "read_back",
+            if measured.read_back { "true" } else { "false" },
+        )
+        .int("file_bytes", measured.file.len() as i128)
+        .num("seconds", seconds)
+        .raw("version", &string(env!("CARGO_PKG_VERSION")))
+        .finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stego_core::{CostModel, Mode, SiteRule};
+
+    #[test]
+    fn a_profile_names_mode_rule_model_and_tuning() {
+        let settings =
+            profile("nested/ones10/jmipod,mul12=1.5,loop=8").unwrap_or_else(|_| panic!());
+        assert_eq!(settings.mode, Mode::Nested);
+        assert_eq!(settings.site_rule, SiteRule::Ones10);
+        assert_eq!(settings.cost_model, CostModel::JMiPod);
+        assert_eq!(settings.tuning.to_string(), "mul12=1.5,loop=8");
+        for bad in [
+            "standard/grow1",
+            "standard/grow1/juniward/x",
+            "standard/grow2/juniward",
+            "x/grow1/juniward",
+            "standard/grow1/juniward,loop=99",
+            "standard/grow1/juniward,rate=0.1",
+            "standard/grow1/juniward,rate=0.05",
+            "decoy/frozen1/juniward",
+        ] {
+            assert!(profile(bad).is_err(), "{bad}");
+        }
+    }
+}

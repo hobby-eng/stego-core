@@ -56,7 +56,7 @@ pub fn startup_self_test() -> SelfTest {
         ("XChaCha20-Poly1305: draft-irtf-cfrg-xchacha A.1", xchacha),
         ("Argon2id: RFC 9106 5.3", argon2id),
         (
-            "Argon2id through the key path's own pages equals the library's path (64 KiB, 1 lane)",
+            "Argon2id through the key path's own work area equals the library's path (64 KiB, 1 lane)",
             stretch,
         ),
         ("Reed–Solomon: 01 02 03 04 gives parity 45 5E", reed_solomon),
@@ -204,7 +204,7 @@ fn argon2id() -> bool {
         && tag.as_slice() == hex("0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
 }
 
-/// The product stretches in pages of its own (`keys::stretch`); the RFC check above runs the
+/// The product stretches in a work area of its own (`keys::stretch`); the RFC check above runs the
 /// library's own memory. Both paths at the same small settings must agree.
 fn stretch() -> bool {
     let (password, salt) = (b"public-test-password", [42_u8; 32]);
@@ -280,7 +280,7 @@ fn shamir() -> bool {
 fn further_shares() -> bool {
     let at = |pick: [usize; 3], point: u8| {
         let chosen: Vec<&[u8]> = pick.iter().map(|&i| &HAND_SHARES[i][..]).collect();
-        let share = crate::threshold::share_at(&chosen, point);
+        let share = crate::threshold::share_at(&chosen, point).ok()?;
         share.get(..5).map(<[u8]>::to_vec)
     };
     let sixth = [0x06, 0x0e, 0x70, 0xe7, 0x90];

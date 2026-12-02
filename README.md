@@ -1,7 +1,7 @@
 # stego-core
 
 > [!WARNING]
-> **Draft, not ready for production.** stego-core is an early draft: the code, the API, the defaults and the record format will still change, files written now may not open in later versions, and no independent cryptographer has reviewed it. Do not rely on it for anything you cannot afford to lose, and keep the originals.
+> **Research prototype, not ready for production.** This version holds every mode, site rule, cost model and cost tuning that the detectability measurements compare, so that the measurements test this code itself; which of them hides well is not known yet. The release after the measurements keeps only those that pass. The code, the API, the defaults and the record format will still change, files written now may not open in later versions, and no independent cryptographer has reviewed it. Do not rely on it for anything you cannot afford to lose, and keep the originals.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
@@ -23,10 +23,15 @@ The [documentation index](docs/README.md) lists the guides; [How it works](docs/
 
 - **Standard mode.** One message per photo, written with ±1 changes of the photo's own JPEG coefficients. A syndrome-trellis code (STC) chooses the fewest and least visible changes.
 - **Decoy mode.** A decoy message with its own password, and the real secret hidden in the directions of the decoy's changes (a wet-paper code). Whoever has only the decoy password sees the decoy and cannot tell whether a secret exists: a decoy written alone looks the same.
+- **Nested mode.** The decoy is a standard record that always keeps a quarter of its body as padding; the secret, sealed under its own password, sits in that padding. Opening the secret takes the decoy password first, then the secret's. The secret is up to about two thirds of the decoy's size, and a short decoy has no room for one; `fit` gives it exactly. Whoever has only the decoy password sees random padding either way: it can tell the nested form, never whether a secret is inside.
+- **Separate mode.** The secret is a record of its own in a part of the photo that its password chooses, and the decoy is a standard record over the rest; each opens with its own password alone, and the secret may be of any size. Whoever holds the original photo can count more changes than the decoy needs.
+- **Site rules**, which decide which coefficients may change and how: three that keep zeros and ones apart (`frozen1`, `grow1`, `keep2`), four that let zeros change at some or all frequencies (`hfz6`, `hfz8`, `hfz10`, `full`), and two that let a few ones of each block reach zero (`shrink1`: one per block; `ones10`: at most a tenth of a block's ones, either way).
 - **Cost models**, which decide where a change is least visible: J-UNIWARD (image texture), J-MiPOD (a statistical model of the noise), J-CRFW (J-MiPOD plus neighbouring blocks), UERD (block energy; fast and older).
+- **Cost tuning** (`Tuning`): prices of the moves that make or remove a zero or cross between one and two, a price for leaving a magnitude class that a block holds little of, rounds that hold the count of each magnitude at each frequency, and J-UNIWARD's constant σ. A reader needs none of it.
 - **Read-back check.** Before any file is returned, every new photo is read back with each password, and each message's SHA-256 must match.
 - **Self-test.** `startup_self_test` checks every part against published known answers (SHA-256, HKDF, XChaCha20-Poly1305, Argon2id, Reed–Solomon) and round trips in milliseconds; a host runs it at every start and keeps its controls closed if a check fails. `full_self_test` adds the default password stretch and a whole hiding job.
 - **Reports** with every technical detail of a job: mode, model, changes, rate, key derivation, cipher.
+- **Measurements.** The `research` feature and the `stego-lab` tool in [`lab/`](lab/src/main.rs) write the measured files through this same code, with keys and random bytes from a seed so that each file can be made again; a program that hides secrets never turns the feature on. See [How it works](docs/TECHNICAL.md#measurements).
 
 ## Several photos
 
@@ -45,14 +50,18 @@ Each password is stretched with Argon2id. The person may raise two numbers: the 
 
 ## Protection while it runs
 
-Passwords, messages, their parts on the way to the photos and keys live in pages of their own, locked against swap or in Linux's secret memory, between guard pages, kept out of core dumps and wiped when dropped. Locking stops at the system's limit, 8 MiB by default on Linux; beyond it the pages are used unlocked, and the report of each job says whether everything stayed locked. The protection comes from the workspace's shared crate `secret-protection-core`, re-exported as `stego_core::protect`: a host program runs the secret work in an isolated worker process, or isolates its own process, and refuses to read a secret when a protection it requires is missing. See [How it works](docs/TECHNICAL.md#protection).
+Passwords, messages, their parts on the way to the photos and keys live in pages of their own, locked against swap or in Linux's secret memory, between guard pages, left out of crash dumps as far as each system allows (on Windows, of its error reports only) and wiped when dropped; in the browser build they are the engine's ordinary memory, wiped when dropped. Locking stops at the system's limit, 8 MiB by default on Linux; beyond it the pages are used unlocked, and the report of each job says whether everything stayed locked. The stack below each job is overwritten after it, where keys and hash states stay. The protection comes from the workspace's shared crate `secret-protection-core`, re-exported as `stego_core::protect`: a host program runs the secret work in an isolated worker process, or isolates its own process, and refuses to read a secret when a protection it requires is missing; a host that registers `protect::ZeroingAllocator` as its global allocator has the copies its libraries free on the heap wiped too. A job run as `strict(|| hide(…))` goes further: on a stack of its own in protected pages, it refuses with `NotGuaranteed`, before a secret byte goes in, any page the system does not lock and keep out of dumps and child processes, the pages of the password and message it is given included, rather than run with less; such a job locks the stretch's memory, its 1 MiB stack and a page for each secret, so it needs a lock limit of about 130 MiB at the default memory level; Windows and browsers give no such stack, the BSDs' stacks lack protections, and on Apple's systems only the host's core limit keeps its pages out of a dump. See [How it works](docs/TECHNICAL.md#protection).
 
 ## Limits
 
-- Baseline JPEG only for now. Progressive files and files with data after the image (extra images, depth maps) are refused.
-- Large photos work at any size. A job needs about 0.5 GB of memory for a 12-megapixel photo and 1.8 GB for 48 megapixels; the program shows the figure for each photo and warns when the device has less free memory.
+- Baseline and extended sequential JPEG only for now; progressive files are refused.
+- Data after the image is kept when its kind is known: extra MPF images such as camera previews and Apple's HDR gain map, Samsung's records, the debug data of Pixel, Huawei and OnePlus cameras, OM System's focus block, Sony's hidden block, zeros; the previews of Canon, Nikon, Sony, Panasonic, Leica, OM System and Olympus cameras go where the camera itself would put them. A photo with a Motion Photo video, a content credential (C2PA), from Panasonic's GH6 or with vendor data of an unknown kind is refused ([Data after the image](docs/TECHNICAL.md#data-after-the-image)). Canon, Panasonic, Leica, OM System, Olympus and OnePlus cameras leave bytes of earlier photos in their files, at places of their memory that a change of the image's length could not keep. Such a photo opens and reads, but nothing is written into it unless that memory is blank, and a OnePlus one never (`Layout`; of the 308 public originals with a preview from Canon, Panasonic other than the GH6, Leica, OM System and Olympus, 22 can be written into, none of OnePlus's 111, and every Nikon and Sony one sampled). The photo the camera takes next keeps this one's original bytes the same way, so `PhotoInfo::camera_memory` tells a host to warn that the original and the photos taken just before and after must stay private ([Camera memory after the image](docs/TECHNICAL.md#camera-memory-after-the-image)).
+- EXIF thumbnails and MPF previews are kept as they are. A thumbnail that someone could make again exactly from the photo would show the change; none of a sample of 392 thumbnails and 153 previews from public phone and camera originals could be made again by the steps tried. A thumbnail made before compression still gives a trained detector a little help, and so may a gain map; neither is measured on whole phone photos yet ([Reduced copies and gain maps](docs/TECHNICAL.md#reduced-copies-and-gain-maps)).
+- The rules that move zeros or make them (`full`, `hfz6`, `hfz8`, `hfz10`, `shrink1`, `ones10`) need a Huffman table that codes every run and size, as the standard tables do; a photo whose table was made for its own symbols refuses them.
+- In the nested and separate modes only the decoy of a set of several photos can be given a further photo; the secret's part cannot yet.
+- Photos work up to about 4 gigapixels, and in a browser up to about 50 megapixels, since a browser module cannot recover when memory runs out. Under the default settings, writing with its check needs about 0.23 GB of memory for a 12-megapixel photo, 0.38 GB for 37 megapixels and 1.4 GB for 150 megapixels, and reading a little less; a rule over every AC position with balancing rounds takes about 0.66 GB at 12 megapixels. `Capacity::memory_bytes` gives a host the figure for each photo, so that it can warn when the device has less free memory ([Memory](docs/TECHNICAL.md#memory)).
 - Keep the written files byte for byte. Recompression, resizing, editing and most messengers destroy the records.
-- Statistical undetectability is not established yet. The recommended room uses 0.05 bits per non-zero coefficient until the measurements set it.
+- Statistical undetectability is not established yet. The recommended room uses the planned rate α, 0.05 bits per non-zero coefficient unless the host chooses another, until the measurements set it.
 
 ## Use from Rust
 
@@ -73,7 +82,11 @@ fn example(photo: Vec<u8>, random: &mut dyn Random) -> Result<(), StegoError> {
 }
 ```
 
-The host supplies the photo bytes and a cryptographic random source, and saves the results.
+The host supplies the photo bytes and a cryptographic random source, and saves the results. What else a program's window needs comes from the core as well:
+
+- **Files.** `inspect` describes any file for a details window and names the format of one the core does not take yet (`Format`: HEIF, JPEG XL, the raw formats, MP3, AC-3 and others). `Cover::capacity` gives a photo's room and its job's memory, and `fit` tells whether a message fits a set and by how much it is short.
+- **Methods.** `Settings` holds the mode, site rule, cost model, cost tuning and the planned rate α (`Rate`). `Settings::profile` writes the whole choice as one line, such as `standard/ones10/jmipod,loop=8,rate=0.02`, and `Settings::from_profile` reads it back. `Settings::PROFILES` lists the profiles the measurements test. `Mode::ALL`, `SiteRule::ALL`, `CostModel::ALL` and `Tuning::KEYS` name and describe every choice.
+- **Long jobs.** `hide_monitored`, `reveal_monitored`, `reveal_behind_monitored` and `extend_monitored` tell a `Monitor` the step (`Step`), the photo and the work done and whole (`Progress`). They return `StegoError::Stopped` at their next checkpoint after the monitor asks, keeping nothing ([Progress and stopping](docs/TECHNICAL.md#progress-and-stopping)).
 
 ## License
 

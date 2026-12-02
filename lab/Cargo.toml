@@ -1,0 +1,27 @@
+[package]
+name = "stego-lab"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+description = "The detectability measurements' writer: real files through stego-core, with seeded keys"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# The only crate that turns on the `research` feature; the library's own builds never do.
+stego-core = { path = "..", features = ["research"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+too_many_lines = "deny"
+mod_module_files = "deny"
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"

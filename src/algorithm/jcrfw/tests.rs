@@ -21,7 +21,7 @@ impl Gaussian {
 }
 
 /// Coefficients that shrink with frequency; quality-75-like steps; a few textured blocks.
-fn sample_plane(wide: usize, high: usize, seed: u64) -> DctPlane {
+fn sample_plane(wide: usize, high: usize, seed: u64) -> DctPlane<'static> {
     let mut rng = Gaussian(seed);
     let mut quant = [0_u16; BLOCK];
     for (k, q) in quant.iter_mut().enumerate() {
@@ -51,12 +51,12 @@ fn sample_plane(wide: usize, high: usize, seed: u64) -> DctPlane {
     }
 }
 
-fn all(plane: &DctPlane) -> (Vec<usize>, Vec<Permitted>) {
-    let positions: Vec<usize> = (0..plane.coefficients.len()).collect();
+fn all(plane: &DctPlane) -> (Vec<u32>, Vec<Permitted>) {
+    let positions: Vec<u32> = (0..plane.coefficients.len() as u32).collect();
     let permitted = positions
         .iter()
-        .map(|p| {
-            if p % BLOCK == 0 {
+        .map(|&p| {
+            if (p as usize).is_multiple_of(BLOCK) {
                 Permitted::None
             } else {
                 Permitted::Both
@@ -140,7 +140,7 @@ fn model_matches_the_whole_image_reference() {
         let (positions, _) = all(&plane);
         let both = vec![Permitted::Both; positions.len()];
         let selection = Selection::new(&plane, &positions, &both).unwrap();
-        let model = statistics::model(&plane, &selection);
+        let model = statistics::model(&plane, &selection, &Meter::idle()).unwrap();
         let expected = reference::variances(&plane);
         for (k, (g, e)) in model.variance.iter().zip(&expected).enumerate() {
             assert!(
@@ -195,7 +195,7 @@ fn s_uniward_block_weights_match_brute_force() {
     }
     // A flat plane has zero residuals: every pixel costs Σ_k (Σ|f|)², the maximum.
     let mut flat = sample_plane(2, 2, 9);
-    flat.coefficients.fill(0);
+    flat.coefficients.to_mut().fill(0);
     let weights = weights::block_weights(&flat, &[true; 4]);
     let textured = weights::block_weights(&sample_plane(2, 2, 9), &[true; 4]);
     assert!(weights.iter().zip(&textured).all(|(f, t)| f > t));
@@ -245,7 +245,8 @@ fn solution_carries_the_payload_and_satisfies_the_coupled_condition() {
             assert!((total - bits).abs() <= 2e-9 * bits, "{bits}: {total}");
             // Recompute FI from the final β and check β·FI = λ log2(1/β − 2).
             let selection = Selection::new(&plane, &positions, &permitted).unwrap();
-            let coupling = Coupling::new(&crf, &plane, &positions, &selection);
+            let coupling =
+                Coupling::new(&crf, &plane, &positions, &selection, &Meter::idle()).unwrap();
             for (i, &b) in beta.iter().enumerate() {
                 if permitted[i] != Permitted::Both || b < 1e-6 {
                     continue;
@@ -264,12 +265,12 @@ fn contract_order_subsets_and_costs() {
     let (positions, permitted) = all(&plane);
     let crf = JCrfw::default();
     // Permutation gives the same bits.
-    let mut keyed: Vec<usize> = positions.clone();
+    let mut keyed: Vec<u32> = positions.clone();
     let mut rng = Gaussian(3);
     for i in (1..keyed.len()).rev() {
         keyed.swap(i, (rng.uniform() * (i + 1) as f64) as usize);
     }
-    let keyed_permitted: Vec<Permitted> = keyed.iter().map(|&p| permitted[p]).collect();
+    let keyed_permitted: Vec<Permitted> = keyed.iter().map(|&p| permitted[p as usize]).collect();
     let first = crf
         .change_probabilities(&plane, &positions, &permitted, 5000.0)
         .unwrap();
@@ -280,14 +281,15 @@ fn contract_order_subsets_and_costs() {
     assert_eq!(first.lambda.to_bits(), second.lambda.to_bits());
     assert_eq!(first.energy.to_bits(), second.energy.to_bits());
     assert_eq!(first.entropy_bits.to_bits(), second.entropy_bits.to_bits());
-    for (i, &p) in keyed.iter().enumerate() {
+    for (i, p) in keyed.iter().map(|&p| p as usize).enumerate() {
         assert_eq!(shuffled[i].to_bits(), sorted[p].to_bits());
     }
     // Costs: infinite where wet, ln(1/β − 2) elsewhere, symmetric.
     let costs = crf.costs(&plane, &positions, &permitted, 5000.0).unwrap();
-    assert_eq!(costs.plus, costs.minus);
-    assert_eq!(costs.plus, first.rho);
-    for ((&c, &b), p) in costs.plus.iter().zip(sorted).zip(&permitted) {
+    let (plus, minus): (Vec<f64>, Vec<f64>) = costs.iter().unzip();
+    assert_eq!(plus, minus);
+    assert_eq!(plus, first.rho);
+    for ((&c, &b), p) in plus.iter().zip(sorted).zip(&permitted) {
         if *p == Permitted::None {
             assert!(c.is_infinite() && b == 0.0);
         } else {
@@ -295,14 +297,24 @@ fn contract_order_subsets_and_costs() {
         }
     }
     // A sparse subset gets the statistics of the full plane bit for bit.
-    let subset: Vec<usize> = (0..400)
-        .map(|i| (i * 7_919 + 13) % positions.len())
+    let subset: Vec<u32> = (0..400)
+        .map(|i| ((i * 7_919 + 13) % positions.len()) as u32)
         .collect();
     let both = vec![Permitted::Both; subset.len()];
     let full = vec![Permitted::Both; positions.len()];
-    let sparse = statistics::model(&plane, &Selection::new(&plane, &subset, &both).unwrap());
-    let dense = statistics::model(&plane, &Selection::new(&plane, &positions, &full).unwrap());
-    for (i, &p) in subset.iter().enumerate() {
+    let sparse = statistics::model(
+        &plane,
+        &Selection::new(&plane, &subset, &both).unwrap(),
+        &Meter::idle(),
+    )
+    .unwrap();
+    let dense = statistics::model(
+        &plane,
+        &Selection::new(&plane, &positions, &full).unwrap(),
+        &Meter::idle(),
+    )
+    .unwrap();
+    for (i, p) in subset.iter().map(|&p| p as usize).enumerate() {
         assert_eq!(sparse.variance[i].to_bits(), dense.variance[p].to_bits());
     }
     // Errors and the zero payload follow J-MiPOD.
@@ -340,12 +352,12 @@ fn effective_information_follows_the_paper_formula() {
         .unwrap()
         .beta;
     let selection = Selection::new(&plane, &positions, &permitted).unwrap();
-    let coupling = Coupling::new(&crf, &plane, &positions, &selection);
-    let model = statistics::model(&plane, &selection);
+    let coupling = Coupling::new(&crf, &plane, &positions, &selection, &Meter::idle()).unwrap();
+    let model = statistics::model(&plane, &selection, &Meter::idle()).unwrap();
     let block_weight = weights::block_weights(&plane, &[true; 30]);
     let mode_weight = weights::mode_weights(weights::heavy_modes(&plane.quant));
     let wide = plane.blocks_wide;
-    for (i, &p) in positions.iter().enumerate() {
+    for (i, p) in positions.iter().map(|&p| p as usize).enumerate() {
         if permitted[i] != Permitted::Both {
             continue;
         }
@@ -434,7 +446,7 @@ fn s_uniward_matches_conseal_golden_costs() {
 }
 
 /// The plane of `tests/reference/jcrfw_reference.py`.
-fn oracle_plane() -> DctPlane {
+fn oracle_plane() -> DctPlane<'static> {
     DctPlane {
         blocks_wide: 3,
         blocks_high: 2,
@@ -446,7 +458,7 @@ fn oracle_plane() -> DctPlane {
 }
 
 /// Positions of the oracle: blocks 0, 1, 2, 4, 5 and modes 1, 5 and 55 (heavy at quality 95).
-const ORACLE_POSITIONS: [usize; 8] = [1, 65, 129, 257, 321, 55, 119, 5];
+const ORACLE_POSITIONS: [u32; 8] = [1, 65, 129, 257, 321, 55, 119, 5];
 
 fn relative(a: f64, b: f64) -> f64 {
     ((a - b) / b).abs()
@@ -460,9 +472,10 @@ fn statistics_and_weights_match_the_dense_python_oracle() {
     let permitted = [Permitted::Both; 8];
     let selection = Selection::new(&plane, &ORACLE_POSITIONS, &permitted).unwrap();
     let dct = crate::algorithm::jmipod::sampling::Dct::new();
-    let noise = crate::algorithm::jmipod::statistics::global_noise(&plane, &dct);
+    let noise =
+        crate::algorithm::jmipod::statistics::global_noise(&plane, &dct, &Meter::idle()).unwrap();
     assert!(relative(noise, 239.644_372_092_732_2) < 1e-13);
-    let model = statistics::model(&plane, &selection);
+    let model = statistics::model(&plane, &selection, &Meter::idle()).unwrap();
     let variance = [
         21.218_682_113_718_78,
         23.301_799_030_945_36,
@@ -587,11 +600,13 @@ fn replay(crf: &JCrfw, plane: &DctPlane, payload: f64, count: usize) -> Vec<f64>
     let (positions, permitted) = all(plane);
     let (positions, permitted) = (&positions[..], &permitted[..]);
     let selection = Selection::new(plane, positions, permitted).unwrap();
-    let coupling = Coupling::new(crf, plane, positions, &selection);
+    let coupling = Coupling::new(crf, plane, positions, &selection, &Meter::idle()).unwrap();
     let mut beta = vec![0.0; positions.len()];
     let mut ln_fi = vec![0.0; positions.len()];
     for update in 0..count {
-        coupling.refresh(&beta, update == 0, &mut ln_fi);
+        coupling
+            .refresh(&beta, update == 0, &mut ln_fi, &Meter::idle())
+            .unwrap();
         probability::solve(coupling.view(&ln_fi), payload, &mut beta, Output::Beta).unwrap();
     }
     beta
@@ -651,9 +666,9 @@ fn costs_beyond_the_floor_solve_the_condition_with_final_neighbours() {
         .unwrap()
         .beta;
     let selection = Selection::new(&plane, &positions, &permitted).unwrap();
-    let coupling = Coupling::new(&crf, &plane, &positions, &selection);
+    let coupling = Coupling::new(&crf, &plane, &positions, &selection, &Meter::idle()).unwrap();
     let mut checked = 0;
-    for (index, &p) in positions.iter().enumerate() {
+    for (index, p) in positions.iter().map(|&p| p as usize).enumerate() {
         let (uncoupled, coupled) = coupling.terms(index, &beta, false);
         if permitted[index] != Permitted::Both || coupled == 0.0 {
             continue;
@@ -686,12 +701,12 @@ fn variance_floor_applies_in_quantization_steps() {
     let plane = DctPlane {
         blocks_wide: 2,
         blocks_high: 2,
-        coefficients: vec![0; 4 * BLOCK],
+        coefficients: vec![0; 4 * BLOCK].into(),
         quant: [10; BLOCK],
     };
     let (positions, permitted) = all(&plane);
     let selection = Selection::new(&plane, &positions, &permitted).unwrap();
-    let model = statistics::model(&plane, &selection);
+    let model = statistics::model(&plane, &selection, &Meter::idle()).unwrap();
     for (variance, p) in model.variance.iter().zip(&permitted) {
         assert!(*p == Permitted::None || *variance == statistics::VARIANCE_FLOOR);
     }

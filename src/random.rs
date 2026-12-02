@@ -3,8 +3,10 @@
 use crate::StegoError;
 
 /// Fills buffers with cryptographic randomness. A host passes the operating system's or the
-/// browser's source; tests pass a deterministic one through the same trait.
-pub trait Random {
+/// browser's source; tests pass a deterministic one through the same trait. It is `Send`, so that
+/// a host's `&mut dyn Random` goes into a [`crate::strict`] call; a browser module, on one
+/// thread, may keep its script's source in a thread-local.
+pub trait Random: Send {
     /// Fills `bytes` completely.
     ///
     /// # Errors

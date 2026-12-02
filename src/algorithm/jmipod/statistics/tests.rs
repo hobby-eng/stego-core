@@ -146,28 +146,37 @@ fn smoothing_extends_edge_blocks_symmetrically() {
 #[test]
 fn global_wiener_noise_includes_unselected_blocks_and_zero_padded_borders() {
     let mut image = plane(1, 1);
-    image.coefficients.fill(0);
-    assert_eq!(global_noise(&image, &Dct::new()), 0.0);
+    image.coefficients.to_mut().fill(0);
+    assert_eq!(
+        global_noise(&image, &Dct::new(), &Meter::idle()).unwrap(),
+        0.0
+    );
     image.quant[0] = 1;
-    image.coefficients[0] = 1024; // Every centered pixel is 128: the hand result is 944.
+    image.coefficients.to_mut()[0] = 1024; // Every centered pixel is 128: the hand result is 944.
     // The DC inverse uses 1/sqrt(8), so allow its floating-point roundoff.
-    assert!((global_noise(&image, &Dct::new()) - 944.0).abs() < 1e-12);
+    assert!((global_noise(&image, &Dct::new(), &Meter::idle()).unwrap() - 944.0).abs() < 1e-12);
     image = plane(4, 1);
-    let before = global_noise(&image, &Dct::new());
-    image.coefficients[3 * BLOCK] += 1000;
-    assert_ne!(before, global_noise(&image, &Dct::new()));
+    let before = global_noise(&image, &Dct::new(), &Meter::idle()).unwrap();
+    image.coefficients.to_mut()[3 * BLOCK] += 1000;
+    assert_ne!(
+        before,
+        global_noise(&image, &Dct::new(), &Meter::idle()).unwrap()
+    );
 }
 
 #[test]
 fn changing_tile_partition_preserves_fisher_information() {
     let image = plane(7, 5);
-    let positions: Vec<_> = (0..image.coefficients.len()).step_by(37).rev().collect();
+    let positions: Vec<u32> = (0..image.coefficients.len() as u32)
+        .step_by(37)
+        .rev()
+        .collect();
     let flags = vec![Permitted::Both; positions.len()];
     let selection = Selection::new(&image, &positions, &flags).unwrap();
     let dct = Dct::new();
-    let noise = global_noise(&image, &dct);
-    let small = selected_information(&image, &selection, &dct, noise, 1);
-    let large = selected_information(&image, &selection, &dct, noise, 7);
+    let noise = global_noise(&image, &dct, &Meter::idle()).unwrap();
+    let small = selected_information(&image, &selection, (&dct, noise, 1), &Meter::idle()).unwrap();
+    let large = selected_information(&image, &selection, (&dct, noise, 7), &Meter::idle()).unwrap();
     assert_eq!(
         small.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
         large.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
@@ -177,12 +186,15 @@ fn changing_tile_partition_preserves_fisher_information() {
 #[test]
 fn a_sparse_selection_matches_the_same_positions_in_a_full_selection() {
     let image = plane(7, 5);
-    let sparse: Vec<_> = (0..image.coefficients.len()).step_by(37).rev().collect();
-    let full: Vec<_> = (0..image.coefficients.len()).collect();
+    let sparse: Vec<u32> = (0..image.coefficients.len() as u32)
+        .step_by(37)
+        .rev()
+        .collect();
+    let full: Vec<u32> = (0..image.coefficients.len() as u32).collect();
     let sparse_flags: Vec<_> = sparse
         .iter()
-        .map(|p| {
-            if p % BLOCK == 0 {
+        .map(|&p| {
+            if (p as usize).is_multiple_of(BLOCK) {
                 Permitted::None
             } else {
                 Permitted::Both
@@ -191,8 +203,8 @@ fn a_sparse_selection_matches_the_same_positions_in_a_full_selection() {
         .collect();
     let full_flags: Vec<_> = full
         .iter()
-        .map(|p| {
-            if p % BLOCK == 0 {
+        .map(|&p| {
+            if (p as usize).is_multiple_of(BLOCK) {
                 Permitted::None
             } else {
                 Permitted::Both
@@ -201,10 +213,10 @@ fn a_sparse_selection_matches_the_same_positions_in_a_full_selection() {
         .collect();
     let sparse_selection = Selection::new(&image, &sparse, &sparse_flags).unwrap();
     let full_selection = Selection::new(&image, &full, &full_flags).unwrap();
-    let sparse_fi = fisher_information(&image, &sparse_selection);
-    let full_fi = fisher_information(&image, &full_selection);
+    let sparse_fi = fisher_information(&image, &sparse_selection, &Meter::idle()).unwrap();
+    let full_fi = fisher_information(&image, &full_selection, &Meter::idle()).unwrap();
     for (i, &position) in sparse.iter().enumerate() {
-        assert_eq!(sparse_fi[i].to_bits(), full_fi[position].to_bits());
+        assert_eq!(sparse_fi[i].to_bits(), full_fi[position as usize].to_bits());
     }
 }
 
@@ -216,12 +228,20 @@ fn the_default_tile_seam_preserves_selected_coefficients() {
         64 * BLOCK + 8,
         65 * BLOCK + 63,
         129 * BLOCK + 9,
-    ];
+    ]
+    .map(|p| p as u32);
     let selection = Selection::new(&image, &positions, &[Permitted::Both; 4]).unwrap();
     let dct = Dct::new();
-    let noise = global_noise(&image, &dct);
-    let tiled = selected_information(&image, &selection, &dct, noise, TILE_BLOCKS);
-    let single = selected_information(&image, &selection, &dct, noise, 66);
+    let noise = global_noise(&image, &dct, &Meter::idle()).unwrap();
+    let tiled = selected_information(
+        &image,
+        &selection,
+        (&dct, noise, TILE_BLOCKS),
+        &Meter::idle(),
+    )
+    .unwrap();
+    let single =
+        selected_information(&image, &selection, (&dct, noise, 66), &Meter::idle()).unwrap();
     assert_eq!(tiled, single);
 }
 
@@ -244,9 +264,9 @@ fn fisher_information_matches_an_independent_public_synthetic_oracle() {
         (383, 0.0001692262676991655),
     ];
     let image = plane(3, 2);
-    let positions: Vec<_> = expected.iter().map(|&(p, _)| p).collect();
+    let positions: Vec<u32> = expected.iter().map(|&(p, _)| p as u32).collect();
     let selection = Selection::new(&image, &positions, &[Permitted::Both; 12]).unwrap();
-    let actual = fisher_information(&image, &selection);
+    let actual = fisher_information(&image, &selection, &Meter::idle()).unwrap();
     for (&value, &(_, reference)) in actual.iter().zip(&expected) {
         assert!((value / reference - 1.0).abs() < 1e-11);
     }

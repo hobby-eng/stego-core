@@ -3,6 +3,9 @@
 //! that give the message, so the changed bits look like coin flips, as in a file without a hidden
 //! record.
 
+use crate::algorithm::stc::STOP_CHECK;
+use crate::progress::{Meter, Stopped};
+
 /// The second bit of |q|: `⌊|q| / 2⌋ mod 2`. The two neighbours of any |q| >= 2 differ in it.
 #[must_use]
 pub fn magnitude_bit(q: i32) -> u8 {
@@ -37,13 +40,27 @@ fn add_column(acc: &mut [u64], key: u64, position: u64, bits: usize) {
 /// bit is 1.
 #[must_use]
 pub fn syndrome(sites: impl Iterator<Item = (u64, u8)>, key: u64, bits: usize) -> Vec<u64> {
+    // An idle meter never stops.
+    syndrome_by(sites, key, bits, &Meter::idle()).unwrap_or_default()
+}
+
+/// [`syndrome`], asking `meter` every so many sites whether the host wants it to stop.
+pub(crate) fn syndrome_by(
+    sites: impl Iterator<Item = (u64, u8)>,
+    key: u64,
+    bits: usize,
+    meter: &Meter<'_>,
+) -> Result<Vec<u64>, Stopped> {
     let mut acc = vec![0u64; words(bits)];
-    for (position, bit) in sites {
+    for (index, (position, bit)) in sites.enumerate() {
+        if index % STOP_CHECK == 0 {
+            meter.check()?;
+        }
         if bit == 1 {
             add_column(&mut acc, key, position, bits);
         }
     }
-    acc
+    Ok(acc)
 }
 
 /// The k-bit vector of a message given as one bit per byte.

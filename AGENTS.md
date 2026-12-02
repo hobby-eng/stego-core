@@ -7,10 +7,11 @@ Toolchain: Rust 1.99.1 (`rust-toolchain.toml`). On the development machine set `
 Fast gates (CORE-43):
 
 - `cargo fmt --check`
-- `cargo clippy --all-targets -- -D warnings`
-- `cargo test`
+- `cargo clippy --all-targets -- -D warnings` (the library alone, without the `research` feature)
+- `cargo clippy --workspace --all-targets -- -D warnings` (with the `stego-lab` tool, which turns `research` on)
+- `cargo test` and `cargo test --workspace`
 
-Layout: `src/algorithm/` holds the cost models and syndrome codes (no file I/O); `src/jpeg*` the baseline JPEG coefficient codec; `src/sites.rs` the site rules; `src/coding.rs` the three layers; `src/record.rs`, `src/keys.rs` the records and keys; `src/plain.rs` the owner of plaintext on its way, in protected pages; `src/parts.rs`, `src/threshold.rs` sets of several photos; `src/hide.rs`, `src/reveal.rs` the public jobs. `tests/reference/` keeps the Python oracle of the J-CRFW tests.
+Layout: `src/algorithm/` holds the cost models and syndrome codes (no file I/O); `src/jpeg*` the baseline JPEG coefficient codec (`src/jpeg/container*`: what the file holds besides the main image, and the fields that point at it); `src/sites.rs` the site rules; `src/tuning.rs` the cost tuning; `src/coding.rs` the coders; `src/record.rs`, `src/keys.rs` the records and keys; `src/plain.rs` the owner of plaintext on its way, in protected pages; `src/strict.rs` the strict mode, from whose constructors every new `Secret` and `WorkArea` of the crate comes (`clippy.toml` refuses the others; a `research` measurement's public key is the one exception), and whose `check_given` every job that uses the bytes of a password or message it is given runs on them first (`fit` reads only a message's size); `src/parts.rs`, `src/threshold.rs` sets of several photos; `src/hide.rs` (with `src/hide/`: the shared writing path `plan.rs` and one file per mode), `src/reveal.rs` and `src/extend.rs` the public jobs; `src/research.rs` the measurements' entry points (feature `research`), used only by the `stego-lab` tool in `lab/`. `tests/reference/` keeps the Python oracle of the J-CRFW tests.
 
 ## Audits
 

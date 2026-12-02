@@ -81,18 +81,22 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// Checks that only one-bit padding follows the last block of the interval.
-    pub(crate) fn finish(mut self) -> Result<(), StegoError> {
+    /// Checks the padding after the last block of the interval and returns its bit: one-bits as
+    /// T.81 asks, or zero-bits as some cameras (Samsung's) write; `None` when there is none.
+    /// Mixed bits cannot be written again.
+    pub(crate) fn finish(mut self) -> Result<Option<u32>, StegoError> {
         let total = self.data.len() * 8;
         if total - self.bit >= 8 {
             return Err(StegoError::Jpeg);
         }
+        let mut padding = None;
         while self.bit < total {
-            if self.bit()? != 1 {
+            let bit = u32::from(self.bit()?);
+            if *padding.get_or_insert(bit) != bit {
                 return Err(StegoError::NotReproducible);
             }
         }
-        Ok(())
+        Ok(padding)
     }
 }
 
@@ -102,6 +106,8 @@ pub(crate) struct Writer {
     accumulator: u32,
     filled: u8,
     marker: u8,
+    /// The bit that pads an interval: 1 as T.81 asks, 0 where the file did so.
+    fill: u32,
 }
 
 impl Writer {
@@ -111,7 +117,14 @@ impl Writer {
             accumulator: 0,
             filled: 0,
             marker: 0,
+            fill: 1,
         }
+    }
+
+    /// Pads intervals with `bit` (0 or 1).
+    pub(crate) const fn padding(mut self, bit: u32) -> Self {
+        self.fill = bit & 1;
+        self
     }
 
     /// Writes the low `count` bits of `value`, most significant first.
@@ -147,7 +160,7 @@ impl Writer {
 
     fn pad(&mut self) {
         while self.filled != 0 {
-            self.put(1, 1);
+            self.put(self.fill, 1);
         }
     }
 
@@ -174,6 +187,31 @@ pub(crate) const fn category(value: i32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_padding_bit_is_read_back_and_written_again() {
+        // Five bits of data, then three padding bits of each kind.
+        for (byte, bit) in [(0b1010_1111_u8, 1), (0b1010_1000, 0)] {
+            let data = [byte];
+            let mut reader = Reader::new(&data);
+            for _ in 0..5 {
+                reader.bit().unwrap();
+            }
+            assert_eq!(reader.finish(), Ok(Some(bit)));
+            let mut writer = Writer::with_capacity(1).padding(bit);
+            writer.put(0b10101, 5);
+            assert_eq!(writer.finish(), [byte]);
+        }
+        // Mixed padding cannot be written again.
+        let mixed = [0b1010_1101];
+        let mut reader = Reader::new(&mixed);
+        for _ in 0..5 {
+            reader.bit().unwrap();
+        }
+        assert_eq!(reader.finish(), Err(StegoError::NotReproducible));
+        // No padding at all.
+        assert_eq!(Reader::new(&[]).finish(), Ok(None));
+    }
 
     #[test]
     fn stuffing_and_restart_markers_are_removed_and_written_back() {

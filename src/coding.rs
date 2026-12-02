@@ -2,12 +2,13 @@
 //! directions of the decoy's changes.
 
 use crate::StegoError;
-use crate::algorithm::model::Costs;
+use crate::algorithm::model::{Costs, Permitted};
 use crate::algorithm::stc::{
-    HEIGHT, SEGMENT_BITS, Ternary, binary_embed_with, column_prefix, columns, lsb, prefix_extract,
-    second_bit, ternary_embed_split_with,
+    HEIGHT, SEGMENT_BITS, STOP_CHECK, Ternary, binary_embed_by, column, column_prefix_by, lsb,
+    prefix_extract, second_bit, ternary_embed_split_by,
 };
 use crate::algorithm::wetpaper;
+use crate::progress::{Meter, Stopped};
 use crate::random::{Random, next_u64};
 use crate::sites::Sites;
 
@@ -18,17 +19,41 @@ pub(crate) const HIDDEN_MARGIN: usize = 64;
 /// 3.4 s at 8,192 bits on a laptop core, minutes at 32,768).
 pub(crate) const HIDDEN_CAP: usize = 8_192;
 
+/// Which syndrome code a record uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Coder {
+    /// The coder picks each change and its direction (standard, nested and separate records).
+    Ternary,
+    /// The coder picks only which sites change; a direction is free (the decoy mode).
+    Binary,
+}
+
 /// One layer's sites in its keyed order, with their values.
 pub(crate) struct Lane {
-    pub positions: Vec<usize>,
+    pub positions: Vec<u32>,
     pub values: Vec<i32>,
 }
 
 impl Lane {
-    pub(crate) fn new(sites: &Sites, luma: &[i16], order: &[u32]) -> Self {
-        let positions: Vec<usize> = order.iter().map(|&i| sites.positions[i as usize]).collect();
-        let values = positions.iter().map(|&p| i32::from(luma[p])).collect();
-        Self { positions, values }
+    /// The sites of `order` with their values: two gathers over the whole photo in keyed order,
+    /// which ask `meter` every so many sites whether to stop.
+    pub(crate) fn new(
+        sites: &Sites,
+        luma: &[i16],
+        order: &[u32],
+        meter: &Meter<'_>,
+    ) -> Result<Self, Stopped> {
+        let mut positions = Vec::with_capacity(order.len());
+        for part in order.chunks(STOP_CHECK) {
+            meter.check()?;
+            positions.extend(part.iter().map(|&i| sites.positions[i as usize]));
+        }
+        let mut values = Vec::with_capacity(positions.len());
+        for part in positions.chunks(STOP_CHECK) {
+            meter.check()?;
+            values.extend(part.iter().map(|&p| i32::from(luma[p as usize])));
+        }
+        Ok(Self { positions, values })
     }
 
     /// Writes `stego` (in lane order) into `luma`; returns the number of changed coefficients.
@@ -36,7 +61,7 @@ impl Lane {
         let mut changes = 0;
         for ((&position, &before), &after) in self.positions.iter().zip(&self.values).zip(stego) {
             if before != after {
-                luma[position] = i16::try_from(after).map_err(|_| StegoError::Coding)?;
+                luma[position as usize] = i16::try_from(after).map_err(|_| StegoError::Coding)?;
                 changes += 1;
             }
         }
@@ -45,17 +70,31 @@ impl Lane {
 }
 
 /// Directional costs in lane order: the model's cost where the rule allows the move, infinite
-/// where it does not.
-pub(crate) fn directional(base: &[f64], directions: &[(bool, bool)], order: &[u32]) -> Costs {
-    let mut plus = Vec::with_capacity(order.len());
-    let mut minus = Vec::with_capacity(order.len());
-    for &i in order {
-        let (up, down) = directions[i as usize];
-        let cost = base[i as usize];
-        plus.push(if up { cost } else { f64::INFINITY });
-        minus.push(if down { cost } else { f64::INFINITY });
+/// where it does not. A gather in keyed order over the whole photo, which asks `meter` every so
+/// many sites whether to stop.
+pub(crate) fn directional(
+    base: &[f64],
+    directions: &[(bool, bool)],
+    order: &[u32],
+    meter: &Meter<'_>,
+) -> Result<Costs, StegoError> {
+    let (mut price, mut open) = (
+        Vec::with_capacity(order.len()),
+        Vec::with_capacity(order.len()),
+    );
+    for part in order.chunks(STOP_CHECK) {
+        meter.check()?;
+        for &i in part {
+            price.push(base[i as usize]);
+            open.push(match directions[i as usize] {
+                (false, false) => Permitted::None,
+                (true, false) => Permitted::Plus,
+                (false, true) => Permitted::Minus,
+                (true, true) => Permitted::Both,
+            });
+        }
     }
-    Costs { plus, minus }
+    Costs::shared(price, open).ok_or(StegoError::Coding)
 }
 
 /// The ternary layer: half the bits in the second-bit layer, the rest in the parities, so that
@@ -65,17 +104,21 @@ pub(crate) fn write_ternary(
     costs: &Costs,
     message: &[u8],
     seed: u64,
-    workers: usize,
+    (workers, meter): (usize, &Meter<'_>),
 ) -> Result<Ternary, StegoError> {
-    ternary_embed_split_with(
+    ternary_embed_split_by(
         &lane.values,
         costs,
         message,
-        seed,
-        (SEGMENT_BITS, message.len() / 2),
-        workers,
+        (seed, SEGMENT_BITS, message.len() / 2),
+        (workers, meter),
     )
-    .map_err(|_| StegoError::Coding)
+    .map_err(StegoError::from)
+}
+
+/// The two bits of a value that the readers use: its parity, and its second bit above it.
+pub(crate) fn low_bits(value: i32) -> u8 {
+    lsb(value) | (second_bit(value) << 1)
 }
 
 /// Reads the ternary layer for any record size after one pass over the sites: the column
@@ -86,14 +129,24 @@ pub(crate) struct TernaryReader {
 }
 
 impl TernaryReader {
-    pub(crate) fn new(values: &[i32], seed: u64) -> Self {
-        let n = values.len();
-        let seconds: Vec<u8> = values.iter().map(|&v| second_bit(v)).collect();
-        let parities: Vec<u8> = values.iter().map(|&v| lsb(v)).collect();
-        Self {
-            seconds: column_prefix(&seconds, &columns(n, HEIGHT, seed ^ 2), HEIGHT),
-            parities: column_prefix(&parities, &columns(n, HEIGHT, seed ^ 1), HEIGHT),
-        }
+    /// `bits` holds each site's [`low_bits`] in lane order; fails when the host asks `meter` to
+    /// stop.
+    pub(crate) fn new(bits: &[u8], seed: u64, meter: &Meter<'_>) -> Result<Self, Stopped> {
+        let n = bits.len();
+        Ok(Self {
+            seconds: column_prefix_by(
+                n,
+                &|i| bits[i] >> 1,
+                &|i| column(seed ^ 2, HEIGHT, i),
+                (HEIGHT, meter),
+            )?,
+            parities: column_prefix_by(
+                n,
+                &|i| bits[i] & 1,
+                &|i| column(seed ^ 1, HEIGHT, i),
+                (HEIGHT, meter),
+            )?,
+        })
     }
 
     /// The `bits` bits of a record: half in the second-bit layer, the rest in the parities.
@@ -117,7 +170,7 @@ pub(crate) struct BinaryWrite {
 }
 
 /// The parity cost of flipping a site: the mean of its open directions.
-fn flip_cost(plus: f64, minus: f64) -> f64 {
+pub(crate) fn flip_cost(plus: f64, minus: f64) -> f64 {
     match (plus.is_finite(), minus.is_finite()) {
         (true, true) => 0.5 * (plus + minus),
         (true, false) => plus,
@@ -131,33 +184,33 @@ pub(crate) fn write_binary(
     costs: &Costs,
     message: &[u8],
     seed: u64,
-    workers: usize,
+    (workers, meter): (usize, &Meter<'_>),
 ) -> Result<BinaryWrite, StegoError> {
     let parities: Vec<u8> = lane.values.iter().map(|&v| lsb(v)).collect();
-    let flips: Vec<f64> = costs
-        .plus
-        .iter()
-        .zip(&costs.minus)
-        .map(|(&p, &m)| flip_cost(p, m))
-        .collect();
     let n = parities.len();
-    let chosen = binary_embed_with(
+    if costs.len() != n {
+        return Err(StegoError::Coding);
+    }
+    // A flip's cost is never NaN: `flip_cost` takes only finite prices or gives infinity.
+    let chosen = binary_embed_by(
         &parities,
-        &flips,
+        &|j| {
+            let (plus, minus) = costs.get(j);
+            flip_cost(plus, minus)
+        },
         message,
-        &columns(n, HEIGHT, seed),
-        HEIGHT,
-        SEGMENT_BITS,
-        workers,
-    )
-    .map_err(|_| StegoError::Coding)?;
+        &|j| column(seed, HEIGHT, j),
+        (HEIGHT, SEGMENT_BITS, workers),
+        meter,
+    )?;
     let mut stego = lane.values.clone();
     let mut free = Vec::new();
     for j in 0..n {
         if chosen[j] == parities[j] {
             continue;
         }
-        match (costs.plus[j].is_finite(), costs.minus[j].is_finite()) {
+        let (plus, minus) = costs.get(j);
+        match (plus.is_finite(), minus.is_finite()) {
             (true, true) => free.push(j),
             (true, false) => stego[j] += 1,
             (false, true) => stego[j] -= 1,
@@ -173,11 +226,17 @@ pub(crate) struct BinaryReader {
 }
 
 impl BinaryReader {
-    pub(crate) fn new(values: &[i32], seed: u64) -> Self {
-        let parities: Vec<u8> = values.iter().map(|&v| lsb(v)).collect();
-        Self {
-            parities: column_prefix(&parities, &columns(values.len(), HEIGHT, seed), HEIGHT),
-        }
+    /// `bits` holds each site's [`low_bits`] in lane order; fails when the host asks `meter` to
+    /// stop.
+    pub(crate) fn new(bits: &[u8], seed: u64, meter: &Meter<'_>) -> Result<Self, Stopped> {
+        Ok(Self {
+            parities: column_prefix_by(
+                bits.len(),
+                &|i| bits[i] & 1,
+                &|i| column(seed, HEIGHT, i),
+                (HEIGHT, meter),
+            )?,
+        })
     }
 
     pub(crate) fn read(&self, bits: usize) -> Vec<u8> {
@@ -204,9 +263,9 @@ pub(crate) fn write_coins(
 pub(crate) fn write_hidden(
     lane: &Lane,
     write: &mut BinaryWrite,
-    message: &[u8],
-    key: u64,
+    (message, key): (&[u8], u64),
     random: &mut dyn Random,
+    meter: &Meter<'_>,
 ) -> Result<(), StegoError> {
     let bits = message.len();
     if bits > HIDDEN_CAP || bits + HIDDEN_MARGIN > write.free.len() {
@@ -221,7 +280,7 @@ pub(crate) fn write_hidden(
     for &j in solved {
         is_solved[j] = true;
     }
-    let rest = wetpaper::syndrome(
+    let rest = wetpaper::syndrome_by(
         (0..write.stego.len()).filter(|&j| !is_solved[j]).map(|j| {
             (
                 lane.positions[j] as u64,
@@ -230,7 +289,8 @@ pub(crate) fn write_hidden(
         }),
         key,
         bits,
-    );
+        meter,
+    )?;
     let target: Vec<u64> = wetpaper::pack(message)
         .iter()
         .zip(&rest)
@@ -255,14 +315,22 @@ pub(crate) fn write_hidden(
 
 /// The hidden layer's syndrome of `bits` bits over every site, in any order; a shorter record's
 /// syndrome is a prefix of a longer one's.
-pub(crate) fn hidden_syndrome(sites: &Sites, luma: &[i16], key: u64, bits: usize) -> Vec<u64> {
-    wetpaper::syndrome(
-        sites
-            .positions
-            .iter()
-            .map(|&p| (p as u64, wetpaper::magnitude_bit(i32::from(luma[p])))),
+pub(crate) fn hidden_syndrome(
+    sites: &Sites,
+    luma: &[i16],
+    (key, bits): (u64, usize),
+    meter: &Meter<'_>,
+) -> Result<Vec<u64>, Stopped> {
+    wetpaper::syndrome_by(
+        sites.positions.iter().map(|&p| {
+            (
+                u64::from(p),
+                wetpaper::magnitude_bit(i32::from(luma[p as usize])),
+            )
+        }),
         key,
         bits,
+        meter,
     )
 }
 
@@ -271,4 +339,19 @@ pub(crate) fn syndrome_bits(words: &[u64], bits: usize) -> Vec<u8> {
     (0..bits)
         .map(|i| ((words[i / 64] >> (i % 64)) & 1) as u8)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_readers_two_bits_are_the_values_parity_and_second_bit() {
+        // Negative values too, over every magnitude a baseline coefficient can take.
+        for value in -2048..=2048 {
+            let bits = low_bits(value);
+            assert_eq!(bits & 1, lsb(value), "{value}");
+            assert_eq!(bits >> 1, second_bit(value), "{value}");
+        }
+    }
 }

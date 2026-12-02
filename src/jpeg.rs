@@ -3,42 +3,43 @@
 //! its unchanged coefficients encode back to its exact bytes; otherwise a rewrite would show.
 
 mod bits;
+mod container;
+mod edit;
 mod huffman;
 mod syntax;
 
 use crate::StegoError;
+use crate::memory::Sizes;
 use bits::{Reader, Writer, category};
+use container::Container;
+pub(crate) use container::{Tail, Trailer};
+use edit::Patch;
 use huffman::Huffman;
 pub(crate) use syntax::{COEFFICIENTS, Frame, ZIGZAG};
 use syntax::{Plan, Scan};
 
 /// Fewest coded bits a block can take: one Huffman code for DC and one for AC.
 const MIN_BLOCK_BITS: u128 = 2;
-/// What a browser module may plan to use: a 32-bit address space holds 4 GiB.
-#[cfg(target_arch = "wasm32")]
-const WASM_MEMORY: u64 = 3 << 30;
-/// Working bytes per site and per coefficient of a job, as measured (see `estimate`).
-const BYTES_PER_SITE: u64 = 40;
-const BYTES_PER_COEFFICIENT: u64 = 8;
 
-/// About how much memory a job on this photo takes, from its header alone: every AC coefficient
-/// of the full luminance blocks counted as a site (an upper bound), every coefficient of every
-/// component, the file three times and the default password stretch.
-pub(crate) fn estimate(frame: &Frame, file_bytes: usize) -> u64 {
-    let coefficients: u64 = frame
-        .components
-        .iter()
-        .map(|c| (c.stride * c.padded_rows * COEFFICIENTS) as u64)
-        .sum();
-    let (wide, high) = frame.full_blocks();
-    let sites = (wide * high * (COEFFICIENTS - 1)) as u64;
-    let stretch = u64::from(crate::WorkFactor::default().memory_kib()) * 1024;
-    sites * BYTES_PER_SITE + coefficients * BYTES_PER_COEFFICIENT + 3 * file_bytes as u64 + stretch
+/// Coefficients of a component's MCU-padded plane, counted in 64 bits on every target.
+fn plane_length(c: &syntax::Component) -> u64 {
+    c.stride as u64 * c.padded_rows as u64 * COEFFICIENTS as u64
 }
 
-/// [`estimate`] for a file not yet admitted: the header is read, nothing is decoded.
-pub(crate) fn estimate_file(bytes: &[u8]) -> Result<u64, StegoError> {
-    Ok(estimate(&Plan::read(bytes)?.frame, bytes.len()))
+/// What a job's memory follows in a photo of this frame and file size.
+fn sizes(frame: &Frame, file_bytes: usize) -> Sizes {
+    let (wide, high) = frame.full_blocks();
+    Sizes {
+        file: file_bytes as u64,
+        coefficients: frame.components.iter().map(plane_length).sum(),
+        luma: frame.components.first().map_or(0, plane_length),
+        positions: wide as u64 * high as u64 * (COEFFICIENTS as u64 - 1),
+    }
+}
+
+/// [`sizes`] of a file not yet admitted: the header is read, nothing is decoded.
+pub(crate) fn sizes_of_file(bytes: &[u8]) -> Result<Sizes, StegoError> {
+    Ok(sizes(&Plan::read(bytes)?.frame, bytes.len()))
 }
 
 /// Largest category of a DC difference in 8-bit baseline JPEG (T.81 F.1.2.1).
@@ -54,17 +55,19 @@ const EOB: u8 = 0x00;
 pub(crate) struct Jpeg {
     bytes: Vec<u8>,
     plan: Plan,
+    /// What the file holds besides the main image, and the fields that point at it.
+    container: Container,
     /// Per component, the MCU-padded block grid, natural order inside each block.
     planes: Vec<Vec<i16>>,
+    /// Per scan, the bit its intervals are padded with.
+    padding: Vec<u32>,
 }
 
 impl Jpeg {
     /// Parses and decodes `bytes` and checks that they re-encode exactly.
     pub(crate) fn read(bytes: Vec<u8>) -> Result<Self, StegoError> {
         let plan = Plan::read(&bytes)?;
-        if plan.end != bytes.len() {
-            return Err(StegoError::TrailingData);
-        }
+        let container = Container::read(&bytes, &plan)?;
         // Every block takes at least two bits of coded data (a DC code and an end or an AC code), so
         // a header that claims more blocks than its scans can hold is refused before any plane is
         // allocated: a few bytes cannot ask for gigabytes.
@@ -77,18 +80,14 @@ impl Jpeg {
         if blocks * MIN_BLOCK_BITS > coded_bits {
             return Err(StegoError::Jpeg);
         }
-        #[cfg(target_arch = "wasm32")]
-        if estimate(&plan.frame, bytes.len()) > WASM_MEMORY {
-            return Err(StegoError::Memory);
-        }
-        // No size limit: a photo of any size is decoded when the system gives the memory, and a
-        // refusal is an error, never an abort.
+        // A photo is decoded at any size the system gives memory for, and a refusal is an error,
+        // never an abort. Sites are 32-bit places in the luminance, so it holds fewer than 2^32
+        // coefficients (about 4 gigapixels); a browser module refuses far earlier (`Cover::new`).
         let mut planes: Vec<Vec<i16>> = Vec::with_capacity(plan.frame.components.len());
-        for c in &plan.frame.components {
-            let length = c
-                .stride
-                .checked_mul(c.padded_rows)
-                .and_then(|blocks| blocks.checked_mul(COEFFICIENTS))
+        for (index, c) in plan.frame.components.iter().enumerate() {
+            let length = usize::try_from(plane_length(c))
+                .ok()
+                .filter(|&n| index > 0 || u32::try_from(n).is_ok())
                 .ok_or(StegoError::Memory)?;
             let mut plane = Vec::new();
             plane
@@ -97,23 +96,38 @@ impl Jpeg {
             plane.resize(length, 0);
             planes.push(plane);
         }
+        let mut padding = Vec::with_capacity(plan.scans.len());
         for scan in &plan.scans {
-            decode_scan(&bytes, &plan.frame, scan, &mut planes)?;
+            padding.push(decode_scan(&bytes, &plan.frame, scan, &mut planes)?);
         }
         let jpeg = Self {
             bytes,
             plan,
+            container,
             planes,
+            padding,
         };
-        if jpeg.encode(&jpeg.planes[0])? != jpeg.bytes {
+        // Coded again unchanged, the photo must give back its own bytes. Coded again, it may need a
+        // code its table lacks (`Coding`) or take another length, which a layout that must not move
+        // refuses (`Layout`); for the unchanged photo both mean it cannot be reproduced.
+        let unchanged = |error| match error {
+            StegoError::Coding | StegoError::Layout => StegoError::NotReproducible,
+            other => other,
+        };
+        let patches = jpeg.scan_patches(&jpeg.planes[0]).map_err(unchanged)?;
+        let again = jpeg
+            .container
+            .write(&jpeg.bytes, jpeg.plan.end, patches)
+            .map_err(unchanged)?;
+        if again != jpeg.bytes {
             return Err(StegoError::NotReproducible);
         }
         Ok(jpeg)
     }
 
-    /// The memory estimate of this photo.
-    pub(crate) fn estimate(&self) -> u64 {
-        estimate(&self.plan.frame, self.bytes.len())
+    /// What a job's memory follows in this photo.
+    pub(crate) fn sizes(&self) -> Sizes {
+        sizes(&self.plan.frame, self.bytes.len())
     }
 
     pub(crate) const fn frame(&self) -> &Frame {
@@ -157,44 +171,76 @@ impl Jpeg {
             .find(|scan| scan.selectors.iter().any(|s| s.component == 0))
     }
 
-    /// Whether the luminance AC table can code `value` after a run of `run` zeros.
-    pub(crate) fn luma_codes(&self, run: usize, value: i32) -> bool {
-        let Some(scan) = self.luma_scan() else {
-            return false;
-        };
-        let Some(table) = scan
-            .selectors
+    /// The luminance AC Huffman table.
+    fn luma_ac(&self) -> Option<&Huffman> {
+        let scan = self.luma_scan()?;
+        scan.selectors
             .iter()
             .find(|s| s.component == 0)
             .and_then(|s| scan.ac[s.ac].as_ref())
-        else {
-            return false;
-        };
-        let size = category(value);
-        size <= AC_CATEGORY_MAX && table.has(symbol(run % ZRL_RUN, size))
     }
 
-    /// The file with `luma` in place of the luminance coefficients; every other byte is kept.
+    /// Whether the luminance AC table can code `value` after a run of `run` zeros.
+    pub(crate) fn luma_codes(&self, run: usize, value: i32) -> bool {
+        let size = category(value);
+        self.luma_ac()
+            .is_some_and(|table| size <= AC_CATEGORY_MAX && table.has(symbol(run % ZRL_RUN, size)))
+    }
+
+    /// Whether the luminance AC table codes every symbol a block can need: each run of 0 to 15
+    /// zeros before each size, the end of a block and a run of sixteen zeros. The standard tables
+    /// of T.81 Annex K do; a table a writer made for one photo often does not.
+    pub(crate) fn luma_table_complete(&self) -> bool {
+        self.luma_ac().is_some_and(|table| {
+            table.has(EOB)
+                && table.has(ZRL)
+                && (0..ZRL_RUN)
+                    .all(|run| (1..=AC_CATEGORY_MAX).all(|size| table.has(symbol(run, size))))
+        })
+    }
+
+    /// The file with `luma` in place of the luminance coefficients. Every other byte is kept;
+    /// only the fields that point at data the new scans moved are rewritten.
     pub(crate) fn encode(&self, luma: &[i16]) -> Result<Vec<u8>, StegoError> {
+        let patches = self.scan_patches(luma)?;
+        self.container.write(&self.bytes, self.plan.end, patches)
+    }
+
+    /// Every scan coded again with `luma` in place of the luminance coefficients.
+    fn scan_patches(&self, luma: &[i16]) -> Result<Vec<Patch>, StegoError> {
         if luma.len() != self.planes[0].len() {
             return Err(StegoError::Coding);
         }
         let mut planes: Vec<&[i16]> = self.planes.iter().map(Vec::as_slice).collect();
         planes[0] = luma;
-        let mut out = Vec::with_capacity(self.bytes.len() + self.bytes.len() / 64);
-        let mut copied = 0;
-        for scan in &self.plan.scans {
-            out.extend_from_slice(&self.bytes[copied..scan.entropy.start]);
-            out.extend(encode_scan(
-                &self.plan.frame,
-                scan,
-                &planes,
-                scan.entropy.len(),
-            )?);
-            copied = scan.entropy.end;
+        let mut patches = Vec::with_capacity(self.plan.scans.len());
+        for (scan, &padding) in self.plan.scans.iter().zip(&self.padding) {
+            patches.push(Patch {
+                range: scan.entropy.clone(),
+                bytes: encode_scan(&self.plan.frame, scan, &planes, padding)?,
+            });
         }
-        out.extend_from_slice(&self.bytes[copied..self.plan.end]);
-        Ok(out)
+        Ok(patches)
+    }
+
+    /// What the file holds after its images.
+    pub(crate) const fn tail(&self) -> Tail {
+        self.container.tail()
+    }
+
+    /// Images and blocks the file holds besides the main one.
+    pub(crate) fn extra_images(&self) -> usize {
+        self.container.extra_images()
+    }
+
+    /// Whether a rewritten scan keeps the layout after the image as the camera writes it.
+    pub(crate) const fn writable(&self) -> bool {
+        self.container.writable()
+    }
+
+    /// Whether the camera leaves bytes of its memory in the file.
+    pub(crate) const fn camera_memory(&self) -> bool {
+        self.container.camera_memory()
     }
 }
 
@@ -257,19 +303,29 @@ fn decode_scan(
     frame: &Frame,
     scan: &Scan,
     planes: &mut [Vec<i16>],
-) -> Result<(), StegoError> {
-    let parts = bits::intervals(&bytes[scan.entropy.clone()])?;
+) -> Result<u32, StegoError> {
+    let mut parts = bits::intervals(&bytes[scan.entropy.clone()])?;
     let total = units(frame, scan);
     let per = if scan.restart == 0 {
         total
     } else {
         scan.restart
     };
+    // A marker after the last interval is kept only when that interval is whole and nothing
+    // follows the marker; `intervals` has checked its number.
+    if scan.terminal_restart
+        && (scan.restart == 0
+            || !total.is_multiple_of(per)
+            || parts.pop().is_none_or(|last| !last.is_empty()))
+    {
+        return Err(StegoError::Jpeg);
+    }
     if parts.len() != total.div_ceil(per) {
         return Err(StegoError::Jpeg);
     }
     let mut blocks = Vec::new();
     let mut unit = 0;
+    let mut padding = None;
     for part in &parts {
         let mut reader = Reader::new(part);
         let mut predictions = vec![0_i32; scan.selectors.len()];
@@ -286,9 +342,14 @@ fn decode_scan(
             }
             unit += 1;
         }
-        reader.finish()?;
+        // Every interval of a scan must be padded alike, or it could not be written again.
+        if let Some(bit) = reader.finish()?
+            && *padding.get_or_insert(bit) != bit
+        {
+            return Err(StegoError::NotReproducible);
+        }
     }
-    Ok(())
+    Ok(padding.unwrap_or(1))
 }
 
 fn decode_block(
@@ -329,10 +390,11 @@ fn encode_scan(
     frame: &Frame,
     scan: &Scan,
     planes: &[&[i16]],
-    size_hint: usize,
+    padding: u32,
 ) -> Result<Vec<u8>, StegoError> {
     let total = units(frame, scan);
-    let mut writer = Writer::with_capacity(size_hint + size_hint / 32);
+    let size_hint = scan.entropy.len();
+    let mut writer = Writer::with_capacity(size_hint + size_hint / 32).padding(padding);
     let mut predictions = vec![0_i32; scan.selectors.len()];
     let mut blocks = Vec::new();
     for unit in 0..total {
@@ -350,6 +412,9 @@ fn encode_scan(
                 .ok_or(StegoError::Coding)?;
             encode_block(&mut writer, dc, ac, &mut predictions[slot], source)?;
         }
+    }
+    if scan.terminal_restart {
+        writer.restart();
     }
     Ok(writer.finish())
 }

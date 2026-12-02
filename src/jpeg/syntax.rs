@@ -167,6 +167,8 @@ pub(crate) struct Scan {
     pub selectors: Vec<Selector>,
     /// MCUs per restart interval; 0 when there are no restart markers.
     pub restart: usize,
+    /// Whether a restart marker follows the last interval, as some cameras (Samsung's) write.
+    pub terminal_restart: bool,
     pub dc: [Option<Huffman>; TABLES],
     pub ac: [Option<Huffman>; TABLES],
 }
@@ -263,10 +265,15 @@ impl Plan {
                         }
                     }
                     let entropy_end = entropy_end(data, after)?;
+                    let tail = &data[after..entropy_end];
+                    let terminal_restart = tail.len() >= 2
+                        && tail[tail.len() - 2] == 0xFF
+                        && (0xD0..=0xD7).contains(&tail[tail.len() - 1]);
                     scans.push(Scan {
                         entropy: after..entropy_end,
                         selectors,
                         restart,
+                        terminal_restart,
                         dc: dc.clone(),
                         ac: ac.clone(),
                     });

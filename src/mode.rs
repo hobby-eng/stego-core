@@ -1,13 +1,18 @@
-//! The choices a person makes: the mode, and in the advanced view the cost model and site rule.
+//! The choices a person makes: the mode, and in the advanced view the cost model, site rule and
+//! cost tuning.
 
 use crate::StegoError;
 use crate::algorithm::jcrfw::JCrfw;
 use crate::algorithm::jmipod::JMiPod;
-use crate::algorithm::model::{CostModel as _, DctPlane, Permitted};
+use crate::algorithm::model::{DctPlane, Permitted};
 use crate::algorithm::{juniward, uerd};
+use crate::profile::Rate;
+use crate::progress::Meter;
 use crate::sites::SiteRule;
+use crate::tuning::Tuning;
 
-/// How a photo carries its records.
+/// How a photo carries its records. Every mode is a candidate of the detectability
+/// measurements; the program keeps those that pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// One record, written with ±1 changes chosen by a ternary syndrome-trellis code.
@@ -15,11 +20,19 @@ pub enum Mode {
     /// A decoy record with its own password, and the secret hidden in the directions of the
     /// decoy's changes. Whoever has only the decoy password cannot tell a second record exists.
     Decoy,
+    /// A decoy record written as a standard one, whose padding of at least a quarter of its body
+    /// holds the secret, sealed under its own password. Opening the secret takes the decoy
+    /// password first. Whoever has only the decoy password sees random padding either way.
+    Nested,
+    /// The secret written first, as a record of its own in a part of the photo that its password
+    /// chooses; then the decoy, written as a standard record over the rest. Each opens with its
+    /// own password. Whoever holds the original photo sees more changes than the decoy needs.
+    Separate,
 }
 
 impl Mode {
     /// Every mode, in the order a host lists them.
-    pub const ALL: [Self; 2] = [Self::Standard, Self::Decoy];
+    pub const ALL: [Self; 4] = [Self::Standard, Self::Decoy, Self::Nested, Self::Separate];
 
     /// The mode's name.
     #[must_use]
@@ -27,7 +40,26 @@ impl Mode {
         match self {
             Self::Standard => "Standard",
             Self::Decoy => "With decoy",
+            Self::Nested => "Decoy with a secret inside",
+            Self::Separate => "Decoy and a separate secret",
         }
+    }
+
+    /// The mode's short name, as the measurements name it.
+    #[must_use]
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Decoy => "decoy",
+            Self::Nested => "nested",
+            Self::Separate => "separate",
+        }
+    }
+
+    /// The mode of a short name, as [`Mode::short_name`] gives it.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.short_name() == name)
     }
 
     /// One sentence for the simple view.
@@ -37,6 +69,12 @@ impl Mode {
             Self::Standard => "The most room for the secret; one password opens it.",
             Self::Decoy => {
                 "A decoy message with its own password; the secret hides behind it and is much smaller."
+            }
+            Self::Nested => {
+                "A decoy message with its own password; the secret, up to about two thirds of the decoy's size and none behind a short decoy, opens after the decoy."
+            }
+            Self::Separate => {
+                "A decoy message and a secret of any size, each with its own password; the original photo would show the extra changes."
             }
         }
     }
@@ -51,7 +89,18 @@ impl Mode {
             Self::Decoy => {
                 "Binary syndrome-trellis code over the non-zero AC coefficients carries the decoy; the ±1 direction of each two-way change carries the secret through a keyed wet-paper code on the second bit of |q|."
             }
+            Self::Nested => {
+                "The decoy is a standard ternary record whose body keeps at least a quarter as padding; the secret's own sealed record fills the start of that padding, random bytes the rest."
+            }
+            Self::Separate => {
+                "The secret is a ternary record over the first sites of its password's keyed order, as many as its size needs: 20 per bit under a rule over non-zero coefficients, 80 under a rule over every AC position; the decoy is a standard ternary record over every site with those left unchanged."
+            }
         }
+    }
+
+    /// Whether the mode writes a second message, and so takes a decoy.
+    pub(crate) const fn has_decoy(self) -> bool {
+        !matches!(self, Self::Standard)
     }
 }
 
@@ -83,6 +132,25 @@ impl CostModel {
         }
     }
 
+    /// The model's short name, as the measurements name it.
+    #[must_use]
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::JUniward => "juniward",
+            Self::JMiPod => "jmipod",
+            Self::JCrfw => "jcrfw",
+            Self::Uerd => "uerd",
+        }
+    }
+
+    /// The model of a short name, as [`CostModel::short_name`] gives it.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|model| model.short_name() == name)
+    }
+
     /// One sentence for the advanced view.
     #[must_use]
     pub const fn description(self) -> &'static str {
@@ -95,17 +163,25 @@ impl CostModel {
     }
 
     /// The symmetric cost of changing each position; `any` says whether a position may change
-    /// at all, and `bits` is the payload the payload-aware models solve for.
+    /// at all, and `bits` is the payload the payload-aware models solve for. `sigma` replaces
+    /// J-UNIWARD's constant; any other model refuses it with [`StegoError::Tuning`]. The model
+    /// counts the positions it prices on `meter` and stops when the host asks.
     pub(crate) fn costs(
         self,
         plane: &DctPlane,
-        positions: &[usize],
+        positions: &[u32],
         any: &[bool],
-        bits: usize,
+        (bits, sigma): (usize, Option<f64>),
+        meter: &Meter<'_>,
     ) -> Result<Vec<f64>, StegoError> {
+        if sigma.is_some() && self != Self::JUniward {
+            return Err(StegoError::Tuning);
+        }
         Ok(match self {
-            Self::JUniward => juniward::distortions(plane, positions),
-            Self::Uerd => uerd::distortions(plane, positions),
+            Self::JUniward => {
+                juniward::distortions_by(plane, positions, sigma.unwrap_or(juniward::SIGMA), meter)?
+            }
+            Self::Uerd => uerd::distortions_by(plane, positions, meter)?,
             Self::JMiPod | Self::JCrfw => {
                 // These models need both directions open; the rule closes one afterwards.
                 let permitted: Vec<Permitted> = any
@@ -121,11 +197,13 @@ impl CostModel {
                 // Payload bits are far below 2^53, so the conversion is exact.
                 let payload = bits as f64;
                 let costs = if self == Self::JMiPod {
-                    JMiPod.costs(plane, positions, &permitted, payload)?
+                    JMiPod.costs_by(plane, positions, &permitted, payload, meter)?
                 } else {
-                    JCrfw::default().costs(plane, positions, &permitted, payload)?
+                    JCrfw::default().costs_by(plane, positions, &permitted, payload, meter)?
                 };
-                costs.plus
+                // These models count only the positions they price; the closed ones are done too.
+                meter.add(any.iter().filter(|&&open| !open).count() as u64)?;
+                costs.into_plus()
             }
         })
     }
@@ -138,8 +216,14 @@ pub struct Settings {
     pub mode: Mode,
     /// The cost model.
     pub cost_model: CostModel,
-    /// The site rule of the standard mode. The decoy mode always uses [`SiteRule::Grow1`].
+    /// The site rule. The decoy mode always uses [`SiteRule::Grow1`]: its hidden record needs
+    /// sites that no change can add or remove.
     pub site_rule: SiteRule,
+    /// Cost tuning; the default changes nothing. A reader needs none of it.
+    pub tuning: Tuning,
+    /// The planned rate α: the room [`crate::Cover::capacity`] and [`crate::fit`] recommend, and
+    /// the size the decoy mode pads its decoy to. A reader needs none of it.
+    pub rate: Rate,
     /// With several photos: `None` splits each message so that every photo is needed;
     /// `Some(k)` makes any `k` photos enough: every photo carries a Reed–Solomon shard of 1/k
     /// of the encrypted message and a Shamir share of its key.
@@ -157,6 +241,8 @@ impl Default for Settings {
             mode: Mode::Standard,
             cost_model: CostModel::JUniward,
             site_rule: SiteRule::Frozen1,
+            tuning: Tuning::default(),
+            rate: Rate::RECOMMENDED,
             needed: None,
             workers: 1,
         }
@@ -167,7 +253,7 @@ impl Settings {
     /// The rule the mode actually uses.
     pub(crate) const fn rule(&self) -> SiteRule {
         match self.mode {
-            Mode::Standard => self.site_rule,
+            Mode::Standard | Mode::Nested | Mode::Separate => self.site_rule,
             Mode::Decoy => SiteRule::Grow1,
         }
     }

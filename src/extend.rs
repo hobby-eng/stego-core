@@ -4,14 +4,15 @@
 //! old photos before it is returned.
 
 use crate::cover::Cover;
-use crate::hide::{Pair, Written, write_decoy, write_standard};
+use crate::hide::{Pair, Run, Written, write_decoy, write_standard};
 use crate::keys::Keys;
 use crate::mode::{Mode, Settings};
 use crate::parts::{NoQuorum, Part, Quorum, quorum};
 use crate::plain::Plain;
+use crate::progress::{Meter, Monitor, Step, Unmonitored};
 use crate::random::Random;
 use crate::report::{FileReport, Layer, RecordReport};
-use crate::reveal::{Reading, open_one, reveal};
+use crate::reveal::{Reading, Watching, open_inner, open_one, reading, rules_tried, separate};
 use crate::threshold::{Refused, THRESHOLD_MAX};
 use crate::{CARRIERS_MAX, Password, StegoError};
 use std::fmt;
@@ -79,6 +80,9 @@ pub enum SetError {
     DecoyPassword,
     /// The second password opens no secret behind the decoy of these photos.
     NothingBehind,
+    /// The password opens the secret of the nested or separate mode, which a further photo
+    /// cannot carry yet; that set's decoy can grow with the decoy's password alone.
+    SecretCannotGrow,
 }
 
 impl fmt::Display for SetError {
@@ -107,6 +111,9 @@ impl fmt::Display for SetError {
                 "this password opens a secret behind a decoy; give the decoy's password first and this one second"
             }
             Self::NothingBehind => "the second password opens no secret behind these photos",
+            Self::SecretCannotGrow => {
+                "this password opens a secret that a further photo cannot carry yet; give the decoy's password alone to give the decoy a further photo"
+            }
         };
         f.write_str(text)
     }
@@ -192,7 +199,11 @@ struct Source {
 
 impl Source {
     /// Opens `photos` with `password`: one set, whole, in one kind of record, or a refusal.
-    fn read(photos: &[&Cover], password: &Password) -> Result<Self, StegoError> {
+    fn read(
+        photos: &[&Cover],
+        password: &Password,
+        watching: Watching<'_>,
+    ) -> Result<Self, StegoError> {
         let mut parts = Vec::new();
         let mut layer = None;
         let mut seen: Vec<&[u8; 32]> = Vec::with_capacity(photos.len());
@@ -202,7 +213,7 @@ impl Source {
                 continue;
             }
             seen.push(cover.sha256());
-            let Some(found) = open_one(cover, password)? else {
+            let Some(found) = open_one(cover, password, watching.of((place, photos.len())))? else {
                 continue;
             };
             if layer.is_some_and(|known| known != found.layer) {
@@ -263,7 +274,7 @@ impl Source {
         new: &Cover,
         photos: &[&Cover],
         membership: &Membership,
-        password: &Password,
+        (password, check): (&Password, Watching<'_>),
     ) -> Result<(), StegoError> {
         let mut read: Vec<&Cover> = vec![new];
         let others = self
@@ -273,7 +284,7 @@ impl Source {
             .filter_map(|(_, place)| photos.get(place).copied())
             .take(self.quorum.needed.saturating_sub(1));
         read.extend(others);
-        match reveal(&read, password)? {
+        match reading(&read, password, check)? {
             Reading::Complete(found)
                 if read.len() == self.quorum.needed
                     && found.report().files.len() == self.quorum.needed
@@ -286,14 +297,43 @@ impl Source {
     }
 }
 
-/// Gives a k-of-n set a further photo. `settings` supplies the cost model, site rule and threads;
-/// mode and threshold come from the set. Fails when the photos are wrong or are not one set that
-/// can grow, when the new photo has no room, or when it doesn't read back with the others.
+/// Gives a k-of-n set a further photo. `settings` supplies the cost model, site rule, threads and
+/// the rate a decoy is padded to; mode and threshold come from the set. Fails when the photos are
+/// wrong or are not one set that can grow, when the new photo has no room, or when it doesn't
+/// read back with the others.
 pub fn extend(
     addition: &Addition<'_>,
     settings: &Settings,
     random: &mut dyn Random,
 ) -> Result<Extended, StegoError> {
+    extend_monitored(addition, settings, random, &Unmonitored)
+}
+
+/// [`extend`], telling `monitor` where it is and stopping with [`StegoError::Stopped`] when the
+/// host asks: then no file is returned.
+pub fn extend_monitored(
+    addition: &Addition<'_>,
+    settings: &Settings,
+    random: &mut dyn Random,
+    monitor: &dyn Monitor,
+) -> Result<Extended, StegoError> {
+    // Keys, hash states and plaintext pass through the stack, which is overwritten after the job.
+    crate::strict::job(|| {
+        crate::protect::with_cleared_stack(|| extending(addition, settings, random, monitor))
+    })
+}
+
+fn extending(
+    addition: &Addition<'_>,
+    settings: &Settings,
+    random: &mut dyn Random,
+    monitor: &dyn Monitor,
+) -> Result<Extended, StegoError> {
+    crate::strict::check_given([
+        addition.password.lacking(),
+        addition.behind.and_then(Password::lacking),
+    ])?;
+    let read = Watching::new(monitor, Step::Read);
     let (photos, photo) = (addition.photos, addition.photo);
     if photos.is_empty() || photos.len() > CARRIERS_MAX {
         return Err(StegoError::Carriers);
@@ -301,7 +341,19 @@ pub fn extend(
     if photos.iter().any(|given| given.sha256() == photo.sha256()) {
         return Err(StegoError::DuplicatePhoto);
     }
-    let front = Source::read(photos, addition.password)?;
+    photo.writable()?;
+    // A browser module cannot recover from a failed allocation: a set too large for it is
+    // refused before any work.
+    #[cfg(target_arch = "wasm32")]
+    if !crate::memory::fits_browser(
+        photos
+            .iter()
+            .map(|c| crate::memory::reading(c.jpeg().sizes()))
+            .chain([photo.memory(settings)]),
+    ) {
+        return Err(StegoError::Memory);
+    }
+    let front = Source::read(photos, addition.password, read)?;
     // A secret is behind this decoy only if it sits in photos of this very set, so the second
     // password is tried on the set's own photos and on no other: every copy of every part,
     // since of two copies of one decoy part only one may carry the secret's.
@@ -312,11 +364,28 @@ pub fn extend(
         .filter_map(|&place| photos.get(place).copied())
         .collect();
     let behind = match (front.layer, addition.behind) {
+        // A secret behind a decoy grows only with its decoy, the decoy's password first.
         (Layer::Hidden, _) => return Err(SetError::DecoyPassword.into()),
-        (Layer::Standard, Some(_)) => return Err(SetError::NothingBehind.into()),
+        // The nested and separate modes' decoys are standard records and grow as such; their
+        // secrets do not grow yet. (A reading by one password never ends in the inner layer.)
+        (Layer::Inner | Layer::Separate, _) => {
+            return Err(SetError::SecretCannotGrow.into());
+        }
+        // A standard set may be a nested or separate set's decoy: say so when the second password
+        // opens its secret, which cannot grow yet.
+        (Layer::Standard, Some(password)) => {
+            return Err(
+                if secret_beside(&members, (addition.password, password), read)? {
+                    SetError::SecretCannotGrow
+                } else {
+                    SetError::NothingBehind
+                }
+                .into(),
+            );
+        }
         (Layer::Standard | Layer::Decoy, None) => None,
         (Layer::Decoy, Some(password)) => {
-            let source = match Source::read(&members, password) {
+            let source = match Source::read(&members, password, read) {
                 Err(StegoError::Set(SetError::Nothing)) => {
                     return Err(SetError::NothingBehind.into());
                 }
@@ -336,15 +405,20 @@ pub fn extend(
     let written = write(
         addition,
         settings,
-        front.layer,
-        &front_part,
+        (front.layer, &front_part),
         &behind_part,
         random,
+        monitor,
     )?;
-    let new = Cover::new(written.bytes.clone())?;
-    front.verify(&new, photos, &front_place, addition.password)?;
+    let new = Cover::admit(written.bytes.clone()).map_err(crate::hide::read_back_error)?;
+    front.verify(
+        &new,
+        photos,
+        &front_place,
+        (addition.password, read.step(Step::Check)),
+    )?;
     if let (Some((password, source)), Some((_, place))) = (&behind, &behind_part) {
-        source.verify(&new, &members, place, password)?;
+        source.verify(&new, &members, place, (password, read.step(Step::Check)))?;
     }
     let report = describe(
         addition,
@@ -358,17 +432,42 @@ pub fn extend(
     })
 }
 
+/// Whether `inner` opens, in one of the set's `members`, the secret of the separate mode or the
+/// secret inside a nested decoy that `outer` opens.
+fn secret_beside(
+    members: &[&Cover],
+    (outer, inner): (&Password, &Password),
+    watching: Watching<'_>,
+) -> Result<bool, StegoError> {
+    for (place, cover) in members.iter().enumerate() {
+        let watching = watching.of((place, members.len()));
+        // Each password is stretched once per photo.
+        watching.stretch()?;
+        let inner_keys = Keys::derive(inner, cover.context())?;
+        if separate(cover, &inner_keys, &watching.rules(rules_tried(cover))?)?.is_some() {
+            return Ok(true);
+        }
+        watching.stretch()?;
+        let outer_keys = Keys::derive(outer, cover.context())?;
+        if open_inner(cover, &outer_keys, move || Ok(inner_keys), watching)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Writes the new photo: the set's part in the kind of record the set uses, and the secret's
 /// part behind it when one was asked for.
 fn write(
     addition: &Addition<'_>,
     settings: &Settings,
-    layer: Layer,
-    part: &[u8],
+    (layer, part): (Layer, &[u8]),
     behind: &Option<(Plain, Membership)>,
     random: &mut dyn Random,
+    monitor: &dyn Monitor,
 ) -> Result<Written, StegoError> {
     let photo = addition.photo;
+    Meter::start(monitor, Step::Stretch, (0, 1), 0)?;
     let keys = Keys::derive(addition.password, photo.context())?;
     if layer == Layer::Standard {
         let settings = Settings {
@@ -376,7 +475,7 @@ fn write(
             needed: None,
             ..*settings
         };
-        return write_standard(photo, &keys, &settings, part, random);
+        return write_standard(photo, &keys, &Run::of(&settings, monitor), part, random);
     }
     let settings = Settings {
         mode: Mode::Decoy,
@@ -386,7 +485,10 @@ fn write(
     let secret_keys = addition
         .behind
         .filter(|_| behind.is_some())
-        .map(|password| Keys::derive(password, photo.context()))
+        .map(|password| {
+            Meter::start(monitor, Step::Stretch, (0, 1), 0)?;
+            Keys::derive(password, photo.context())
+        })
         .transpose()?;
     let pair = Pair {
         decoy_keys: &keys,
@@ -395,7 +497,7 @@ fn write(
             .as_ref()
             .zip(behind.as_ref().map(|(part, _)| part.as_slice())),
     };
-    write_decoy(photo, &settings, &pair, random)
+    write_decoy(photo, &Run::of(&settings, monitor), &pair, random)
 }
 
 /// The report of the written photo.

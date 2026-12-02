@@ -1,7 +1,7 @@
 use super::*;
 use crate::algorithm::model::BLOCK;
 
-pub(super) fn plane(width: usize, height: usize) -> DctPlane {
+pub(super) fn plane(width: usize, height: usize) -> DctPlane<'static> {
     let coefficients = (0..width * height * BLOCK)
         .map(|i| ((i * 31 + i * i % 101) % 37) as i16 - 18)
         .collect();
@@ -33,7 +33,7 @@ impl Gaussian {
 }
 
 /// Laplacian-like coefficients that shrink with frequency, quality-75-like steps.
-fn sample_plane(wide: usize, high: usize, seed: u64) -> DctPlane {
+fn sample_plane(wide: usize, high: usize, seed: u64) -> DctPlane<'static> {
     let mut rng = Gaussian(seed);
     let mut quant = [0_u16; BLOCK];
     for (k, q) in quant.iter_mut().enumerate() {
@@ -58,11 +58,11 @@ fn sample_plane(wide: usize, high: usize, seed: u64) -> DctPlane {
     }
 }
 
-fn wet_dc(positions: &[usize]) -> Vec<Permitted> {
+fn wet_dc(positions: &[u32]) -> Vec<Permitted> {
     positions
         .iter()
-        .map(|p| {
-            if p % BLOCK == 0 {
+        .map(|&p| {
+            if (p as usize).is_multiple_of(BLOCK) {
                 Permitted::None
             } else {
                 Permitted::Both
@@ -92,11 +92,12 @@ fn costs_obey_the_permission_and_symmetry_contract() {
     let costs = JMiPod.costs(&image, &positions, &permissions, 1.2).unwrap();
     assert!(lambda > 0.0 && lambda.is_finite());
     assert_eq!(beta[1], 0.0);
-    assert!(costs.plus[1].is_infinite());
-    assert_eq!(costs.plus, costs.minus);
+    let (plus, minus): (Vec<f64>, Vec<f64>) = costs.iter().unzip();
+    assert!(plus[1].is_infinite());
+    assert_eq!(plus, minus);
     for index in [0, 2, 3] {
-        assert!(costs.plus[index].is_finite() && costs.plus[index] > 0.0);
-        let recovered = 1.0 / (costs.plus[index].exp() + 2.0);
+        assert!(plus[index].is_finite() && plus[index] > 0.0);
+        let recovered = 1.0 / (plus[index].exp() + 2.0);
         assert!((recovered / beta[index] - 1.0).abs() < 1e-12);
     }
 }
@@ -104,7 +105,7 @@ fn costs_obey_the_permission_and_symmetry_contract() {
 #[test]
 fn malformed_planes_positions_and_policies_are_refused() {
     let image = plane(1, 1);
-    let call = |p: &[usize], flags: &[Permitted]| change_probabilities(&image, p, flags, 0.1);
+    let call = |p: &[u32], flags: &[Permitted]| change_probabilities(&image, p, flags, 0.1);
     assert_eq!(call(&[1], &[]).unwrap_err(), CostError::Permission);
     assert_eq!(
         call(&[64], &[Permitted::Both]).unwrap_err(),
@@ -118,7 +119,7 @@ fn malformed_planes_positions_and_policies_are_refused() {
         assert_eq!(call(&[1], &[flag]).unwrap_err(), CostError::Unsupported);
     }
     let mut wrong = plane(1, 1);
-    wrong.coefficients.pop();
+    wrong.coefficients.to_mut().pop();
     assert_eq!(
         change_probabilities(&wrong, &[1], &[Permitted::Both], 0.1).unwrap_err(),
         CostError::Shape
@@ -132,7 +133,7 @@ fn malformed_planes_positions_and_policies_are_refused() {
     let wrapped = DctPlane {
         blocks_wide: usize::MAX / 64 + 1,
         blocks_high: 1,
-        coefficients: Vec::new(),
+        coefficients: Vec::new().into(),
         quant: [3; BLOCK],
     };
     assert_eq!(
@@ -184,14 +185,15 @@ fn payload_validation_counts_only_both_positions() {
     let costs = JMiPod
         .costs(&image, &[1, 2], &[Permitted::Both, Permitted::None], 0.0)
         .unwrap();
-    assert_eq!(costs.plus, [probability::RHO_MAX, f64::INFINITY]);
-    assert_eq!(costs.plus, costs.minus);
+    let (plus, minus): (Vec<f64>, Vec<f64>) = costs.iter().unzip();
+    assert_eq!(plus, [probability::RHO_MAX, f64::INFINITY]);
+    assert_eq!(plus, minus);
 }
 
 #[test]
 fn tiny_and_exact_payloads_are_carried_to_1e9() {
     let image = sample_plane(12, 9, 9);
-    let positions: Vec<usize> = (0..image.coefficients.len()).collect();
+    let positions: Vec<u32> = (0..image.coefficients.len() as u32).collect();
     let permitted = wet_dc(&positions);
     let capacity =
         permitted.iter().filter(|p| **p == Permitted::Both).count() as f64 * 3.0f64.log2();
@@ -212,7 +214,7 @@ fn tiny_and_exact_payloads_are_carried_to_1e9() {
 fn beta_satisfies_the_stationarity_condition() {
     // β · FI~ = λ · log2(1/β − 2) (eq. 29, corrected) at every modelled position.
     let image = sample_plane(5, 5, 3);
-    let positions: Vec<usize> = (0..image.coefficients.len()).collect();
+    let positions: Vec<u32> = (0..image.coefficients.len() as u32).collect();
     let permitted = wet_dc(&positions);
     let (beta, lambda) = change_probabilities(&image, &positions, &permitted, 300.0).unwrap();
     let fi = fisher_information(&image, &positions).unwrap();
@@ -236,7 +238,7 @@ fn fisher_information_matches_whole_image_reference() {
         (66, 2, 16),
     ] {
         let image = sample_plane(wide, high, seed);
-        let positions: Vec<usize> = (0..image.coefficients.len()).collect();
+        let positions: Vec<u32> = (0..image.coefficients.len() as u32).collect();
         let got = fisher_information(&image, &positions).unwrap();
         let expected = super::reference::fisher_information(&image);
         for (k, (g, e)) in got.iter().zip(&expected).enumerate() {
@@ -252,8 +254,8 @@ fn fisher_information_matches_whole_image_reference() {
 fn flat_planes_hit_the_variance_floor() {
     // All zeros: every variance is 0, so FI = Δ⁴ / (1e-10)² everywhere.
     let mut image = sample_plane(4, 3, 31);
-    image.coefficients.fill(0);
-    let all: Vec<usize> = (0..image.coefficients.len()).collect();
+    image.coefficients.to_mut().fill(0);
+    let all: Vec<u32> = (0..image.coefficients.len() as u32).collect();
     for (p, fi) in fisher_information(&image, &all).unwrap().iter().enumerate() {
         let expected = f64::from(image.quant[p % BLOCK]).powi(4) * 1e20;
         assert!(
@@ -264,15 +266,15 @@ fn flat_planes_hit_the_variance_floor() {
     let costs = JMiPod
         .costs(&image, &all, &vec![Permitted::Both; all.len()], 100.0)
         .unwrap();
-    assert!(costs.plus.iter().all(|c| c.is_finite() && *c >= 0.0));
+    assert!(costs.iter().all(|(c, _)| c.is_finite() && c >= 0.0));
     // A plane whose high-frequency variances sit between 1e-10 and 1e-5: a wrong floor shows.
     let mut quiet = sample_plane(3, 3, 32);
     quiet.quant = [1; BLOCK];
-    for (i, c) in quiet.coefficients.iter_mut().enumerate() {
+    for (i, c) in quiet.coefficients.to_mut().iter_mut().enumerate() {
         *c = if i % BLOCK == 0 { 50 } else { 0 };
     }
-    quiet.coefficients[4 * BLOCK + 9] = 1;
-    let all: Vec<usize> = (0..quiet.coefficients.len()).collect();
+    quiet.coefficients.to_mut()[4 * BLOCK + 9] = 1;
+    let all: Vec<u32> = (0..quiet.coefficients.len() as u32).collect();
     let got = fisher_information(&quiet, &all).unwrap();
     let expected = super::reference::fisher_information(&quiet);
     assert!(expected.iter().any(|&e| e > 1e10 && e < 1e20));
@@ -284,7 +286,7 @@ fn flat_planes_hit_the_variance_floor() {
 #[test]
 fn position_order_and_tile_boundaries_preserve_the_model() {
     let image = sample_plane(70, 3, 10);
-    let sorted: Vec<usize> = (0..image.coefficients.len())
+    let sorted: Vec<u32> = (0..image.coefficients.len() as u32)
         .filter(|i| i % 7 == 3)
         .collect();
     let mut rng = Gaussian(11);
@@ -313,13 +315,13 @@ fn position_order_and_tile_boundaries_preserve_the_model() {
 #[test]
 fn subsets_get_the_same_information_as_the_full_plane() {
     let image = sample_plane(9, 8, 21);
-    let all: Vec<usize> = (0..image.coefficients.len()).collect();
+    let all: Vec<u32> = (0..image.coefficients.len() as u32).collect();
     let full = fisher_information(&image, &all).unwrap();
-    let subset: Vec<usize> = (0..300)
-        .map(|i| (i * 7_919 + 13) % image.coefficients.len())
+    let subset: Vec<u32> = (0..300)
+        .map(|i| ((i * 7_919 + 13) % image.coefficients.len()) as u32)
         .collect();
     let part = fisher_information(&image, &subset).unwrap();
-    for (&p, value) in subset.iter().zip(&part) {
+    for (p, value) in subset.iter().map(|&p| p as usize).zip(&part) {
         assert_eq!(value.to_bits(), full[p].to_bits(), "position {p}");
     }
 }

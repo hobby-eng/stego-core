@@ -4,6 +4,7 @@
 //! fails on mostly wet covers.
 
 use crate::algorithm::model::Costs;
+use crate::progress::{Meter, Stopped};
 
 /// Constraint height of the trellis.
 pub const HEIGHT: usize = 10;
@@ -21,22 +22,28 @@ pub enum StcError {
     Infeasible,
     /// Inputs have mismatched lengths, a zero segment, or invalid costs.
     Input,
+    /// The host asked the job to stop.
+    Stopped,
 }
 
-/// Deterministic matrix columns for research runs. The product derives them from the record key.
+/// Deterministic matrix columns of a height from 1 to 32, for research runs. The product derives
+/// them from the record key.
 pub fn columns(count: usize, height: usize, seed: u64) -> Vec<u32> {
-    let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
-    let mask = (1_u32 << height) - 1;
     (0..count)
-        .map(|_| {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
-            ((z as u32) & mask) | 1 | (1 << (height - 1))
-        })
+        .map(|index| column(seed, height, index))
         .collect()
+}
+
+/// Column `index` of [`columns`], computed on its own so that the coder holds no list of them.
+pub(crate) fn column(seed: u64, height: usize, index: usize) -> u32 {
+    // SplitMix64 after `index + 1` steps of its counter.
+    let step = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut z = (seed ^ step).wrapping_add((index as u64).wrapping_add(1).wrapping_mul(step));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let mask = (1_u32 << height) - 1;
+    ((z as u32) & mask) | 1 | (1 << (height - 1))
 }
 
 /// One past the last column of message bit `k` when `n` columns carry `m` bits.
@@ -70,13 +77,33 @@ pub fn binary_embed_with(
     segment: usize,
     workers: usize,
 ) -> Result<Vec<u8>, StcError> {
-    let (n, m) = (cover.len(), message.len());
-    if cover.len() != costs.len()
-        || columns.len() < n
-        || !(1..=16).contains(&height)
-        || segment == 0
-        || costs.iter().any(|c| c.is_nan())
+    if cover.len() != costs.len() || columns.len() < cover.len() || costs.iter().any(|c| c.is_nan())
     {
+        return Err(StcError::Input);
+    }
+    binary_embed_by(
+        cover,
+        &|i| costs[i],
+        message,
+        &|i| columns[i],
+        (height, segment, workers),
+        &Meter::idle(),
+    )
+}
+
+/// [`binary_embed_with`] with each element's cost and column computed when the trellis needs
+/// them, so that neither is held as a list, and the trellis's columns counted on `meter`, both
+/// passes. `cost` must never be NaN.
+pub(crate) fn binary_embed_by(
+    cover: &[u8],
+    cost: &(dyn Fn(usize) -> f64 + Sync),
+    message: &[u8],
+    column: &(dyn Fn(usize) -> u32 + Sync),
+    (height, segment, workers): (usize, usize, usize),
+    meter: &Meter<'_>,
+) -> Result<Vec<u8>, StcError> {
+    let (n, m) = (cover.len(), message.len());
+    if !(1..=16).contains(&height) || segment == 0 {
         return Err(StcError::Input);
     }
     if m > n {
@@ -99,13 +126,14 @@ pub fn binary_embed_with(
         first += bits.len();
     }
     let solve = |(span, bits, ends): &(std::ops::Range<usize>, &[u8], Vec<usize>)| {
+        let start = span.start;
         viterbi(
             &cover[span.clone()],
-            &costs[span.clone()],
-            bits,
-            ends,
-            &columns[span.clone()],
+            &|j| cost(start + j),
+            (bits, ends),
+            &|j| column(start + j),
             height,
+            meter,
         )
     };
     let chosen = run_segments(&jobs, &solve, workers)?;
@@ -128,6 +156,9 @@ fn run_segments<J: Sync>(
 
 /// `f` of every job, in the jobs' order, on up to `workers` threads the host allows. A thread
 /// the system refuses leaves its jobs to the calling thread, so a refusal only slows the work.
+/// The jobs see the coder's seed, which comes from a key, and call the monitor: in a strict job
+/// each thread works on a protected stack, and where the system gives none, the job's own
+/// thread does its jobs.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(
     clippy::disallowed_methods,
@@ -142,26 +173,57 @@ fn parallel_map<J: Sync, R: Send>(
         return jobs.iter().map(f).collect();
     }
     let per = jobs.len().div_ceil(workers.min(jobs.len()));
+    let strict = crate::strict::required();
     std::thread::scope(|scope| {
         let spawned: Vec<_> = jobs
             .chunks(per)
             .map(|chunk| {
-                let job = move || chunk.iter().map(f).collect::<Vec<R>>();
+                let work = move || chunk.iter().map(f).collect::<Vec<R>>();
+                let job = move || {
+                    if strict {
+                        return crate::strict::helper(work);
+                    }
+                    // The system may keep a finished thread's stack for the next thread: it is
+                    // overwritten first.
+                    Some((Ok(crate::protect::with_cleared_stack(work)), None))
+                };
+                // A test refuses the threads it names, as a system may.
+                #[cfg(test)]
+                if tests::refuses_thread() {
+                    return (chunk, None);
+                }
                 (
                     chunk,
                     std::thread::Builder::new().spawn_scoped(scope, job).ok(),
                 )
             })
             .collect();
-        spawned
+        // Each worker in turn is joined, the refusals it met noted, or its jobs run here where the
+        // system gave it no thread or no protected stack, a panic kept; then the first panic in
+        // job order, this module's or the host monitor's, is passed on unchanged.
+        let mut failed = false;
+        let done: Vec<_> = spawned
             .into_iter()
-            .flat_map(|(chunk, handle)| match handle {
-                // A panic in a worker is a defect of this module; it is passed on unchanged.
-                Some(h) => h
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                None => chunk.iter().map(f).collect(),
+            .map(|(chunk, handle)| {
+                let results = match handle.map(|h| h.join()) {
+                    Some(Ok(Some((results, refusal)))) => {
+                        crate::strict::note_refusal(refusal);
+                        results
+                    }
+                    Some(Err(panic)) => Err(panic),
+                    // After a panic, which is passed on, a refused thread's jobs need not run.
+                    Some(Ok(None)) | None if failed => Ok(Vec::new()),
+                    Some(Ok(None)) | None => {
+                        let here = || chunk.iter().map(f).collect::<Vec<R>>();
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(here))
+                    }
+                };
+                failed |= results.is_err();
+                results
             })
+            .collect();
+        done.into_iter()
+            .flat_map(|results| results.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
             .collect()
     })
 }
@@ -180,19 +242,30 @@ fn parallel_map<J: Sync, R: Send>(
 const SUM_CHUNK: usize = 1 << 16;
 
 /// `Σ part(i)` over `0..n`, summed per fixed chunk and then chunk by chunk in order: the same
-/// number however many cores run it.
-fn chunked_sum(n: usize, part: &(dyn Fn(usize) -> f64 + Sync), workers: usize) -> f64 {
+/// number however many cores run it. Each chunk first asks `meter` whether to stop.
+fn chunked_sum(
+    n: usize,
+    part: &(dyn Fn(usize) -> f64 + Sync),
+    (workers, meter): (usize, &Meter<'_>),
+) -> Result<f64, Stopped> {
     let chunks: Vec<std::ops::Range<usize>> = (0..n.div_ceil(SUM_CHUNK))
         .map(|c| c * SUM_CHUNK..((c + 1) * SUM_CHUNK).min(n))
         .collect();
-    parallel_map(
+    let sums: Vec<f64> = parallel_map(
         &chunks,
-        &|range: &std::ops::Range<usize>| range.clone().map(part).sum::<f64>(),
+        &|range: &std::ops::Range<usize>| {
+            meter.check()?;
+            Ok(range.clone().map(part).sum::<f64>())
+        },
         workers,
     )
-    .iter()
-    .sum()
+    .into_iter()
+    .collect::<Result<_, Stopped>>()?;
+    Ok(sums.iter().sum())
 }
+
+/// Elements a long pass works through between two checks for a stop.
+pub(crate) const STOP_CHECK: usize = 1 << 20;
 
 /// Columns between two stored cost vectors of the trellis.
 const CHECKPOINT: usize = 4096;
@@ -238,18 +311,18 @@ fn shift(cost: &mut Vec<f64>, next: &mut Vec<f64>, bit: u8) {
     std::mem::swap(cost, next);
 }
 
-/// Minimum-cost parities for one segment; `ends[k]` is one past the last column of bit `k`.
-///
-/// The forward pass keeps the cost vector every [`CHECKPOINT`] columns instead of every column's
-/// decisions; the way back recomputes one block of decisions at a time from its checkpoint, with
-/// the same arithmetic, so it finds the same path in about two bytes per column.
+/// Minimum-cost parities for one segment; `ends[k]` is one past the last column of bit `k`, and
+/// `price` and `column` give each element's cost and column. The forward pass keeps the cost
+/// vector every [`CHECKPOINT`] columns; the way back recomputes one block of decisions at a time
+/// from its checkpoint, with the same arithmetic, so it finds the same path in about two bytes
+/// per column. Both passes count their columns on `meter`.
 fn viterbi(
     cover: &[u8],
-    costs: &[f64],
-    bits: &[u8],
-    ends: &[usize],
-    columns: &[u32],
+    price: &dyn Fn(usize) -> f64,
+    (bits, ends): (&[u8], &[usize]),
+    column: &dyn Fn(usize) -> u32,
     height: usize,
+    meter: &Meter<'_>,
 ) -> Result<Vec<u8>, StcError> {
     let states = 1_usize << height;
     let words = states.div_ceil(64);
@@ -259,11 +332,12 @@ fn viterbi(
     let mut next = vec![f64::INFINITY; states];
     let mut checkpoints: Vec<(Vec<f64>, usize)> = Vec::with_capacity(len.div_ceil(CHECKPOINT));
     let mut bit = 0;
-    for j in 0..len {
+    for (j, &x) in cover.iter().enumerate() {
         if j % CHECKPOINT == 0 {
             checkpoints.push((cost.clone(), bit));
+            meter.add(CHECKPOINT.min(len - j) as u64)?;
         }
-        step(&mut cost, &mut next, (cover[j], costs[j], columns[j]), None);
+        step(&mut cost, &mut next, (x, price(j), column(j)), None);
         if bit < ends.len() && j + 1 == ends[bit] {
             shift(&mut cost, &mut next, bits[bit]);
             bit += 1;
@@ -283,13 +357,14 @@ fn viterbi(
     for (block, (saved, saved_bit)) in checkpoints.iter().enumerate().rev() {
         let start = block * CHECKPOINT;
         let end = (start + CHECKPOINT).min(len);
+        meter.add((end - start) as u64)?;
         let (mut c, mut b) = (saved.clone(), *saved_bit);
         for j in start..end {
             let row = &mut decisions[(j - start) * words..][..words];
             step(
                 &mut c,
                 &mut next,
-                (cover[j], costs[j], columns[j]),
+                (cover[j], price(j), column(j)),
                 Some(row),
             );
             if b < ends.len() && j + 1 == ends[b] {
@@ -306,7 +381,7 @@ fn viterbi(
             let took = (decisions[(j - start) * words + state / 64] >> (state % 64)) & 1 == 1;
             out[j] = u8::from(took);
             if took {
-                state ^= columns[j] as usize & (states - 1);
+                state ^= column(j) as usize & (states - 1);
             }
         }
     }
@@ -349,20 +424,41 @@ pub fn binary_extract(
 /// length that [`prefix_extract`] then reads.
 #[must_use]
 pub fn column_prefix(bits: &[u8], columns: &[u32], height: usize) -> Vec<u16> {
+    // An idle meter never stops.
+    column_prefix_by(
+        bits.len().min(columns.len()),
+        &|i| bits[i],
+        &|i| columns[i],
+        (height, &Meter::idle()),
+    )
+    .unwrap_or_default()
+}
+
+/// [`column_prefix`] of `count` elements whose bits and columns are computed when needed, so
+/// that the reader holds neither list; fails when the host asks `meter` to stop.
+pub(crate) fn column_prefix_by(
+    count: usize,
+    bit: &dyn Fn(usize) -> u8,
+    column: &dyn Fn(usize) -> u32,
+    (height, meter): (usize, &Meter<'_>),
+) -> Result<Vec<u16>, Stopped> {
     // Heights stop at 16 (the trellis refuses more), which a u16 prefix holds.
     let height = height.clamp(1, 16);
     // Heights stop at 16, so a masked column fits `u16`.
     let mask = ((1_u32 << height) - 1) as u16;
-    let mut prefix = Vec::with_capacity(bits.len() + 1);
+    let mut prefix = Vec::with_capacity(count + 1);
     let mut state = 0_u16;
     prefix.push(state);
-    for (&bit, &column) in bits.iter().zip(columns) {
-        if bit & 1 == 1 {
-            state ^= column as u16 & mask;
+    for i in 0..count {
+        if i % STOP_CHECK == 0 {
+            meter.check()?;
+        }
+        if bit(i) & 1 == 1 {
+            state ^= column(i) as u16 & mask;
         }
         prefix.push(state);
     }
-    prefix
+    Ok(prefix)
 }
 
 /// [`binary_extract`] from the XOR prefixes of [`column_prefix`]: bit `k` is the XOR, over the
@@ -427,14 +523,6 @@ pub struct Ternary {
     pub lambda: f64,
 }
 
-/// Per-element quantities of the optimal distribution that both layers use.
-struct Element {
-    /// Cost of flipping the second bit: `ln((1 − q)/q)`, `q` its flip probability.
-    second_cost: f64,
-    /// Flip probability of the second bit.
-    second_probability: f64,
-}
-
 /// The direction (+1 or −1) that changes the second bit of `x`.
 const fn toward(x: i32) -> i32 {
     if x.rem_euclid(2) == 0 { -1 } else { 1 }
@@ -445,31 +533,38 @@ const fn away_cost(x: i32, plus: f64, minus: f64) -> f64 {
     if toward(x) == 1 { minus } else { plus }
 }
 
-fn element(x: i32, plus: f64, minus: f64, lambda: f64) -> Element {
-    let toward = toward(x);
-    let (rho_toward, rho_away) = if toward == 1 {
+/// The flip probability of the second bit of `x` at multiplier `lambda`.
+fn second_probability(x: i32, (plus, minus): (f64, f64), lambda: f64) -> f64 {
+    let [up, down] = change_probabilities(lambda, plus, minus);
+    if toward(x) == 1 { up } else { down }
+}
+
+/// The cost of flipping the second bit of `x`: `ln((1 − q)/q)`, `q` its flip probability.
+fn second_cost(x: i32, (plus, minus): (f64, f64), lambda: f64) -> f64 {
+    let (rho_toward, rho_away) = if toward(x) == 1 {
         (plus, minus)
     } else {
         (minus, plus)
     };
-    let [up, down] = change_probabilities(lambda, plus, minus);
-    let second_probability = if toward == 1 { up } else { down };
     // ln((1 − q)/q) with q = e^{−λρt} / (1 + e^{−λρt} + e^{−λρa}) equals λρt + ln(1 + e^{−λρa}).
     let away = if rho_away.is_finite() {
         (-lambda * rho_away).exp()
     } else {
         0.0
     };
-    let second_cost = lambda * rho_toward + away.ln_1p();
-    Element {
-        second_cost,
-        second_probability,
-    }
+    lambda * rho_toward + away.ln_1p()
+}
+
+/// Whether a cost is NaN or negative, which the ternary coder refuses.
+fn invalid(costs: &Costs) -> bool {
+    costs
+        .iter()
+        .any(|(plus, minus)| plus.is_nan() || plus < 0.0 || minus.is_nan() || minus < 0.0)
 }
 
 /// Embeds `message` (one bit per byte) with ±1 changes of `cover` values at minimum cost.
 ///
-/// `costs.plus[i]` and `costs.minus[i]` are the costs of `cover[i] + 1` and `cover[i] − 1`;
+/// `costs.plus(i)` and `costs.minus(i)` are the costs of `cover[i] + 1` and `cover[i] − 1`;
 /// `f64::INFINITY` forbids a direction. Columns are generated from `seed`.
 pub fn ternary_embed(
     cover: &[i32],
@@ -478,16 +573,7 @@ pub fn ternary_embed(
     seed: u64,
     segment: usize,
 ) -> Result<Ternary, StcError> {
-    let n = cover.len();
-    if costs.plus.len() != n
-        || costs.minus.len() != n
-        || segment == 0
-        || costs
-            .plus
-            .iter()
-            .chain(&costs.minus)
-            .any(|c| c.is_nan() || *c < 0.0)
-    {
+    if costs.len() != cover.len() || segment == 0 || invalid(costs) {
         return Err(StcError::Input);
     }
     if message.is_empty() {
@@ -500,32 +586,23 @@ pub fn ternary_embed(
         });
     }
     let lambda = solve_lambda(costs, message.len() as f64)?;
-    let elements: Vec<Element> = cover
+    let expected: f64 = cover
         .iter()
-        .zip(costs.plus.iter().zip(&costs.minus))
-        .map(|(&x, (&p, &m))| element(x, p, m, lambda))
-        .collect();
-    let expected: f64 = elements
-        .iter()
-        .map(|e| entropy2(e.second_probability))
+        .zip(costs.iter())
+        .map(|(&x, cost)| entropy2(second_probability(x, cost, lambda)))
         .sum();
-    let second_costs: Vec<f64> = elements.iter().map(|e| e.second_cost).collect();
-    drop(elements);
     let mut last = StcError::Infeasible;
     for share in SPLITS {
         let first = ((expected * share).round() as usize).min(message.len());
         match layered(
             cover,
             costs,
-            second_costs.clone(),
+            lambda,
             message,
             (first, seed, segment),
-            1,
+            (1, &Meter::idle()),
         ) {
-            Ok(mut result) => {
-                result.lambda = lambda;
-                return Ok(result);
-            }
+            Ok(result) => return Ok(result),
             Err(StcError::Infeasible) => last = StcError::Infeasible,
             Err(other) => last = other,
         }
@@ -557,79 +634,78 @@ pub fn ternary_embed_split_with(
     (segment, first): (usize, usize),
     workers: usize,
 ) -> Result<Ternary, StcError> {
-    let n = cover.len();
-    if costs.plus.len() != n
-        || costs.minus.len() != n
-        || segment == 0
-        || first > message.len()
-        || costs
-            .plus
-            .iter()
-            .chain(&costs.minus)
-            .any(|c| c.is_nan() || *c < 0.0)
-    {
-        return Err(StcError::Input);
-    }
-    let lambda = solve_lambda_with(costs, message.len() as f64, workers)?;
-    let second_costs: Vec<f64> = cover
-        .iter()
-        .zip(costs.plus.iter().zip(&costs.minus))
-        .map(|(&x, (&p, &m))| element(x, p, m, lambda).second_cost)
-        .collect();
-    let mut result = layered(
+    ternary_embed_split_by(
         cover,
         costs,
-        second_costs,
         message,
-        (first, seed, segment),
-        workers,
-    )?;
-    result.lambda = lambda;
-    Ok(result)
+        (seed, segment, first),
+        (workers, &Meter::idle()),
+    )
 }
 
-/// One attempt: `first` bits into the second-bit layer, the rest into the LSB layer.
+/// [`ternary_embed_split_with`] with the trellis's columns counted on `meter`: both layers, both
+/// passes, `4 n` in all.
+pub(crate) fn ternary_embed_split_by(
+    cover: &[i32],
+    costs: &Costs,
+    message: &[u8],
+    (seed, segment, first): (u64, usize, usize),
+    (workers, meter): (usize, &Meter<'_>),
+) -> Result<Ternary, StcError> {
+    if costs.len() != cover.len() || segment == 0 || first > message.len() || invalid(costs) {
+        return Err(StcError::Input);
+    }
+    let bits = message.len() as f64;
+    let lambda = solve_lambda_by(costs.len(), &|i| costs.get(i), bits, (workers, meter))?;
+    layered(
+        cover,
+        costs,
+        lambda,
+        message,
+        (first, seed, segment),
+        (workers, meter),
+    )
+}
+
+/// One attempt: `first` bits into the second-bit layer, the rest into the LSB layer. Each
+/// layer's costs and columns are computed as the trellis reaches them, never held as lists.
 fn layered(
     cover: &[i32],
     costs: &Costs,
-    second_costs: Vec<f64>,
+    lambda: f64,
     message: &[u8],
     (first, seed, segment): (usize, u64, usize),
-    workers: usize,
+    (workers, meter): (usize, &Meter<'_>),
 ) -> Result<Ternary, StcError> {
     let n = cover.len();
     let seconds: Vec<u8> = cover.iter().map(|&x| second_bit(x)).collect();
-    let chosen = binary_embed_with(
+    let chosen = binary_embed_by(
         &seconds,
-        &second_costs,
+        &|i| second_cost(cover[i], costs.get(i), lambda),
         &message[..first],
-        &columns(n, HEIGHT, seed ^ 2),
-        HEIGHT,
-        segment,
-        workers,
+        &|i| column(seed ^ 2, HEIGHT, i),
+        (HEIGHT, segment, workers),
+        meter,
     )?;
-    // The second-bit costs are done with; the parity layer's buffers take their place.
-    drop(second_costs);
     // Where the second bit flipped, the value is x + toward and its LSB is fixed.
-    let mut parities = Vec::with_capacity(n);
-    let mut lsb_costs = Vec::with_capacity(n);
-    for i in 0..n {
-        let flipped = chosen[i] != seconds[i];
-        parities.push(lsb(cover[i]) ^ u8::from(flipped));
-        lsb_costs.push(if flipped {
-            f64::INFINITY
-        } else {
-            away_cost(cover[i], costs.plus[i], costs.minus[i])
-        });
-    }
-    let parities_out = binary_embed_with(
+    let flipped = |i: usize| chosen[i] != seconds[i];
+    let parities: Vec<u8> = (0..n)
+        .map(|i| lsb(cover[i]) ^ u8::from(flipped(i)))
+        .collect();
+    let parities_out = binary_embed_by(
         &parities,
-        &lsb_costs,
+        &|i| {
+            if flipped(i) {
+                f64::INFINITY
+            } else {
+                let (plus, minus) = costs.get(i);
+                away_cost(cover[i], plus, minus)
+            }
+        },
         &message[first..],
-        &columns(n, HEIGHT, seed ^ 1),
-        HEIGHT,
-        segment,
-        workers,
+        &|i| column(seed ^ 1, HEIGHT, i),
+        (HEIGHT, segment, workers),
+        meter,
     )?;
     let stego: Vec<i32> = (0..n)
         .map(|i| {
@@ -646,8 +722,8 @@ fn layered(
     let mut distortion = 0.0;
     for (i, (s, c)) in stego.iter().zip(cover).enumerate() {
         match s - c {
-            1 => distortion += costs.plus[i],
-            -1 => distortion += costs.minus[i],
+            1 => distortion += costs.plus(i),
+            -1 => distortion += costs.minus(i),
             _ => continue,
         }
         changes += 1;
@@ -657,7 +733,7 @@ fn layered(
         layer_bits: [first, message.len() - first],
         changes,
         distortion,
-        lambda: 0.0,
+        lambda,
     })
 }
 
@@ -736,10 +812,8 @@ pub fn solve_lambda_near(
     }
     let payload = |lambda: f64| -> f64 {
         costs
-            .plus
             .iter()
-            .zip(&costs.minus)
-            .map(|(&p, &m)| entropy3(change_probabilities(lambda, p, m)))
+            .map(|(p, m)| entropy3(change_probabilities(lambda, p, m)))
             .sum()
     };
     let (mut low, mut high) = (guess, guess);
@@ -773,19 +847,37 @@ pub fn solve_lambda(costs: &Costs, bits: f64) -> Result<f64, StcError> {
 
 /// [`solve_lambda`] with the sums on up to `workers` threads; the result does not depend on it.
 pub fn solve_lambda_with(costs: &Costs, bits: f64, workers: usize) -> Result<f64, StcError> {
-    let n = costs.plus.len().min(costs.minus.len());
-    let payload = |lambda: f64| -> f64 {
+    solve_lambda_by(
+        costs.len(),
+        &|i| costs.get(i),
+        bits,
+        (workers, &Meter::idle()),
+    )
+}
+
+/// [`solve_lambda_with`] over `n` elements whose costs of `+1` and `-1` `cost` gives when asked,
+/// so that no list of them is held; each chunk of a pass over them asks `meter` whether to stop.
+pub(crate) fn solve_lambda_by(
+    n: usize,
+    cost: &(dyn Fn(usize) -> (f64, f64) + Sync),
+    bits: f64,
+    (workers, meter): (usize, &Meter<'_>),
+) -> Result<f64, StcError> {
+    let payload = |lambda: f64| -> Result<f64, Stopped> {
         chunked_sum(
             n,
-            &|i| entropy3(change_probabilities(lambda, costs.plus[i], costs.minus[i])),
-            workers,
+            &|i| {
+                let (plus, minus) = cost(i);
+                entropy3(change_probabilities(lambda, plus, minus))
+            },
+            (workers, meter),
         )
     };
-    if payload(0.0) <= bits {
+    if payload(0.0)? <= bits {
         return Err(StcError::Capacity);
     }
     let (mut low, mut high) = (0.0_f64, 1.0_f64);
-    while payload(high) > bits {
+    while payload(high)? > bits {
         high *= 2.0;
         if high > 1e300 {
             return Err(StcError::Capacity);
@@ -793,7 +885,7 @@ pub fn solve_lambda_with(costs: &Costs, bits: f64, workers: usize) -> Result<f64
     }
     for _ in 0..200 {
         let mid = 0.5 * (low + high);
-        if payload(mid) > bits {
+        if payload(mid)? > bits {
             low = mid;
         } else {
             high = mid;
@@ -810,6 +902,157 @@ pub fn solve_lambda_with(costs: &Costs, bits: f64, workers: usize) -> Result<f64
 #[allow(clippy::unwrap_used, clippy::panic, reason = "test code")]
 mod tests {
     use super::*;
+    use crate::algorithm::model::Permitted;
+
+    /// A refusal that a thread of a strict job meets on its own protected stack is the job's
+    /// answer, whichever worker panics and in which order; the panic reaches the host as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_workers_refusal_reaches_the_strict_call() {
+        use crate::StegoError;
+        use crate::protect::Guarantee;
+        use crate::strict::tests::{room_to_lock, simulate};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        if !room_to_lock() {
+            return;
+        }
+        let refused = Err(StegoError::NotGuaranteed(Guarantee::Locked));
+        let jobs = [0_u8; 4];
+        let refuse = |_: &u8| simulate(Some(0), || crate::strict::zeroed_for_reading(8).is_ok()).0;
+        let answer = crate::strict::strict(|| Ok(parallel_map(&jobs, &refuse, 2)));
+        assert_eq!(answer.map(|_| ()), refused);
+        // Worker `refusing` was refused a page and worker `failing` panics, the one before the
+        // other or both the same: a host that catches the panic gets it as it was, and the
+        // refusal from the strict call.
+        for (refusing, failing) in [(0_u8, 1_u8), (1, 0), (0, 0)] {
+            // Another test's locked stacks may leave the helper none; then its chunk runs on the
+            // job's thread, which shows nothing, and the case runs again.
+            let helped = AtomicBool::new(false);
+            for _ in 0..20 {
+                let answer = crate::strict::strict(|| {
+                    let main = std::thread::current().id();
+                    let either = |job: &u8| {
+                        if *job == refusing {
+                            helped.store(std::thread::current().id() != main, Relaxed);
+                            simulate(Some(0), || crate::strict::zeroed_for_reading(8).is_ok());
+                        }
+                        if *job == failing {
+                            std::panic::resume_unwind(Box::new("a worker that fails"));
+                        }
+                        true
+                    };
+                    let caught = std::panic::catch_unwind(|| parallel_map(&[0_u8, 1], &either, 2));
+                    let panic = caught.unwrap_err();
+                    assert_eq!(panic.downcast_ref::<&str>(), Some(&"a worker that fails"));
+                    Ok("the host's own answer")
+                });
+                if helped.load(Relaxed) {
+                    let answer = answer.map(|_| ());
+                    assert_eq!(
+                        answer, refused,
+                        "worker {refusing} refused, worker {failing} failed"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    thread_local! {
+        /// The threads the next `parallel_map` on this thread is refused, a bit for each in turn.
+        #[cfg_attr(
+            target_os = "android",
+            allow(
+                clippy::missing_const_for_thread_local,
+                reason = "on Android std expands this const initializer into its lazy form, which \
+                          Clippy takes for a missing const"
+            )
+        )]
+        static REFUSED_THREADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Whether the system is to refuse the next thread `parallel_map` starts on this thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn refuses_thread() -> bool {
+        REFUSED_THREADS.with(|refused| {
+            let mask = refused.get();
+            refused.set(mask >> 1);
+            mask & 1 == 1
+        })
+    }
+
+    /// The jobs of a thread the system refuses run on the calling thread in their turn: the
+    /// first panic in job order reaches the host as it was, and in a strict job a refusal met on
+    /// a helper is the answer, whether the chunk before it or after it panics.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_threads_jobs_run_in_their_turn() {
+        use crate::StegoError;
+        use crate::protect::Guarantee;
+        use crate::strict::tests::{room_to_lock, simulate};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        REFUSED_THREADS.with(|refused| refused.set(0b101));
+        assert_eq!(
+            parallel_map(&[0_u8, 1, 2, 3, 4], &|job: &u8| *job, 5),
+            [0, 1, 2, 3, 4]
+        );
+        let caller = std::thread::current().id();
+        let here = AtomicBool::new(false);
+        let both = |job: &u8| -> bool {
+            here.fetch_or(*job == 0 && std::thread::current().id() == caller, Relaxed);
+            std::panic::resume_unwind(Box::new(if *job == 0 { "first" } else { "second" }))
+        };
+        REFUSED_THREADS.with(|refused| refused.set(0b01));
+        let caught = std::panic::catch_unwind(|| parallel_map(&[0_u8, 1], &both, 2));
+        assert_eq!(caught.unwrap_err().downcast_ref::<&str>(), Some(&"first"));
+        assert!(
+            here.load(Relaxed),
+            "the refused thread's chunk ran on the calling thread"
+        );
+        if !room_to_lock() {
+            return;
+        }
+        for (refused_thread, refusing, failing) in [(0b01, 1_u8, 0_u8), (0b10, 0, 1)] {
+            // Another test's locked stacks may leave the helper none; then its chunk runs on the
+            // job's thread, which shows nothing, and the case runs again.
+            let helped = AtomicBool::new(false);
+            let here = AtomicBool::new(false);
+            for _ in 0..20 {
+                let answer = crate::strict::strict(|| {
+                    let main = std::thread::current().id();
+                    REFUSED_THREADS.with(|refused| refused.set(refused_thread));
+                    let either = |job: &u8| {
+                        if *job == refusing {
+                            helped.store(std::thread::current().id() != main, Relaxed);
+                            simulate(Some(0), || crate::strict::zeroed_for_reading(8).is_ok());
+                        }
+                        if *job == failing {
+                            here.store(std::thread::current().id() == main, Relaxed);
+                            std::panic::resume_unwind(Box::new("a chunk that fails"));
+                        }
+                        true
+                    };
+                    let caught = std::panic::catch_unwind(|| parallel_map(&[0_u8, 1], &either, 2));
+                    let panic = caught.unwrap_err();
+                    assert_eq!(panic.downcast_ref::<&str>(), Some(&"a chunk that fails"));
+                    Ok(())
+                });
+                if helped.load(Relaxed) {
+                    assert!(
+                        here.load(Relaxed),
+                        "thread {refused_thread:02b} refused, ran here"
+                    );
+                    assert_eq!(
+                        answer,
+                        Err(StegoError::NotGuaranteed(Guarantee::Locked)),
+                        "thread {refused_thread:02b} refused"
+                    );
+                    break;
+                }
+            }
+        }
+    }
 
     struct Rng(u64);
     impl Rng {
@@ -933,21 +1176,79 @@ mod tests {
                 base * skew
             });
         }
-        (cover, Costs { plus, minus })
+        (cover, Costs::new(plus, minus).unwrap())
     }
 
     /// Expected distortion of the optimal change distribution carrying `bits` bits.
     fn bound(costs: &Costs, bits: usize) -> f64 {
         let lambda = solve_lambda(costs, bits as f64).unwrap();
         costs
-            .plus
             .iter()
-            .zip(&costs.minus)
-            .map(|(&p, &m)| {
+            .map(|(p, m)| {
                 let [up, down] = change_probabilities(lambda, p, m);
                 (if up > 0.0 { up * p } else { 0.0 }) + if down > 0.0 { down * m } else { 0.0 }
             })
             .sum()
+    }
+
+    #[test]
+    fn a_column_computed_alone_matches_the_running_sequence() {
+        for (seed, height) in [(0, 10), (77, 10), (u64::MAX, 16), (0x5eed, 3)] {
+            let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+            for index in 0..5_000 {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                let expected = ((z as u32) & ((1 << height) - 1)) | 1 | (1 << (height - 1));
+                assert_eq!(column(seed, height, index), expected, "{seed} {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_shared_price_codes_exactly_as_two_equal_prices() {
+        let mut rng = Rng(11);
+        let n = 20_000;
+        let cover: Vec<i32> = (0..n).map(|_| (rng.next() % 41) as i32 - 20).collect();
+        let price: Vec<f64> = (0..n).map(|_| 0.1 + 10.0 * rng.unit().powi(3)).collect();
+        let open: Vec<Permitted> = (0..n)
+            .map(|_| match rng.next() % 8 {
+                0 => Permitted::None,
+                1 => Permitted::Plus,
+                2 => Permitted::Minus,
+                _ => Permitted::Both,
+            })
+            .collect();
+        let closed = |o: Permitted, side: Permitted| o == Permitted::None || o == side;
+        let plus = (0..n)
+            .map(|i| {
+                if closed(open[i], Permitted::Minus) {
+                    f64::INFINITY
+                } else {
+                    price[i]
+                }
+            })
+            .collect();
+        let minus = (0..n)
+            .map(|i| {
+                if closed(open[i], Permitted::Plus) {
+                    f64::INFINITY
+                } else {
+                    price[i]
+                }
+            })
+            .collect();
+        let shared = Costs::shared(price, open).unwrap();
+        let pair = Costs::new(plus, minus).unwrap();
+        let message = rng.bits(3_000);
+        let a = ternary_embed_split_with(&cover, &shared, &message, 9, (128, 1_500), 2).unwrap();
+        let b = ternary_embed_split_with(&cover, &pair, &message, 9, (128, 1_500), 1).unwrap();
+        assert_eq!(a.stego, b.stego);
+        assert_eq!(a.distortion.to_bits(), b.distortion.to_bits());
+        assert_eq!(a.lambda.to_bits(), b.lambda.to_bits());
+        assert_eq!(a.changes, b.changes);
     }
 
     #[test]
@@ -969,8 +1270,8 @@ mod tests {
             for (i, (s, c)) in result.stego.iter().zip(&cover).enumerate() {
                 match s - c {
                     0 => {}
-                    1 => assert!(costs.plus[i].is_finite()),
-                    -1 => assert!(costs.minus[i].is_finite()),
+                    1 => assert!(costs.plus(i).is_finite()),
+                    -1 => assert!(costs.minus(i).is_finite()),
                     _ => panic!("change larger than one"),
                 }
             }
@@ -993,18 +1294,12 @@ mod tests {
 
     #[test]
     fn capacity_and_input_errors() {
-        let costs = Costs {
-            plus: vec![1.0; 10],
-            minus: vec![1.0; 10],
-        };
+        let costs = Costs::new(vec![1.0; 10], vec![1.0; 10]).unwrap();
         assert_eq!(
             ternary_embed(&[0; 10], &costs, &[1; 20], 1, 128).unwrap_err(),
             StcError::Capacity
         );
-        let bad = Costs {
-            plus: vec![f64::NAN; 10],
-            minus: vec![1.0; 10],
-        };
+        let bad = Costs::new(vec![f64::NAN; 10], vec![1.0; 10]).unwrap();
         assert_eq!(
             ternary_embed(&[0; 10], &bad, &[1; 2], 1, 128).unwrap_err(),
             StcError::Input
