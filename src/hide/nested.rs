@@ -94,7 +94,7 @@ pub(crate) fn write_nested(
     let outer_report = record(Layer::Standard, rule, body, outer_part.len() - header);
     run.meter(Step::Save, 0)?;
     Ok(Written {
-        bytes: jpeg.encode(&coded.luma)?,
+        bytes: cover.encode_record(&coded.luma, (run.settings, run.monitor))?,
         sites: sites.positions.len(),
         nonzero_ac: sites.nonzero_ac,
         changes: coded.changes,

@@ -68,7 +68,7 @@ pub struct Inspection {
     pub format: Format,
     /// The coding process.
     pub coding: Coding,
-    /// `Ok` when the core can hide in it; otherwise why not.
+    /// `Ok` when the core can hide in it under the default settings; otherwise why not.
     pub usable: Result<(), StegoError>,
     /// The facts of an admitted photo.
     pub photo: Option<PhotoInfo>,
@@ -96,7 +96,10 @@ pub fn inspect(bytes: &[u8]) -> Inspection {
         .unwrap_or(Coding::Unknown);
     let (usable, photo) = if jpeg {
         match Cover::new(bytes.to_vec()) {
-            Ok(cover) => (cover.writable(), Some(cover.info())),
+            Ok(cover) => (
+                cover.writable_with(&crate::Settings::default()),
+                Some(cover.info()),
+            ),
             Err(error) => (Err(error), None),
         }
     } else {

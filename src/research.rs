@@ -128,6 +128,10 @@ pub struct Measurement {
     pub nonzero_ac: usize,
     /// Full blocks of the luminance: rows, columns.
     pub full_blocks: (usize, usize),
+    /// Whether the file kept its exact length ([`crate::Length`]).
+    pub length_kept: bool,
+    /// Chroma coefficients moved by one to keep it.
+    pub chroma_changes: usize,
     /// Bytes of the secret's synthetic file.
     pub secret_bytes: usize,
     /// Bytes of the decoy's synthetic file, when the plan has one.
@@ -163,7 +167,7 @@ pub fn write(cover: &Cover, plan: &Plan) -> Result<Measurement, StegoError> {
     if !(plan.rate.is_finite() && plan.rate > 0.0 && (0.0..1.0).contains(&plan.share)) {
         return Err(StegoError::Tuning);
     }
-    cover.writable()?;
+    cover.writable_with(&plan.settings)?;
     let rule = plan.settings.rule();
     let sites = Sites::find(cover.jpeg(), cover.jpeg().luma(), rule);
     let mut sizes = sizes(plan, sites.nonzero_ac)?;
@@ -316,7 +320,7 @@ fn measure(
     written: crate::hide::Written,
     kept: Vec<Kept>,
 ) -> Result<Measurement, StegoError> {
-    let new = Cover::admit(written.bytes.clone())?;
+    let new = crate::hide::open_new(written.bytes.clone(), cover)?;
     let read_back = reads_back(&new, plan, sizes)?;
     let frame = cover.jpeg().frame();
     let (wide, high) = frame.full_blocks();
@@ -344,6 +348,8 @@ fn measure(
         sites: sites.positions.len(),
         nonzero_ac: sites.nonzero_ac,
         full_blocks: (high, wide),
+        length_kept: plan.settings.keeps_length(cover),
+        chroma_changes: cover.chroma_changes(&new),
         secret_bytes: sizes.secret,
         decoy_bytes: sizes.decoy,
         records,
@@ -582,6 +588,7 @@ pub fn selection_channel(
         bits,
         wet: None,
         opened: None,
+        keep_length: settings.keeps_length(cover),
     };
     let order = Keys::from_seed(0, b"selection channel")
         .layer(Layer::Standard, rule.id())?

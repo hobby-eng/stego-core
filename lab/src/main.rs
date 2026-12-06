@@ -10,7 +10,7 @@ use json::{Object, number, numbers, string};
 use std::process::ExitCode;
 use std::time::Instant;
 use stego_core::research::{Measurement, Plan, RecordStats, read_back, selection_channel, write};
-use stego_core::{Cover, Settings, StegoError};
+use stego_core::{Cover, Notice, Settings, StegoError};
 
 /// Why the tool stopped.
 enum Failure {
@@ -218,10 +218,21 @@ fn command_admit(files: &[String]) -> Result<ExitCode, Failure> {
                     let writable = cover
                         .writable()
                         .map_or_else(|e| format!("{e:?}"), |()| "yes".to_owned());
+                    // What the default settings do: keep the length, and whether data is kept as found.
+                    let notices = cover.notices(&Settings::default());
+                    let flag = |notice: Notice| {
+                        if notices.contains(&notice) {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    };
                     line.int("extra_images", info.extra_images as i128)
                         .text("after_image", &format!("{:?}", info.after_image))
                         .int("file_bytes", info.file_bytes as i128)
                         .text("writable", &writable)
+                        .text("length_kept", flag(Notice::SameLength))
+                        .text("as_found", flag(Notice::KeptAsFound))
                         .text(
                             "camera_memory",
                             if info.camera_memory { "yes" } else { "no" },
@@ -304,6 +315,11 @@ fn report(measured: &Measurement, plan: &Plan, profile_text: &str, seconds: f64)
             bits as f64 / measured.nonzero_ac.max(1) as f64,
         )
         .int("changes", measured.changes.len() as i128)
+        .text(
+            "length_kept",
+            if measured.length_kept { "yes" } else { "no" },
+        )
+        .int("chroma_changes", measured.chroma_changes as i128)
         .int("secret_bytes", measured.secret_bytes as i128)
         .raw(
             "decoy_bytes",

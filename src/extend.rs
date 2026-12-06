@@ -341,7 +341,7 @@ fn extending(
     if photos.iter().any(|given| given.sha256() == photo.sha256()) {
         return Err(StegoError::DuplicatePhoto);
     }
-    photo.writable()?;
+    photo.writable_with(settings)?;
     // A browser module cannot recover from a failed allocation: a set too large for it is
     // refused before any work.
     #[cfg(target_arch = "wasm32")]
@@ -410,7 +410,7 @@ fn extending(
         random,
         monitor,
     )?;
-    let new = Cover::admit(written.bytes.clone()).map_err(crate::hide::read_back_error)?;
+    let new = crate::hide::open_new(written.bytes.clone(), photo)?;
     front.verify(
         &new,
         photos,
@@ -422,8 +422,7 @@ fn extending(
     }
     let report = describe(
         addition,
-        &written,
-        &new,
+        (&written, &new),
         (front_place, behind_part.map(|(_, place)| place)),
     );
     Ok(Extended {
@@ -503,8 +502,7 @@ fn write(
 /// The report of the written photo.
 fn describe(
     addition: &Addition<'_>,
-    written: &Written,
-    new: &Cover,
+    (written, new): (&Written, &Cover),
     (set, behind): (Membership, Option<Membership>),
 ) -> ExtendReport {
     let record = |record: RecordReport, place: &Membership, password: &Password| RecordReport {
@@ -530,6 +528,8 @@ fn describe(
             photo: new.info(),
             sites: written.sites,
             changes: written.changes,
+            chroma_changes: addition.photo.chroma_changes(new),
+            notices: crate::notice::written(addition.photo, new),
             free_changes: written.free,
             bits_per_nonzero_ac: written.coded_bits as f64 / written.nonzero_ac.max(1) as f64,
             secret,

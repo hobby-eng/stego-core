@@ -59,6 +59,8 @@ pub(crate) fn write_decoy(
         bits,
         wet: None,
         opened: None,
+        // The binary coder leaves each direction to the record behind it.
+        keep_length: false,
     };
     let mut prepared = prepare(&request, &sites, &order, &price)?;
     drop(order);
@@ -119,7 +121,7 @@ pub(crate) fn write_decoy(
         free: Some(free),
     });
     Ok(Written {
-        bytes: jpeg.encode(&out)?,
+        bytes: cover.encode_record(&out, (run.settings, run.monitor))?,
         sites: sites.positions.len(),
         nonzero_ac: sites.nonzero_ac,
         changes,

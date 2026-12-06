@@ -102,7 +102,7 @@ pub(crate) fn write_separate(
     let second = ternary_record(&request, &sites, &decoy_lane, n, &sealed)?;
     run.meter(Step::Save, 0)?;
     Ok(Written {
-        bytes: jpeg.encode(&second.luma)?,
+        bytes: cover.encode_record(&second.luma, (run.settings, run.monitor))?,
         sites: n,
         nonzero_ac: sites.nonzero_ac,
         changes: first.changes + second.changes,

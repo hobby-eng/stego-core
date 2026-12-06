@@ -94,7 +94,7 @@ pub struct PhotoInfo {
     pub camera_memory: bool,
 }
 
-/// What a photo holds after its last image. Anything else there is refused.
+/// What a photo holds after its last image: kinds followed, or data kept as found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterImage {
     /// Nothing.
@@ -102,7 +102,8 @@ pub enum AfterImage {
     /// Zeros, as some cameras leave.
     Zeros,
     /// The rest of the last 512-byte sector of a camera that writes whole sectors, after its
-    /// aligned preview: the camera's memory, so the photo is written only when it is blank.
+    /// aligned preview: the camera's memory, so the photo takes a new length only when it is
+    /// blank, and keeps its length otherwise.
     SectorRest,
     /// Samsung's SEF records of capture details.
     SamsungRecords,
@@ -114,6 +115,9 @@ pub enum AfterImage {
     HuaweiTrace,
     /// The rest of a OnePlus camera's output buffer.
     OnePlusBuffer,
+    /// Data this version does not follow, or follows only with fields that do not match the file:
+    /// kept byte for byte, so that the photo is written only with its length kept.
+    AsFound,
 }
 
 /// How much a photo holds in one mode.
@@ -225,29 +229,113 @@ impl Cover {
                 Tail::Trailer(Trailer::PixelDebug) => AfterImage::PixelDebug,
                 Tail::Trailer(Trailer::HuaweiTrace) => AfterImage::HuaweiTrace,
                 Tail::Trailer(Trailer::OnePlusBuffer) => AfterImage::OnePlusBuffer,
+                Tail::AsFound => AfterImage::AsFound,
             },
         }
     }
 
-    /// Whether a message can be written into this photo as far as its file goes: fails with
-    /// [`StegoError::Layout`] when the camera's layout after the image cannot be kept for a new
-    /// length of the image. Reading never needs it.
+    /// Whether only a record that keeps the file's exact length can be written into this photo:
+    /// its camera's memory or layout after the image cannot follow a new length, or data or a
+    /// field this crate does not follow is kept as found.
+    pub(crate) fn needs_kept_length(&self) -> bool {
+        self.jpeg.writable() == Err(StegoError::Layout)
+    }
+
+    /// Whether a record of a new length can be written into this photo as far as its file goes:
+    /// fails with [`StegoError::Layout`] when the camera's layout after the image cannot follow a
+    /// new length, or data or a field this crate does not follow is kept as found (such a photo is
+    /// written with its length kept, [`crate::Length`]), and with [`StegoError::Metadata`] when
+    /// Apple's table of restart places has a form not known. A stale table of the known form does
+    /// not stop writing: it is kept as found. Reading never needs it.
     pub fn writable(&self) -> Result<(), StegoError> {
-        if self.jpeg.writable() {
-            Ok(())
-        } else {
-            Err(StegoError::Layout)
+        self.jpeg.writable()
+    }
+
+    /// Whether Apple's table of restart places, if the photo has one, describes its scan: a new
+    /// file written from a true one is checked for it, since reading alone takes an untrue one.
+    pub(crate) const fn restarts_true(&self) -> bool {
+        self.jpeg.restarts_true()
+    }
+
+    /// Whether the photo has Apple's table of restart places.
+    pub(crate) const fn restart_table(&self) -> bool {
+        self.jpeg.restart_table()
+    }
+
+    /// Whether Apple's table of restart places is of the known form but misses the markers.
+    pub(crate) const fn restarts_stale(&self) -> bool {
+        self.jpeg.restarts_stale()
+    }
+
+    /// Whether the camera leaves bytes of its memory in its files ([`PhotoInfo::camera_memory`]).
+    pub(crate) const fn camera_memory(&self) -> bool {
+        self.jpeg.camera_memory()
+    }
+
+    /// Whether data or a field this crate does not follow is kept as found.
+    pub(crate) const fn as_found(&self) -> bool {
+        self.jpeg.as_found()
+    }
+
+    /// Whether the file holds nothing but its image and a basic header.
+    pub(crate) fn plain(&self) -> bool {
+        self.jpeg.plain()
+    }
+
+    /// Chroma coefficients that differ in `new`, this photo written.
+    pub(crate) fn chroma_changes(&self, new: &Self) -> usize {
+        (1..self.jpeg.frame().components.len())
+            .map(|index| {
+                let (old, new) = (self.jpeg.plane(index), new.jpeg.plane(index));
+                old.iter().zip(new).filter(|(a, b)| a != b).count()
+            })
+            .sum()
+    }
+
+    /// [`Cover::writable`] under `settings`: a layout after the image that a new length cannot
+    /// keep does not stop a record that keeps the length. The plainest setting takes only a plain
+    /// file (`NotPlain`), the strict one refuses data kept as found (`TrailingData`); a greyscale
+    /// photo cannot keep its length (`LengthNotKept`).
+    pub(crate) fn writable_with(&self, settings: &Settings) -> Result<(), StegoError> {
+        if settings.length == crate::Length::Plain && !self.plain() {
+            return Err(StegoError::NotPlain);
+        }
+        // Only chroma can make up a kept length; a greyscale photo has none.
+        let greyscale = self.jpeg.frame().components.len() == 1;
+        let unfollowed = settings.length == crate::Length::Strict && self.as_found();
+        match self.writable() {
+            Ok(()) | Err(StegoError::Layout) if unfollowed => Err(StegoError::TrailingData),
+            Ok(()) | Err(StegoError::Layout) if greyscale && settings.keeps_length(self) => {
+                Err(StegoError::LengthNotKept)
+            }
+            Err(StegoError::Layout) if settings.keeps_length(self) => Ok(()),
+            other => other,
         }
     }
 
-    /// The room for a message under `settings`: none when writing would refuse the photo, for a
-    /// site rule that moves zeros its Huffman table cannot code, or for a layout after the image
-    /// that a change cannot keep ([`Cover::writable`]).
+    /// The file with `luma` in place of its luminance, keeping its exact length where `settings`
+    /// ask for it ([`Settings::keeps_length`]).
+    pub(crate) fn encode_record(
+        &self,
+        luma: &[i16],
+        (settings, monitor): (&Settings, &dyn crate::progress::Monitor),
+    ) -> Result<Vec<u8>, StegoError> {
+        if settings.keeps_length(self) {
+            self.jpeg.encode_kept(luma, monitor)
+        } else {
+            self.jpeg.encode(luma)
+        }
+    }
+
+    /// The room for a message under `settings`: none when writing would refuse the photo under
+    /// them: a site rule that moves zeros its Huffman table cannot code, a layout `settings`
+    /// cannot write, or Apple's table of restart places of a form not known ([`Cover::writable`]).
+    /// A stale table of the known form leaves the room as it is.
     #[must_use]
     pub fn capacity(&self, settings: &Settings) -> Capacity {
         let rule = settings.rule();
         let sites = Sites::find(&self.jpeg, self.jpeg.luma(), rule);
-        let movable = if self.writable().is_ok() {
+        let movable = if self.writable_with(settings).is_ok() {
             sites
                 .movable(&self.jpeg, self.jpeg.luma(), rule)
                 .unwrap_or(0)
@@ -342,7 +430,8 @@ const fn text_of(part: usize) -> usize {
 }
 
 /// The salt of every key: a hash of what no rule ever changes (the frame, the tables, the
-/// luminance DC and the chroma), so that the original and the changed photo give the same one.
+/// luminance DC, the chroma DC and the sign of every chroma AC coefficient), so that the original
+/// and the changed photo give the same one. Writing without shift moves chroma AC magnitudes only.
 fn context(jpeg: &Jpeg) -> Result<[u8; KEY_BYTES], StegoError> {
     let frame = jpeg.frame();
     let mut hash = Sha256::new();
@@ -357,8 +446,11 @@ fn context(jpeg: &Jpeg) -> Result<[u8; KEY_BYTES], StegoError> {
         hash.update(block[0].to_le_bytes());
     }
     for index in 1..frame.components.len() {
-        for value in jpeg.plane(index) {
-            hash.update(value.to_le_bytes());
+        for block in jpeg.plane(index).as_chunks::<COEFFICIENTS>().0 {
+            hash.update(block[0].to_le_bytes());
+            for value in &block[1..] {
+                hash.update(value.signum().to_le_bytes());
+            }
         }
     }
     Ok(hash.finalize().into())

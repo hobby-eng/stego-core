@@ -71,16 +71,18 @@ struct Limits {
 }
 
 /// How much room `secret` and `decoy` have in `covers` under `settings`. Fails for the same
-/// requests writing would refuse: no photos or too many, a duplicate photo, a photo whose
-/// camera's layout a change cannot keep (`Layout`), a decoy that doesn't match the mode, an
-/// impossible threshold, or a site rule whose moves a photo's Huffman table cannot code.
+/// requests writing would refuse: no photos or too many, a duplicate photo, a photo that `settings`
+/// cannot write ([`crate::Length`]: `Layout`, `LengthNotKept`, `TrailingData` under the strictest)
+/// or whose Apple table of restart places has a form not known (`Metadata`), a decoy that
+/// doesn't match the mode, an impossible threshold, or a site rule whose moves a photo's Huffman
+/// table cannot code.
 pub fn fit(
     covers: &[&Cover],
     settings: &Settings,
     secret: &Content,
     decoy: Option<&Content>,
 ) -> Result<Fit, StegoError> {
-    crate::hide::check_carriers(covers)?;
+    crate::hide::check_carriers(covers, settings)?;
     threshold::check_needed(settings.needed, covers.len())?;
     if settings.rule().changes_runs() && covers.iter().any(|c| !c.jpeg().luma_table_complete()) {
         return Err(StegoError::HuffmanTable);

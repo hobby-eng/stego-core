@@ -2,7 +2,7 @@
 //! test, and the planned rate α.
 
 use crate::StegoError;
-use crate::mode::{CostModel, Mode, Settings};
+use crate::mode::{CostModel, Length, Mode, Settings};
 use crate::sites::SiteRule;
 use crate::tuning::{Tuning, decimal, factor};
 use std::fmt;
@@ -107,8 +107,9 @@ impl Settings {
     ];
 
     /// The method as one line of text, `MODE/RULE/MODEL[,KEY=VALUE…]`: the tuning's keys
-    /// ([`Tuning::parse`]) and `rate=` ([`Rate::parse`]), each only when it differs from the
-    /// default. `needed` and `workers` belong to a job, not to its method, and are left out.
+    /// ([`Tuning::parse`]), `rate=` ([`Rate::parse`]) and `length=` ([`Length::named`]), each only
+    /// when it differs from the default. `needed` and `workers` belong to a job, not to its
+    /// method, and are left out.
     #[must_use]
     pub fn profile(&self) -> String {
         // The rule the mode writes under: the decoy mode's is always grow1.
@@ -127,6 +128,10 @@ impl Settings {
             text.push_str(",rate=");
             text.push_str(&self.rate.to_string());
         }
+        if self.length != Length::WhenNeeded {
+            text.push_str(",length=");
+            text.push_str(self.length.name());
+        }
         text
     }
 
@@ -143,11 +148,15 @@ impl Settings {
         else {
             return Err(StegoError::Profile);
         };
-        let (mut rate, mut tuning) = (None, Vec::new());
+        let (mut rate, mut length, mut tuning) = (None, None, Vec::new());
         for pair in keys.split(',') {
             match pair.split_once('=') {
                 Some(("rate", _)) if rate.is_some() => return Err(StegoError::Rate),
                 Some(("rate", value)) => rate = Some(Rate::parse(value)?),
+                Some(("length", _)) if length.is_some() => return Err(StegoError::Profile),
+                Some(("length", value)) => {
+                    length = Some(Length::named(value).ok_or(StegoError::Profile)?);
+                }
                 None if pair == "rate" => return Err(StegoError::Rate),
                 _ => tuning.push(pair),
             }
@@ -158,6 +167,7 @@ impl Settings {
             cost_model: CostModel::named(model).ok_or(StegoError::Profile)?,
             tuning: Tuning::parse(&tuning.join(","))?,
             rate: rate.unwrap_or_default(),
+            length: length.unwrap_or_default(),
             ..Self::default()
         };
         // Only J-UNIWARD has the constant σ replaces; writing would refuse it later.
@@ -176,6 +186,29 @@ impl Settings {
 #[allow(clippy::unwrap_used, reason = "test code")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_length_setting_reads_and_writes_back_and_a_wrong_one_is_refused() {
+        for length in Length::ALL {
+            let settings = Settings {
+                length,
+                ..Settings::default()
+            };
+            let text = settings.profile();
+            assert_eq!(text.contains(",length="), length != Length::WhenNeeded);
+            assert_eq!(Settings::from_profile(&text).unwrap().length, length);
+        }
+        for wrong in [
+            "standard/frozen1/juniward,length=needed",
+            "standard/frozen1/juniward,length=",
+            "standard/frozen1/juniward,length=auto,length=free",
+        ] {
+            assert_eq!(
+                Settings::from_profile(wrong).err(),
+                Some(StegoError::Profile)
+            );
+        }
+    }
 
     #[test]
     fn every_profile_reads_and_writes_back_the_same_text() {

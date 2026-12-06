@@ -393,9 +393,10 @@ impl Placement {
     }
 
     /// Whether every length of the image gets a gap, and a last sector, the camera itself would
-    /// write.
+    /// write. Only a measured rule is followed to a new length: for a camera not measured, a
+    /// rule guessed from one file stays a guess, and the photo keeps its length instead.
     pub(crate) const fn writable(&self) -> bool {
-        self.rest_blank && (self.clears_all() || self.memory.is_some())
+        self.known && self.rest_blank && (self.clears_all() || self.memory.is_some())
     }
 
     /// Whether the camera clears the whole gap, so that it leaves none of its memory there.

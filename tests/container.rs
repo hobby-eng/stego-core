@@ -1,132 +1,33 @@
 //! What a photo holds besides its main image survives writing: extra images of an MPF index and
 //! their offsets, an XMP container's primary length, known trailers, zeros after the image and a
-//! restart marker after the last interval; what cannot be kept right is refused.
+//! restart marker after the last interval; what is not followed is kept as found, and what cannot
+//! be kept right is refused. Apple's table of restart places: tests/restarts.rs.
 
 #![allow(
     clippy::unwrap_used,
     reason = "the helpers fail the test on a broken fixture"
 )]
 
+#[path = "support/files.rs"]
+mod files;
 #[path = "support/photos.rs"]
 mod photos;
 
+use files::{
+    EOI, mpf_body, mpf_entries, primary_end, restart_places, restart_table, table_in, with_extra,
+    with_segment, written, written_with,
+};
 use jpeg_encoder::{ColorType, Encoder};
 use photos::{TestRandom, password, photo_bytes};
 use stego_core::{
-    Addition, AfterImage, Content, Cover, Place, Reading, Secret, Settings, StegoError, extend,
-    fit, hide, inspect, reveal,
+    Addition, AfterImage, Content, Cover, Length, Notice, Place, Secret, Settings, StegoError,
+    extend, fit, hide, inspect,
 };
-
-const EOI: [u8; 2] = [0xFF, 0xD9];
-
-/// Writes a message that changes the scan's length, reads it back and returns the new file.
-fn written(bytes: Vec<u8>) -> Vec<u8> {
-    written_with(bytes, 300)
-}
-
-/// [`written`] with a message of `length` characters.
-fn written_with(bytes: Vec<u8>, length: usize) -> Vec<u8> {
-    let cover = Cover::new(bytes).unwrap();
-    let key = password("container test password");
-    let content = Content::text(&"c".repeat(length)).unwrap();
-    let result = hide(
-        &[&cover],
-        &Settings::default(),
-        Secret {
-            content: &content,
-            password: &key,
-        },
-        None,
-        &mut TestRandom(31),
-    )
-    .unwrap();
-    let new = result.files()[0].clone();
-    let reread = Cover::new(new.clone()).unwrap();
-    let found = match reveal(&[&reread], &key).unwrap() {
-        Reading::Complete(found) => Some(found.content().as_text().unwrap().to_owned()),
-        _ => None,
-    };
-    assert_eq!(found, Some("c".repeat(length)), "the record reads back");
-    new
-}
-
-/// One past the main image's end marker: the first FF D9 after the last scan header.
-fn primary_end(bytes: &[u8]) -> usize {
-    let sos = bytes.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
-    sos + bytes[sos..].windows(2).position(|w| w == EOI).unwrap() + 2
-}
-
-/// `bytes` with `segment` (marker and body) inserted right after SOI.
-fn with_segment(bytes: &[u8], marker: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = bytes[..2].to_vec();
-    out.extend([0xFF, marker]);
-    out.extend(u16::try_from(body.len() + 2).unwrap().to_be_bytes());
-    out.extend(body);
-    out.extend(&bytes[2..]);
-    out
-}
-
-/// A big-endian MPF APP2 body for a main image of `primary` bytes and extra images at the given
-/// offsets (from the MPF base) and sizes.
-fn mpf_body(primary: u32, extras: &[(u32, u32)]) -> Vec<u8> {
-    let count = 1 + extras.len() as u32;
-    let mut tiff = b"MM\0\x2a\0\0\0\x08".to_vec();
-    tiff.extend(2_u16.to_be_bytes());
-    // Number of images: LONG 1.
-    tiff.extend(0xb001_u16.to_be_bytes());
-    tiff.extend(4_u16.to_be_bytes());
-    tiff.extend(1_u32.to_be_bytes());
-    tiff.extend(count.to_be_bytes());
-    // The entries: UNDEFINED, 16 bytes each, right after this directory.
-    let entries_at = 8 + 2 + 2 * 12 + 4;
-    tiff.extend(0xb002_u16.to_be_bytes());
-    tiff.extend(7_u16.to_be_bytes());
-    tiff.extend((16 * count).to_be_bytes());
-    tiff.extend((entries_at as u32).to_be_bytes());
-    tiff.extend(0_u32.to_be_bytes());
-    let mut entry = |attribute: u32, size: u32, offset: u32| {
-        tiff.extend(attribute.to_be_bytes());
-        tiff.extend(size.to_be_bytes());
-        tiff.extend(offset.to_be_bytes());
-        tiff.extend([0, 0, 0, 0]);
-    };
-    entry(0x2003_0000, primary, 0);
-    for &(offset, size) in extras {
-        entry(0x0001_0002, size, offset);
-    }
-    let mut body = b"MPF\0".to_vec();
-    body.extend(tiff);
-    body
-}
-
-/// The (size, offset) pairs of the MPF index in `bytes`, built by [`mpf_body`].
-fn mpf_entries(bytes: &[u8]) -> (usize, Vec<(u32, u32)>) {
-    let base = bytes.windows(4).position(|w| w == b"MPF\0").unwrap() + 4;
-    let count = u32::from_be_bytes(bytes[base + 18..base + 22].try_into().unwrap()) as usize;
-    let entries = base + 8 + 2 + 2 * 12 + 4;
-    let pairs = (0..count)
-        .map(|i| {
-            let at = entries + 16 * i;
-            let size = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap());
-            let offset = u32::from_be_bytes(bytes[at + 8..at + 12].try_into().unwrap());
-            (size, offset)
-        })
-        .collect();
-    (base, pairs)
-}
 
 /// A photo with an MPF index and one extra image after its end.
 fn with_extra_image() -> (Vec<u8>, Vec<u8>) {
-    let main = photo_bytes(320, 240, 41, 0);
     let extra = photo_bytes(64, 48, 42, 0);
-    // The segment's own size is fixed, so the offsets can be computed before inserting it.
-    let segment = 4 + mpf_body(0, &[(0, 0)]).len();
-    let primary = (main.len() + segment) as u32;
-    let base = 2 + 4 + 4;
-    let body = mpf_body(primary, &[(primary - base as u32, extra.len() as u32)]);
-    let mut bytes = with_segment(&main, 0xE2, &body);
-    bytes.extend(&extra);
-    (bytes, extra)
+    (with_extra(&photo_bytes(320, 240, 41, 0), &extra), extra)
 }
 
 #[test]
@@ -148,15 +49,40 @@ fn an_extra_image_of_an_mpf_index_is_kept_and_its_offset_follows_the_scan() {
     assert_eq!(entries[1], (extra.len() as u32, (end - base) as u32));
 }
 
+/// Where the first scan's coded data starts.
+fn scan_start(bytes: &[u8]) -> usize {
+    let sos = bytes.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+    sos + 2 + usize::from(u16::from_be_bytes([bytes[sos + 2], bytes[sos + 3]]))
+}
+
+/// Writes into a photo kept as found under the default settings and checks that every byte but
+/// the scan's stayed: the header before it and all after the image.
+fn kept_as_found(bytes: Vec<u8>) {
+    let cover = Cover::new(bytes.clone()).unwrap();
+    assert_eq!(cover.writable(), Err(StegoError::Layout));
+    let notices = cover.notices(&Settings::default());
+    assert!(notices.contains(&Notice::KeptAsFound) && notices.contains(&Notice::SameLength));
+    let new = written(bytes.clone());
+    let (start, end) = (scan_start(&bytes), primary_end(&bytes));
+    assert_eq!(new.len(), bytes.len());
+    assert_eq!(new[..start], bytes[..start], "the header is kept");
+    assert_eq!(new[end..], bytes[end..], "what follows the image is kept");
+    assert_ne!(new[start..end], bytes[start..end]);
+}
+
 #[test]
-fn a_broken_mpf_offset_is_refused() {
+fn a_broken_mpf_offset_is_kept_as_found() {
     let (mut bytes, _) = with_extra_image();
     let (base, _) = mpf_entries(&bytes);
     // The extra image's offset one byte too far.
     let at = base + 8 + 2 + 2 * 12 + 4 + 16 + 8;
     let offset = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) + 1;
     bytes[at..at + 4].copy_from_slice(&offset.to_be_bytes());
-    assert_eq!(Cover::new(bytes).err(), Some(StegoError::Metadata));
+    assert_eq!(
+        Cover::new(bytes.clone()).unwrap().info().after_image,
+        AfterImage::AsFound
+    );
+    kept_as_found(bytes);
 }
 
 #[test]
@@ -225,11 +151,47 @@ fn known_trailers_and_zeros_after_the_image_are_kept() {
 }
 
 #[test]
-fn unknown_data_a_video_and_a_content_credential_are_refused() {
+fn a_header_field_that_holds_the_file_s_length_keeps_it() {
+    // Qualcomm's debug metadata on some Xiaomi phones holds the file's length.
+    let mut body = b"QTI Debug Metadata\0".to_vec();
+    body.extend([0; 4]);
+    let mut bytes = with_segment(&photo_bytes(320, 240, 53, 0), 0xE4, &body);
+    let at = bytes
+        .windows(18)
+        .position(|w| w == b"QTI Debug Metadata")
+        .unwrap()
+        + 19;
+    let length = u32::try_from(bytes.len()).unwrap().to_le_bytes();
+    bytes[at..at + 4].copy_from_slice(&length);
+    let cover = Cover::new(bytes.clone()).unwrap();
+    assert_eq!(cover.writable(), Err(StegoError::Layout));
+    let new = written(bytes.clone());
+    assert_eq!(new.len(), bytes.len());
+    assert_eq!(new[at..at + 4], length, "the field stays true");
+}
+
+#[test]
+fn unknown_data_is_kept_as_found_and_a_video_a_second_picture_or_a_credential_refused() {
     let main = photo_bytes(320, 240, 45, 0);
     let mut unknown = main.clone();
     unknown.extend(b"\x01\x02some private trailer");
-    assert_eq!(Cover::new(unknown).err(), Some(StegoError::TrailingData));
+    kept_as_found(unknown.clone());
+    let free = Settings {
+        length: Length::Free,
+        ..Settings::default()
+    };
+    let content = Content::text("c").unwrap();
+    let refused = hide(
+        &[&Cover::new(unknown).unwrap()],
+        &free,
+        Secret {
+            content: &content,
+            password: &password("container test password"),
+        },
+        None,
+        &mut TestRandom(33),
+    );
+    assert!(matches!(refused.err(), Some(StegoError::Layout)));
     let motion = with_segment(
         &main,
         0xE1,
@@ -238,9 +200,24 @@ fn unknown_data_a_video_and_a_content_credential_are_refused() {
           xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\" GCamera:MotionPhoto=\"1\"/>\
           </rdf:RDF></x:xmpmeta>",
     );
-    assert_eq!(Cover::new(motion).err(), Some(StegoError::Video));
+    assert_eq!(Cover::new(motion.clone()).err(), Some(StegoError::Video));
+    // Kept data is searched for what a declaration would name: a video box, a second picture
+    // larger than half the photo each way. A small preview stays as found.
+    let mut boxed = main.clone();
+    boxed.extend(b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom");
+    assert_eq!(Cover::new(boxed).err(), Some(StegoError::Video));
+    let mut copy = main.clone();
+    copy.extend(photo_bytes(320, 240, 54, 0));
+    assert_eq!(Cover::new(copy).err(), Some(StegoError::SecondPicture));
+    let mut preview = main.clone();
+    preview.extend(photo_bytes(160, 120, 55, 0));
+    kept_as_found(preview);
     let signed = with_segment(&main, 0xEB, b"JP\0\x01\0\0\0\x01\0\0\0\x10jumb");
     assert_eq!(Cover::new(signed).err(), Some(StegoError::Signed));
+    // A credential stops the photo even where something else is not followed.
+    let mut both = with_segment(&motion, 0xEB, b"JP\0\x01\0\0\0\x01\0\0\0\x10jumb");
+    both.extend(b"\x01\x02some private trailer");
+    assert_eq!(Cover::new(both).err(), Some(StegoError::Signed));
 }
 
 #[test]
@@ -267,6 +244,28 @@ fn a_restart_marker_after_the_last_interval_is_kept_when_the_interval_is_whole()
     bytes.extend([0xFF, 0xD3]);
     bytes.extend(&short[end - 2..]);
     assert_eq!(Cover::new(bytes).err(), Some(StegoError::Jpeg));
+}
+
+#[test]
+fn an_iphone_s_layout_keeps_its_tables_true() {
+    // As an iPhone writes it: an MPF index, an extra image after the main one, a table in each.
+    let main = photo_bytes(320, 240, 41, 10);
+    let main = with_segment(&main, 0xEA, &restart_table(&restart_places(&main)));
+    let extra = photo_bytes(64, 48, 42, 2);
+    let extra = with_segment(&extra, 0xEA, &restart_table(&restart_places(&extra)));
+    let bytes = with_extra(&main, &extra);
+    let new = written(bytes.clone());
+    assert_ne!(new.len(), bytes.len(), "the scan changed length");
+    let (_, entries) = table_in(&new);
+    assert_eq!(entries, restart_places(&new));
+    let end = primary_end(&new);
+    assert_eq!(
+        &new[end..],
+        &extra[..],
+        "the extra image and its table are byte for byte"
+    );
+    let (base, mpf) = mpf_entries(&new);
+    assert_eq!(mpf[1], (extra.len() as u32, (end - base) as u32));
 }
 
 /// An EXIF block naming the camera's maker and model, and nothing else.
@@ -296,7 +295,11 @@ fn exif_body(make: &str, model: &str) -> Vec<u8> {
 /// 256 bytes, then its memory (here blank, one-bytes), the preview at the next sector and the rest
 /// of its last sector, which is memory too. Also gives where the main image ends and the preview.
 fn sector_photo(main: &[u8]) -> (Vec<u8>, usize, usize) {
-    let extra = photo_bytes(64, 48, 48, 0);
+    sector_photo_with(main, &photo_bytes(64, 48, 48, 0))
+}
+
+/// [`sector_photo`] with `extra` as its preview.
+fn sector_photo_with(main: &[u8], extra: &[u8]) -> (Vec<u8>, usize, usize) {
     let exif = exif_body("Panasonic", "DC-S9");
     let mpf = 4 + mpf_body(0, &[(0, 0)]).len();
     let primary = main.len() + 4 + exif.len() + mpf;
@@ -311,7 +314,7 @@ fn sector_photo(main: &[u8]) -> (Vec<u8>, usize, usize) {
     bytes.resize(primary + pad, 0xFF);
     bytes.resize((primary + pad).next_multiple_of(256).min(block), 0);
     bytes.resize(block, 0xFF);
-    bytes.extend(&extra);
+    bytes.extend(extra);
     let rest = (512 - bytes.len() % 512) % 512;
     bytes.extend(std::iter::repeat_n(0xFF, rest));
     (bytes, primary, block)
@@ -325,30 +328,50 @@ fn a_camera_that_writes_whole_sectors_keeps_its_layout() {
         AfterImage::SectorRest
     );
     // An earlier photo's bytes in that memory would have to move with the preview: such a
-    // photo opens, but nothing is written into it.
+    // photo is written only with its file's length kept, as the default settings do.
     let mut earlier = bytes.clone();
     *earlier.last_mut().unwrap() = 0x5A;
-    assert_eq!(inspect(&earlier).usable, Err(StegoError::Layout));
-    let cover = Cover::new(earlier).unwrap();
+    assert_eq!(inspect(&earlier).usable, Ok(()));
+    let cover = Cover::new(earlier.clone()).unwrap();
     assert_eq!(cover.writable(), Err(StegoError::Layout));
+    let free = Settings {
+        length: Length::Free,
+        ..Settings::default()
+    };
     let content = Content::text("c").unwrap();
+    assert!(fit(&[&cover], &Settings::default(), &content, None).is_ok());
     assert!(matches!(
-        fit(&[&cover], &Settings::default(), &content, None).err(),
+        fit(&[&cover], &free, &content, None).err(),
         Some(StegoError::Layout)
     ));
     let job = Secret {
         content: &content,
         password: &password("container test password"),
     };
-    let refused = hide(
+    let refused = hide(&[&cover], &free, job, None, &mut TestRandom(31));
+    assert!(matches!(refused.err(), Some(StegoError::Layout)));
+    let kept = hide(
         &[&cover],
         &Settings::default(),
         job,
         None,
         &mut TestRandom(31),
+    )
+    .unwrap();
+    let new = &kept.files()[0];
+    let end = primary_end(&earlier);
+    assert_eq!(new.len(), earlier.len());
+    assert_eq!(primary_end(new), end);
+    assert_eq!(
+        &new[end..],
+        &earlier[end..],
+        "nothing after the image moved"
     );
-    assert!(matches!(refused.err(), Some(StegoError::Layout)));
-    // A further photo for a set, and the measurements' writer, refuse it the same way.
+    let notices = &kept.report().files[0].notices;
+    assert!(notices.contains(&Notice::KeepNeighboursPrivate));
+    assert!(notices.contains(&Notice::SameLength));
+    // A further photo for a set, and the measurements' writer, refuse it the same way when the
+    // length is free.
     let given = Cover::new(photo_bytes(64, 48, 49, 0)).unwrap();
     let addition = Addition {
         photos: &[&given],
@@ -357,13 +380,13 @@ fn a_camera_that_writes_whole_sectors_keeps_its_layout() {
         behind: None,
         place: Place::Next,
     };
-    let refused = extend(&addition, &Settings::default(), &mut TestRandom(31));
+    let refused = extend(&addition, &free, &mut TestRandom(31));
     assert!(matches!(refused.err(), Some(StegoError::Layout)));
     #[cfg(feature = "research")]
     {
         use stego_core::research::{Plan, write};
         let plan = Plan {
-            settings: Settings::default(),
+            settings: free,
             rate: 0.05,
             share: 0.0,
             seed: 1,
@@ -606,7 +629,13 @@ fn om_system_s_focus_block_keeps_both_its_offsets_right() {
         if gap == 1 {
             let cover = Cover::new(bytes).unwrap();
             assert_eq!(cover.writable(), Err(StegoError::Layout));
-            assert_eq!(cover.capacity(&Settings::default()).max_bytes, 0);
+            // Room only for a record that keeps the length.
+            let free = Settings {
+                length: Length::Free,
+                ..Settings::default()
+            };
+            assert_eq!(cover.capacity(&free).max_bytes, 0);
+            assert!(cover.capacity(&Settings::default()).max_bytes > 0);
             assert!(cover.info().camera_memory);
             continue;
         }
@@ -675,10 +704,14 @@ fn a_scan_that_does_not_code_back_is_reported_so_even_where_writing_stops() {
     );
     let longer = [&grey[..end - 3], &[0x3F, 0xCD, 0x7F][..], &grey[end - 2..]].concat();
     assert!(Cover::new(longer.clone()).is_err_and(|e| e == StegoError::NotReproducible));
-    // In a layout that stops writing, the scan is still what is reported.
-    let (mut bytes, _, _) = sector_photo(&longer);
+    // In a layout that stops writing, the scan is still what is reported (the preview smaller
+    // than half the photo, as a camera's is).
+    let (mut bytes, _, _) = sector_photo_with(&longer, &photo_bytes(4, 4, 48, 0));
     *bytes.last_mut().unwrap() = 0x5A;
     assert!(Cover::new(bytes).is_err_and(|e| e == StegoError::NotReproducible));
+    // So it is beside an untrue table of restart places.
+    let untrue = with_segment(&longer, 0xEA, &restart_table(&[1]));
+    assert!(Cover::new(untrue).is_err_and(|e| e == StegoError::NotReproducible));
 }
 
 #[test]

@@ -107,6 +107,8 @@ pub(crate) struct Request<'a> {
     pub(crate) wet: Option<&'a [bool]>,
     /// The ones an earlier record of the photo opened, to open the same and no others.
     pub(crate) opened: Option<&'a [u32]>,
+    /// Whether the record must keep the scan's coded length ([`crate::Settings::keeps_length`]).
+    pub(crate) keep_length: bool,
 }
 
 /// Prices the `sites` of the request and puts them in the keyed `order` (indexes into `sites`;
@@ -189,6 +191,17 @@ pub(crate) fn prepare(
     } else {
         None
     };
+    // The ternary coder picks each direction, so its prices can favour changes that keep the
+    // length; the binary coder leaves directions to the record behind it.
+    if request.keep_length && request.coder == Coder::Ternary {
+        let bits = jpeg.site_bits(luma, &lane.positions, meter)?;
+        crate::length::steer(
+            &mut costs,
+            &bits,
+            request.bits,
+            (request.run.settings.workers, meter),
+        )?;
+    }
     Ok(Prepared {
         lane,
         costs,

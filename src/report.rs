@@ -3,6 +3,7 @@
 use crate::cover::PhotoInfo;
 use crate::keys::KDF_LANES;
 use crate::mode::Settings;
+use crate::notice::Notice;
 use crate::sites::SiteRule;
 
 /// The fixed parameters every record uses.
@@ -105,6 +106,11 @@ pub struct FileReport {
     pub sites: usize,
     /// Coefficients changed by ±1.
     pub changes: usize,
+    /// Chroma coefficients moved by one so that the file kept its length.
+    pub chroma_changes: usize,
+    /// What the host tells the person about this photo; [`crate::Handling::shows`] picks those
+    /// of its mode.
+    pub notices: Vec<Notice>,
     /// Changes free to move either way, which carried the hidden record (decoy mode).
     pub free_changes: Option<usize>,
     /// Coded bits per non-zero AC coefficient, the rate steganalysis papers report.

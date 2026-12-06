@@ -12,23 +12,35 @@ pub enum StegoError {
     Jpeg,
     /// A JPEG feature that is valid but not supported yet, such as progressive coding.
     JpegProfile,
-    /// The photo holds data after its image, or a reference to such data, in a form the crate
-    /// does not know; it is refused rather than dropped or guessed at.
+    /// The photo holds data after its image, or a field, that the crate does not follow. Opening
+    /// keeps such a photo as found ([`crate::AfterImage::AsFound`]); the strictest setting
+    /// ([`crate::Length::Strict`]) refuses to write into it with this error.
     TrailingData,
     /// A reference in the photo's metadata (an extra image's place or size, a preview's offset)
-    /// contradicts the file, so it could not be kept right after a change.
+    /// contradicts the file, or could not be written again after a change. Opening keeps such a
+    /// photo as found; writing returns this when a field it follows cannot be kept right.
     Metadata,
-    /// The photo carries a video of the same moment (a motion photo): its frames show the scene
-    /// unchanged next to the changed photo.
+    /// The photo carries a video of the same moment (a motion photo, or a video found in data this
+    /// crate does not follow): its frames are near-duplicates of the scene, which help a detector.
     Video,
+    /// The photo carries another picture of the same moment: a JPEG more than half its size each
+    /// way (an MPF image, a preview, or in data kept as found), a HEIF, AVIF or JPEG XL image, or
+    /// an unblurred original in XMP: a near-duplicate of the scene, which helps a detector.
+    SecondPicture,
     /// The photo carries a content credential (C2PA or another JUMBF box) that binds its image
     /// data; any change would show as tampering.
     Signed,
-    /// The camera leaves bytes of its memory in the file (before its next block, in the rest of
-    /// its last sector, between blocks, or after the image as OnePlus does): an earlier photo's,
-    /// or too few to tell. After a change of the image's length they could not be what the camera
-    /// would have left. Such a photo opens and reads; only writing into it is refused.
+    /// What follows the image cannot follow a new length of it: a camera's memory (an earlier
+    /// photo's bytes before its next block, in the rest of its last sector, between blocks, or
+    /// after the image as OnePlus does), data kept as found, or a field that holds the file's
+    /// length. Such a photo is written with its length kept; under `Length::Free` it is refused.
     Layout,
+    /// The photo holds more than its image and a basic header (extra images, previews, vendor
+    /// data, Apple's table of restart places), which the plainest setting does not take.
+    NotPlain,
+    /// The record could not be written at the file's exact length: the photo has no chroma to
+    /// make up the difference, or the chroma moves could not close it.
+    LengthNotKept,
     /// Re-encoding the unchanged photo does not give back its bytes, so a change would show.
     NotReproducible,
     /// The photo has more sites than one record can address (over 4 billion).
@@ -134,7 +146,7 @@ impl fmt::Display for StegoError {
                 "this kind of JPEG is not supported yet (only baseline JPEG with 8-bit samples)"
             }
             Self::TrailingData => {
-                "the photo carries data after its image in a form the program does not know; choose another photo"
+                "the photo carries data the program does not know, which the strictest setting refuses; choose another photo or a less strict setting"
             }
             Self::Metadata => {
                 "the photo's metadata points at data that is not where it says; choose another photo"
@@ -142,11 +154,20 @@ impl fmt::Display for StegoError {
             Self::Video => {
                 "the photo carries a video of the same moment, which would show the changes; choose a photo without one"
             }
+            Self::SecondPicture => {
+                "the photo carries a second large picture of the same moment, which would show the changes; choose a photo without one"
+            }
             Self::Signed => {
                 "the photo carries a content credential that any change would break; choose another photo"
             }
             Self::Layout => {
-                "this camera's layout after the image cannot be kept after a change; choose another photo"
+                "what follows this photo's image cannot move, and its length may not be kept under these settings; choose another photo or keep the length"
+            }
+            Self::NotPlain => {
+                "the photo carries more than a plain image, which the plain setting does not take; choose a plain photo or a less strict setting"
+            }
+            Self::LengthNotKept => {
+                "this photo cannot keep its exact length with the record, which it needs; choose a colour photo or a shorter message"
             }
             Self::NotReproducible => {
                 "this photo was written in a way the program cannot reproduce exactly; choose another photo"

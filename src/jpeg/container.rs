@@ -1,11 +1,12 @@
-//! What a photo holds besides its main image, and how it stays right when the scan changes length.
-//! Extra images listed by an MPF index (camera previews, Apple's HDR gain map), Ultra HDR items
-//! declared in XMP, previews the EXIF block points at and known trailers are kept byte for byte;
-//! every field that points at moved data is rewritten. Anything else after the image, a motion
-//! photo's video and a content credential are refused, never dropped or guessed at.
+//! What a photo holds besides its main image, and how it stays right when the scan changes: known
+//! extra images, previews and trailers are kept byte for byte and every field that points at moved
+//! data is rewritten; anything else is kept as found, the photo then written with its length kept.
+//! A content credential, a video or a second large picture of the scene is refused. Details:
+//! docs/TECHNICAL.md, "Data after the image".
 
 mod placement;
 mod preview;
+mod restarts;
 mod trailer;
 
 use super::edit::{Patch, apply, moved};
@@ -13,6 +14,7 @@ use super::syntax::Plan;
 use crate::StegoError;
 use placement::Placement;
 use preview::Preview;
+use restarts::RestartTable;
 use std::ops::Range;
 pub(crate) use trailer::Trailer;
 
@@ -34,7 +36,9 @@ const APP11: u8 = 0xEB;
 const SOS: u8 = 0xDA;
 const DQT: u8 = 0xDB;
 const APP4: u8 = 0xE4;
+const APP10: u8 = 0xEA;
 const EOI: u8 = 0xD9;
+const COM: u8 = 0xFE;
 
 /// What follows the last image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +49,191 @@ pub(crate) enum Tail {
     /// The rest of the last sector of a camera that writes whole sectors.
     SectorRest,
     Trailer(Trailer),
+    /// Data this crate does not follow, kept as found.
+    AsFound,
+}
+
+/// A segment of the header: its marker, where its length field starts, its length and body.
+struct Segment {
+    marker: u8,
+    at: usize,
+    length: usize,
+    body: Range<usize>,
+}
+
+/// Every segment of the header up to the end of the image, each scan's coded data skipped.
+fn segments(bytes: &[u8], plan: &Plan) -> Result<Vec<Segment>, StegoError> {
+    let mut out = Vec::new();
+    let mut at = 2;
+    while at < plan.end {
+        if bytes.get(at) != Some(&0xFF) {
+            return Err(StegoError::Jpeg);
+        }
+        while bytes.get(at) == Some(&0xFF) {
+            at += 1;
+        }
+        let marker = *bytes.get(at).ok_or(StegoError::Jpeg)?;
+        at += 1;
+        if marker == EOI {
+            break;
+        }
+        let length = usize::from(number16(bytes, at, false)?);
+        let body = at + 2..at + length;
+        if length < 2 || body.end > plan.end {
+            return Err(StegoError::Jpeg);
+        }
+        let next = if marker == SOS {
+            plan.scans
+                .iter()
+                .find(|scan| scan.entropy.start == body.end)
+                .ok_or(StegoError::Jpeg)?
+                .entropy
+                .end
+        } else {
+            body.end
+        };
+        out.push(Segment {
+            marker,
+            at,
+            length,
+            body,
+        });
+        at = next;
+    }
+    Ok(out)
+}
+
+/// Apple's table of restart places, if the header has one. Of two tables neither is known to be
+/// the one a reader takes, so the form is not known.
+fn restart_table(bytes: &[u8], plan: &Plan, segments: &[Segment]) -> Option<RestartTable> {
+    let scans: Vec<Range<usize>> = plan.scans.iter().map(|scan| scan.entropy.clone()).collect();
+    let mut table = None;
+    for segment in segments
+        .iter()
+        .filter(|s| s.marker == APP10 && bytes[s.body.clone()].starts_with(restarts::TAG))
+    {
+        table = Some(match table {
+            Some(_) => RestartTable::Unknown,
+            None => RestartTable::read(bytes, segment.body.clone(), &scans),
+        });
+    }
+    table
+}
+
+/// Whether an application segment or a comment holds the file's length as a 32-bit number, as
+/// Qualcomm's debug metadata does on some Xiaomi phones: a new length would leave it stale, so the
+/// file keeps its length. A chance match only costs that.
+fn holds_length(bytes: &[u8], segments: &[Segment]) -> bool {
+    let Ok(length) = u32::try_from(bytes.len()) else {
+        return false;
+    };
+    let (little, big) = (length.to_le_bytes(), length.to_be_bytes());
+    segments
+        .iter()
+        .filter(|s| (0xE0..=0xEF).contains(&s.marker) || s.marker == COM)
+        .any(|s| {
+            bytes[s.body.clone()]
+                .windows(4)
+                .any(|w| w == little || w == big)
+        })
+}
+
+/// Brands of an `ftyp` box that name a still image (HEIF, AVIF, JPEG XL) rather than a video.
+const PICTURE_BRANDS: [&[u8; 4]; 8] = [
+    b"heic", b"heix", b"mif1", b"msf1", b"avif", b"avis", b"jxl ", b"JXL ",
+];
+
+/// What an ISO media box in `data` holds: a video (`Video`: an `ftyp` box of a video brand, or a
+/// QuickTime `moov` box with its `mvhd`) or a picture (`SecondPicture`: HEIF, AVIF, JPEG XL).
+fn media_box(data: &[u8]) -> Option<StegoError> {
+    let size = |at: usize| {
+        at.checked_sub(4)
+            .and_then(|from| data.get(from..at))
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    for (at, window) in data.windows(4).enumerate() {
+        if window == b"ftyp"
+            && size(at).is_some_and(|n| (8..=4096).contains(&n))
+            && let Some(brand) = data.get(at + 4..at + 8)
+            && brand
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b' ')
+        {
+            let picture = PICTURE_BRANDS.iter().any(|known| brand == &known[..]);
+            return Some(if picture {
+                StegoError::SecondPicture
+            } else {
+                StegoError::Video
+            });
+        }
+        if window == b"moov"
+            && size(at).is_some_and(|n| n >= 16)
+            && data.get(at + 8..at + 12) == Some(b"mvhd")
+        {
+            return Some(StegoError::Video);
+        }
+    }
+    None
+}
+
+/// Whether `data` holds a JPEG larger than half the main image (`width`, `height`) each way: a
+/// second picture of the scene rather than a preview or a gain map. Each JPEG's segments are
+/// walked to its frame header, fill bytes skipped; every step moves forward, so the walk ends.
+fn holds_picture(data: &[u8], (width, height): (usize, usize)) -> bool {
+    let mut start = 0;
+    while let Some(found) = data[start..]
+        .windows(3)
+        .position(|w| w == [0xFF, 0xD8, 0xFF])
+    {
+        let soi = start + found;
+        start = soi + 1;
+        let mut at = soi + 2;
+        while data.get(at) == Some(&0xFF) {
+            while data.get(at + 1) == Some(&0xFF) {
+                at += 1;
+            }
+            let Some(&marker) = data.get(at + 1) else {
+                break;
+            };
+            let field = |offset: usize| {
+                data.get(at + offset..at + offset + 2)
+                    .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+            };
+            if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                if let (Some(high), Some(wide)) = (field(5), field(7))
+                    && wide * 2 > width
+                    && high * 2 > height
+                {
+                    return true;
+                }
+                break;
+            }
+            match field(2) {
+                Some(length) if length >= 2 && marker != SOS && marker != EOI => at += 2 + length,
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+/// Whether an APP1 segment declares a second picture of the scene in XMP: Google Camera's Lens
+/// Blur keeps the unblurred original as `GImage:Data`, often in extended XMP.
+fn declares_picture(data: &[u8]) -> bool {
+    [&b"GImage:Data"[..], b"GImage:Mime"]
+        .iter()
+        .any(|name| data.windows(name.len()).any(|w| w == *name))
+}
+
+/// Whether a segment carries a content credential: JPEG XT boxes (JUMBF), the home of a C2PA
+/// manifest, in APP11 or pointed at from the EXIF block.
+fn signed(marker: u8, data: &[u8]) -> bool {
+    match marker {
+        APP11 => data.starts_with(b"JP"),
+        // A malformed directory elsewhere is not a credential.
+        APP1 if data.starts_with(EXIF) => preview::has_jumbf(&data[EXIF.len()..]).unwrap_or(false),
+        _ => false,
+    }
 }
 
 /// The photo's extra data and the fields that point at it.
@@ -59,6 +248,10 @@ pub(crate) struct Container {
     /// Whether the camera leaves bytes of its memory in the file, pieces of earlier photos.
     memory: bool,
     tail: Tail,
+    /// Apple's table of where the main scan's restart intervals start.
+    restarts: Option<RestartTable>,
+    /// Whether data or a field this crate does not follow is kept as found.
+    as_found: bool,
 }
 
 /// An image of an MPF index: where its size and offset fields are, and its bytes.
@@ -96,8 +289,71 @@ struct Items {
 }
 
 impl Container {
-    /// Reads every segment of the header up to the end of the image, then the data after it.
+    /// Reads every segment of the header up to the end of the image, then the data after it. A
+    /// file with data or a field this crate does not follow is kept as found; one with a content
+    /// credential, a video or a second large picture of the same moment is refused.
     pub(crate) fn read(bytes: &[u8], plan: &Plan) -> Result<Self, StegoError> {
+        let segments = segments(bytes, plan)?;
+        if segments
+            .iter()
+            .any(|s| signed(s.marker, &bytes[s.body.clone()]))
+        {
+            return Err(StegoError::Signed);
+        }
+        if segments
+            .iter()
+            .any(|s| s.marker == APP1 && declares_picture(&bytes[s.body.clone()]))
+        {
+            return Err(StegoError::SecondPicture);
+        }
+        match Self::known(bytes, plan, &segments) {
+            Err(why @ (StegoError::Metadata | StegoError::TrailingData)) => {
+                Self::kept_as_found(bytes, plan, &segments, why)
+            }
+            other => other,
+        }
+    }
+
+    /// A file whose data and fields this crate does not all follow: everything but the scans
+    /// and Apple's table of restart places is kept byte for byte, so that it is written only with
+    /// its length kept. A video or a second large picture in what is kept is refused, as a
+    /// near-duplicate of the scene. Data after the image that was not followed (`why`) may be a
+    /// camera's memory.
+    fn kept_as_found(
+        bytes: &[u8],
+        plan: &Plan,
+        segments: &[Segment],
+        why: StegoError,
+    ) -> Result<Self, StegoError> {
+        let after = &bytes[plan.end..];
+        if let Some(error) = media_box(after) {
+            return Err(error);
+        }
+        if holds_picture(after, (plan.frame.width, plan.frame.height)) {
+            return Err(StegoError::SecondPicture);
+        }
+        let tail = if after.is_empty() {
+            Tail::None
+        } else if after.iter().all(|&b| b == 0) {
+            Tail::Zeros
+        } else {
+            Tail::AsFound
+        };
+        Ok(Self {
+            mpf: None,
+            previews: Vec::new(),
+            primary_length: Vec::new(),
+            placement: None,
+            writable: false,
+            memory: why == StegoError::TrailingData && tail == Tail::AsFound,
+            tail,
+            restarts: restart_table(bytes, plan, segments),
+            as_found: true,
+        })
+    }
+
+    /// The layout of a file whose every field and every byte after the image this crate follows.
+    fn known(bytes: &[u8], plan: &Plan, segments: &[Segment]) -> Result<Self, StegoError> {
         let mut mpf = None;
         let mut previews = Vec::new();
         let mut items = Items::default();
@@ -107,28 +363,11 @@ impl Container {
         // With nothing after the image, no field can point at data that moves: an EXIF or XMP
         // block this crate cannot follow is then kept as it is.
         let tail_free = plan.end == bytes.len();
-        let mut at = 2;
-        while at < plan.end {
-            if bytes.get(at) != Some(&0xFF) {
-                return Err(StegoError::Jpeg);
-            }
-            while bytes.get(at) == Some(&0xFF) {
-                at += 1;
-            }
-            let marker = *bytes.get(at).ok_or(StegoError::Jpeg)?;
-            at += 1;
-            if marker == EOI {
-                break;
-            }
-            let length = usize::from(number16(bytes, at, false)?);
-            let body = at + 2..at + length;
-            if length < 2 || body.end > plan.end {
-                return Err(StegoError::Jpeg);
-            }
+        for segment in segments {
+            let (marker, at, length) = (segment.marker, segment.at, segment.length);
+            let body = segment.body.clone();
             let data = &bytes[body.clone()];
             match marker {
-                // JPEG XT boxes (JUMBF), the home of a C2PA manifest.
-                APP11 if data.starts_with(b"JP") => return Err(StegoError::Signed),
                 APP2 if data.starts_with(MPF) => {
                     if mpf.is_some() {
                         return Err(StegoError::Metadata);
@@ -142,10 +381,6 @@ impl Container {
                 }
                 APP1 if data.starts_with(EXIF) => {
                     let tiff = &data[EXIF.len()..];
-                    // A malformed directory elsewhere is not a credential.
-                    if preview::has_jumbf(tiff).unwrap_or(false) {
-                        return Err(StegoError::Signed);
-                    }
                     if camera.0.is_none() {
                         camera = preview::camera(tiff);
                     }
@@ -185,16 +420,6 @@ impl Container {
                 DQT if tables.is_none() => tables = Some(at - 2),
                 _ => {}
             }
-            at = if marker == SOS {
-                plan.scans
-                    .iter()
-                    .find(|scan| scan.entropy.start == body.end)
-                    .ok_or(StegoError::Jpeg)?
-                    .entropy
-                    .end
-            } else {
-                body.end
-            };
         }
         if items.motion_video {
             return Err(StegoError::Video);
@@ -204,6 +429,14 @@ impl Container {
             |m| m.images.iter().map(|i| i.range.clone()).collect(),
         );
         let ranges = physical_ranges(bytes, images, &previews)?;
+        // A preview or an extra image larger than half the photo is a near-duplicate of the scene.
+        let size = (plan.frame.width, plan.frame.height);
+        if ranges
+            .iter()
+            .any(|r| r.start >= plan.end && holds_picture(&bytes[r.clone()], size))
+        {
+            return Err(StegoError::SecondPicture);
+        }
         let end = items.end(&ranges, bytes.len())?;
         let camera = (camera.0.as_deref(), camera.1.as_deref());
         let rest = placement::last_sector_rest(bytes.len(), end);
@@ -233,7 +466,10 @@ impl Container {
         });
         // OnePlus's buffer rest is its memory too, and moves with every new length.
         let oneplus = tail == Tail::Trailer(Trailer::OnePlusBuffer);
-        let writable = placement.as_ref().is_none_or(Placement::writable) && gaps_blank && !oneplus;
+        let writable = placement.as_ref().is_none_or(Placement::writable)
+            && gaps_blank
+            && !oneplus
+            && !holds_length(bytes, segments);
         let memory = placement
             .as_ref()
             .is_some_and(|p| !p.clears_all() || !p.rest_blank())
@@ -247,6 +483,8 @@ impl Container {
             writable,
             memory,
             tail,
+            restarts: restart_table(bytes, plan, segments),
+            as_found: false,
         })
     }
 
@@ -255,9 +493,36 @@ impl Container {
         self.tail
     }
 
-    /// Whether a rewritten scan keeps the layout after the image as the camera writes it.
-    pub(crate) const fn writable(&self) -> bool {
-        self.writable
+    /// Whether a rewritten scan keeps the file as the camera writes it: `Metadata` when Apple's
+    /// table of restart places has a form not known, `Layout` when the layout after the image
+    /// cannot follow a new length or is kept as found.
+    pub(crate) const fn writable(&self) -> Result<(), StegoError> {
+        if matches!(self.restarts, Some(RestartTable::Unknown)) {
+            Err(StegoError::Metadata)
+        } else if self.writable {
+            Ok(())
+        } else {
+            Err(StegoError::Layout)
+        }
+    }
+
+    /// Whether data or a field this crate does not follow is kept as found.
+    pub(crate) const fn as_found(&self) -> bool {
+        self.as_found
+    }
+
+    /// Whether the file holds nothing but its image and a basic header: no extra image, preview,
+    /// XMP container item, aligned block, table of restart places or data after the image, and
+    /// no field that stops a new length.
+    pub(crate) fn plain(&self) -> bool {
+        self.mpf.is_none()
+            && self.previews.is_empty()
+            && self.primary_length.is_empty()
+            && self.placement.is_none()
+            && self.restarts.is_none()
+            && !self.as_found
+            && self.tail == Tail::None
+            && self.writable
     }
 
     /// Whether the camera leaves bytes of its memory in the file.
@@ -265,13 +530,29 @@ impl Container {
         self.memory
     }
 
+    /// Whether Apple's table of restart places, if the photo has one, describes its scan.
+    pub(crate) const fn restarts_true(&self) -> bool {
+        matches!(self.restarts, None | Some(RestartTable::True(_)))
+    }
+
+    /// Whether the photo has Apple's table of restart places.
+    pub(crate) const fn restart_table(&self) -> bool {
+        self.restarts.is_some()
+    }
+
+    /// Whether Apple's table of restart places is of the known form but misses the markers.
+    pub(crate) const fn restarts_stale(&self) -> bool {
+        matches!(self.restarts, Some(RestartTable::Stale))
+    }
+
     /// Images and blocks besides the main one: MPF entries and what the EXIF block points at.
     pub(crate) fn extra_images(&self) -> usize {
         self.mpf.as_ref().map_or(0, |m| m.images.len() - 1) + self.previews.len()
     }
 
-    /// The file with the `patches` of its scans applied and every field that points at moved
-    /// data rewritten. `primary_end` is one past the main image's end marker.
+    /// The file with the `patches` of its scans applied, every field that points at moved data
+    /// rewritten and Apple's table of restart places written again. `primary_end` is one past the
+    /// main image's end marker.
     pub(crate) fn write(
         &self,
         bytes: &[u8],
@@ -327,6 +608,10 @@ impl Container {
         patches.extend(fields);
         for preview in &self.previews {
             preview.relocate(bytes, &mut patches)?;
+        }
+        if let Some(table) = &self.restarts {
+            let entries = table.rewrite(bytes, &patches[..scans])?;
+            patches.extend(entries);
         }
         apply(bytes, patches)
     }
@@ -710,6 +995,8 @@ mod tests {
             writable: false,
             memory: true,
             tail: Tail::Trailer(Trailer::OnePlusBuffer),
+            restarts: None,
+            as_found: false,
         };
         let bytes: Vec<u8> = (0..100).collect();
         let scan = |length: usize| {

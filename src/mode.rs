@@ -11,6 +11,78 @@ use crate::progress::Meter;
 use crate::sites::SiteRule;
 use crate::tuning::Tuning;
 
+/// How a written photo treats its file: whether it keeps the exact length, and what it takes.
+/// Kept, nothing after the image moves: the camera's memory, data of a kind this crate does not
+/// know and fields that hold the file's length all stay true, and the file keeps its size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Length {
+    /// Only a plain JPEG, holding nothing but its image and a basic header (`NotPlain` for any
+    /// other): nothing follows the image, so a new length moves nothing and no chroma moves.
+    Plain,
+    /// Every photo keeps its length and every byte outside the scans, no field is rewritten but a
+    /// true table of restart places, and a photo with data or fields this crate does not follow,
+    /// or whose length cannot be kept, is refused.
+    Strict,
+    /// Every photo keeps its length; data this crate does not follow is kept as found.
+    Always,
+    /// Where something after the image would otherwise give the change away or stop writing:
+    /// what a host's simple mode uses.
+    #[default]
+    WhenNeeded,
+    /// Never: the image takes whatever length the record gives it, and a photo that cannot follow
+    /// a new length is refused. For measurements.
+    Free,
+}
+
+impl Length {
+    /// Every setting, strictest first.
+    pub const ALL: [Self; 5] = [
+        Self::Plain,
+        Self::Strict,
+        Self::Always,
+        Self::WhenNeeded,
+        Self::Free,
+    ];
+
+    /// The name in a profile's text.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Strict => "strict",
+            Self::Always => "always",
+            Self::WhenNeeded => "auto",
+            Self::Free => "free",
+        }
+    }
+
+    /// What it does, in a line a host can show.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Plain => {
+                "the simplest: only plain photos with nothing but the image, all others refused"
+            }
+            Self::Strict => {
+                "the most reliable for any photo: nothing outside the image changes, and any photo that cannot be written so is refused"
+            }
+            Self::Always => {
+                "every photo keeps its exact size; data the program does not know is kept as it is"
+            }
+            Self::WhenNeeded => {
+                "the exact size is kept where the photo needs it; other photos may change size"
+            }
+            Self::Free => "the size may change; photos that need it kept are refused",
+        }
+    }
+
+    /// The setting of a name; `None` for another text.
+    #[must_use]
+    pub fn named(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|length| length.name() == text)
+    }
+}
+
 /// How a photo carries its records. Every mode is a candidate of the detectability
 /// measurements; the program keeps those that pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +303,8 @@ pub struct Settings {
     /// Threads the host lets a job use; 1 runs it in the calling thread. The written files do
     /// not depend on it. A browser module always uses one.
     pub workers: usize,
+    /// Whether a written photo keeps its file's exact length. A reader needs none of it.
+    pub length: Length,
 }
 
 impl Default for Settings {
@@ -245,11 +319,21 @@ impl Default for Settings {
             rate: Rate::RECOMMENDED,
             needed: None,
             workers: 1,
+            length: Length::WhenNeeded,
         }
     }
 }
 
 impl Settings {
+    /// Whether a record into `cover` keeps the file's exact length under these settings.
+    pub(crate) fn keeps_length(&self, cover: &crate::Cover) -> bool {
+        match self.length {
+            Length::Strict | Length::Always => true,
+            Length::Plain | Length::Free => false,
+            Length::WhenNeeded => cover.needs_kept_length(),
+        }
+    }
+
     /// The rule the mode actually uses.
     pub(crate) const fn rule(&self) -> SiteRule {
         match self.mode {

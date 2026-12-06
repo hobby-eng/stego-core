@@ -2,10 +2,10 @@
 
 use crate::StegoError;
 
-const MARKER: u8 = 0xFF;
-const RST0: u8 = 0xD0;
+pub(super) const MARKER: u8 = 0xFF;
+pub(super) const RST0: u8 = 0xD0;
 /// Restart markers count modulo eight (RST0 to RST7).
-const RESTART_CYCLE: u8 = 8;
+pub(super) const RESTART_CYCLE: u8 = 8;
 
 /// Splits a scan's entropy-coded bytes into its restart intervals, without stuffing.
 pub(crate) fn intervals(data: &[u8]) -> Result<Vec<Vec<u8>>, StegoError> {
@@ -101,8 +101,14 @@ impl<'a> Reader<'a> {
 }
 
 /// Writes bits with byte stuffing; [`Writer::restart`] closes an interval.
+#[derive(Clone)]
 pub(crate) struct Writer {
     out: Vec<u8>,
+    /// Whether bytes are only counted, not kept: [`Writer::counter`].
+    counting: bool,
+    count: usize,
+    /// Bits put so far, stuffed bytes aside.
+    bits: u64,
     accumulator: u32,
     filled: u8,
     marker: u8,
@@ -114,11 +120,43 @@ impl Writer {
     pub(crate) fn with_capacity(bytes: usize) -> Self {
         Self {
             out: Vec::with_capacity(bytes),
+            counting: false,
+            count: 0,
+            bits: 0,
             accumulator: 0,
             filled: 0,
             marker: 0,
             fill: 1,
         }
+    }
+
+    /// A writer that keeps no bytes and only counts them, stuffing included: [`Writer::counted`].
+    pub(crate) fn counter() -> Self {
+        Self {
+            counting: true,
+            ..Self::with_capacity(0)
+        }
+    }
+
+    /// Pads the last interval and returns the number of bytes, stuffing and markers included.
+    pub(crate) fn counted(mut self) -> usize {
+        self.pad();
+        self.count
+    }
+
+    /// The bytes written so far, stuffing included, without the bits still waiting.
+    pub(crate) const fn written(&self) -> usize {
+        self.count
+    }
+
+    /// How many bits still wait for their byte.
+    pub(crate) const fn waiting(&self) -> u8 {
+        self.filled
+    }
+
+    /// Bits put so far, stuffed bytes aside.
+    pub(crate) const fn bits(&self) -> u64 {
+        self.bits
     }
 
     /// Pads intervals with `bit` (0 or 1).
@@ -129,6 +167,7 @@ impl Writer {
 
     /// Writes the low `count` bits of `value`, most significant first.
     pub(crate) fn put(&mut self, value: u32, count: u8) {
+        self.bits += u64::from(count);
         for shift in (0..count).rev() {
             self.accumulator = self.accumulator * 2 + ((value >> shift) & 1);
             self.filled += 1;
@@ -150,9 +189,12 @@ impl Writer {
     fn flush_byte(&mut self) {
         // The accumulator holds exactly eight bits here.
         let byte = self.accumulator as u8;
-        self.out.push(byte);
-        if byte == MARKER {
-            self.out.push(0);
+        self.count += if byte == MARKER { 2 } else { 1 };
+        if !self.counting {
+            self.out.push(byte);
+            if byte == MARKER {
+                self.out.push(0);
+            }
         }
         self.accumulator = 0;
         self.filled = 0;
@@ -167,8 +209,11 @@ impl Writer {
     /// Pads the interval with one-bits and writes the next restart marker.
     pub(crate) fn restart(&mut self) {
         self.pad();
-        self.out.push(MARKER);
-        self.out.push(RST0 + self.marker);
+        self.count += 2;
+        if !self.counting {
+            self.out.push(MARKER);
+            self.out.push(RST0 + self.marker);
+        }
         self.marker = (self.marker + 1) % RESTART_CYCLE;
     }
 

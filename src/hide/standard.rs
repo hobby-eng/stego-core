@@ -86,7 +86,7 @@ pub(crate) fn ternary_record(
 }
 
 /// The request of a ternary record of `bits` bits under `rule` into `luma`.
-pub(crate) const fn ternary_request<'a>(
+pub(crate) fn ternary_request<'a>(
     cover: &'a Cover,
     luma: &'a [i16],
     run: &'a Run<'a>,
@@ -102,6 +102,7 @@ pub(crate) const fn ternary_request<'a>(
         bits,
         wet: None,
         opened: None,
+        keep_length: run.settings.keeps_length(cover),
     }
 }
 
@@ -126,7 +127,7 @@ pub(crate) fn write_standard(
     let coded = ternary_record(&request, &sites, &lane_keys, sites.positions.len(), &sealed)?;
     run.meter(Step::Save, 0)?;
     Ok(Written {
-        bytes: jpeg.encode(&coded.luma)?,
+        bytes: cover.encode_record(&coded.luma, (run.settings, run.monitor))?,
         sites: sites.positions.len(),
         nonzero_ac: sites.nonzero_ac,
         changes: coded.changes,

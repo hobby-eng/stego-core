@@ -82,7 +82,7 @@ pub(crate) struct Written {
 /// The photos chosen for writing: between 1 and [`CARRIERS_MAX`], each a different file. The
 /// room ([`crate::fit`]) and the writing apply the same check, so the room never counts a photo
 /// that writing would refuse.
-pub(crate) fn check_carriers(covers: &[&Cover]) -> Result<(), StegoError> {
+pub(crate) fn check_carriers(covers: &[&Cover], settings: &Settings) -> Result<(), StegoError> {
     if covers.is_empty() || covers.len() > CARRIERS_MAX {
         return Err(StegoError::Carriers);
     }
@@ -91,7 +91,9 @@ pub(crate) fn check_carriers(covers: &[&Cover]) -> Result<(), StegoError> {
     if seen.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(StegoError::DuplicatePhoto);
     }
-    covers.iter().try_for_each(|cover| cover.writable())
+    covers
+        .iter()
+        .try_for_each(|cover| cover.writable_with(settings))
 }
 
 /// Hides `secret` (and in a mode with a decoy, `decoy`) in `covers`. A mode with a decoy also
@@ -139,7 +141,7 @@ fn hiding(
             .flatten()
             .flat_map(|given| [given.content.lacking(), given.password.lacking()]),
     )?;
-    check_carriers(covers)?;
+    check_carriers(covers, settings)?;
     if decoy.is_some() && !settings.mode.has_decoy() {
         return Err(StegoError::DecoyChoice);
     }
@@ -202,7 +204,12 @@ fn hiding(
     // Written: the read-back makes copies of its own.
     drop(secret_parts);
     drop(decoy_parts);
-    finish(written, settings, (secret, decoy), (&watch, monitor))
+    finish(
+        (covers, written),
+        settings,
+        (secret, decoy),
+        (&watch, monitor),
+    )
 }
 
 /// Writes one photo's parts in the job's mode: the secret's, and the decoy's when the mode has
@@ -242,16 +249,30 @@ pub(crate) fn write_one(
 }
 
 /// A new file that does not open fails the check, unless memory ran out.
-pub(crate) const fn read_back_error(error: StegoError) -> StegoError {
+const fn read_back_error(error: StegoError) -> StegoError {
     match error {
         StegoError::Memory => StegoError::Memory,
         _ => StegoError::Verification,
     }
 }
 
+/// Opens `bytes`, `original` written, for its check. Reading alone takes an untrue table of
+/// restart places and data it does not follow, so a new file whose original had neither fails
+/// the check when it has one: the writing broke what it had to keep right.
+pub(crate) fn open_new(bytes: Vec<u8>, original: &Cover) -> Result<Cover, StegoError> {
+    let cover = Cover::admit(bytes).map_err(read_back_error)?;
+    let table_kept = cover.restarts_true() || !original.restarts_true();
+    let layout_kept = original.as_found() || !cover.as_found();
+    if table_kept && layout_kept {
+        Ok(cover)
+    } else {
+        Err(StegoError::Verification)
+    }
+}
+
 /// Reads the new set back with every password and builds the report.
 fn finish(
-    written: Vec<Written>,
+    (originals, written): (&[&Cover], Vec<Written>),
     settings: &Settings,
     (secret, decoy): (Secret<'_>, Option<Secret<'_>>),
     (watch, monitor): (&Watch, &dyn Monitor),
@@ -261,7 +282,7 @@ fn finish(
     let mut covers = Vec::with_capacity(written.len());
     for (index, w) in written.iter().enumerate() {
         Meter::start(monitor, Step::Check, (index, written.len()), 0)?;
-        covers.push(Cover::admit(w.bytes.clone()).map_err(read_back_error)?);
+        covers.push(open_new(w.bytes.clone(), originals[index])?);
     }
     let refs: Vec<&Cover> = covers.iter().collect();
     let reads_back = |expected: Secret<'_>, reading: Reading| match reading {
@@ -289,12 +310,14 @@ fn finish(
     let total = u16::try_from(written.len()).map_err(|_| StegoError::Carriers)?;
     let files = written
         .iter()
-        .zip(&covers)
+        .zip(covers.iter().zip(originals))
         .zip(0_u16..)
-        .map(|((w, cover), index)| FileReport {
+        .map(|((w, (cover, original)), index)| FileReport {
             photo: cover.info(),
             sites: w.sites,
             changes: w.changes,
+            chroma_changes: original.chroma_changes(cover),
+            notices: crate::notice::written(original, cover),
             free_changes: w.free,
             bits_per_nonzero_ac: w.coded_bits as f64 / w.nonzero_ac.max(1) as f64,
             secret: RecordReport {
@@ -438,6 +461,59 @@ pub(crate) fn write_plain(
 mod tests {
     use super::*;
     use crate::record::tests::Counter;
+
+    /// A small photo with restart markers and Apple's table of their places, its first entry
+    /// spoiled or not.
+    fn with_table(spoiled: bool) -> Vec<u8> {
+        let pixels: Vec<u8> = (0..64 * 48 * 3)
+            .map(|i: u32| (i * 37 % 251) as u8)
+            .collect();
+        let mut photo = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut photo, 90);
+        encoder.set_restart_interval(2);
+        encoder
+            .encode(&pixels, 64, 48, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let sos = photo.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        let start = sos + 2 + usize::from(u16::from_be_bytes([photo[sos + 2], photo[sos + 3]]));
+        let places: Vec<u32> = (start..photo.len() - 1)
+            .filter(|&at| photo[at] == 0xFF && (0xD0..=0xD7).contains(&photo[at + 1]))
+            .map(|at| u32::try_from(at - start).unwrap())
+            .collect();
+        let mut table = b"AROT\0\0".to_vec();
+        table.extend(u32::try_from(places.len()).unwrap().to_be_bytes());
+        for (i, place) in places.iter().enumerate() {
+            let place = if spoiled && i == 0 { place + 1 } else { *place };
+            table.extend(place.to_le_bytes());
+        }
+        let length = u16::try_from(table.len() + 2).unwrap().to_be_bytes();
+        [&photo[..2], &[0xFF, 0xEA], &length[..], &table, &photo[2..]].concat()
+    }
+
+    #[test]
+    fn a_new_file_keeps_true_what_its_original_had_true() {
+        let (true_table, stale) = (
+            Cover::admit(with_table(false)).unwrap(),
+            Cover::admit(with_table(true)).unwrap(),
+        );
+        assert!(open_new(with_table(false), &true_table).is_ok());
+        assert_eq!(
+            open_new(with_table(true), &true_table).err(),
+            Some(StegoError::Verification)
+        );
+        // A table an editor left stale stays so.
+        assert!(open_new(with_table(true), &stale).is_ok());
+        // Data after the image that is not followed is kept as found only where it was.
+        let mut unknown = with_table(false);
+        unknown.extend(b"vendor data of a kind not known");
+        let as_found = Cover::admit(unknown.clone()).unwrap();
+        assert!(as_found.as_found() && !true_table.as_found());
+        assert!(open_new(unknown.clone(), &as_found).is_ok());
+        assert_eq!(
+            open_new(unknown, &true_table).err(),
+            Some(StegoError::Verification)
+        );
+    }
 
     /// The job's error and whether it stretched a password before it.
     fn sized(

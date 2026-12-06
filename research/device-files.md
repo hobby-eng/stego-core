@@ -1,0 +1,88 @@
+# What phone and camera files carry besides the image
+
+This file lists, maker by maker, what original JPEG files carry besides the compressed image: header
+segments, tables that point into the image, and data after it. For each it says what stego-core
+does with it today and what is still to be done. It is the working record behind the container
+code (`src/jpeg/container*`) and behind [TECHNICAL.md](../docs/TECHNICAL.md#data-after-the-image);
+where TECHNICAL.md already describes a kind in full, this file only points there.
+
+How the files were read and where they came from: [sources.md](sources.md). "Kept" means kept byte
+for byte; "kept as found" means kept byte for byte without being followed, the photo written with
+its length kept; "refused" means stego-core does not write into it, with the error named.
+
+## Apple: iPhone and iPad
+
+| What                                                         | Seen in                                                                                                                          | stego-core                                                                                                                   |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| APP10 `AROT`: the offset of every restart marker of the scan | iPhone 16 Pro (iOS 18.6.2), 60 of 136 iPhone JPEGs on Flickr naming iOS 13–18, iPad mini 4 (iOS 15), iPad Pro 10.5 (iOS 17.7.11) | written again from the new scan; a stale one of the known form kept as found, one of another form stops writing (`Metadata`) |
+| The same table left stale by an editor                       | an iPhone 11 Pro Max file resized to 2500×1875: 117 markers, 188 entries                                                         | kept as found, as stale as it was (`StaleRestartPlaces`)                                                                     |
+| APP2 ISO 21496-1 gain-map metadata                           | iPhone 16 Pro                                                                                                                    | kept                                                                                                                         |
+| MPF images: HDR gain map, depth map, portrait mattes         | every iPhone since the 12 with HDR; Portrait adds depth, effect, skin, hair, teeth and glasses mattes (up to 7 images)           | kept; offsets rewritten; their own `AROT` tables stay true with them                                                         |
+| XMP face regions (`mwg-rs`)                                  | iPad Pro 10.5 front camera                                                                                                       | kept (it tells where a face was found)                                                                                       |
+| An MPF index that contradicts the file                       | an edited iPhone 12 Pro Max file (gain map listed 2 bytes into its block)                                                        | kept as found, the length kept ([edited-photos.md](edited-photos.md))                                                        |
+
+None of the 1,117 iPhone originals of iOS 15 and 16 in the measurement census carries `AROT`; which
+encoder writes it is not known (see TECHNICAL.md).
+
+## Huawei and Honor
+
+| What                                                                | Seen in                                           | stego-core                                      |
+| ------------------------------------------------------------------- | ------------------------------------------------- | ----------------------------------------------- |
+| Camera trace (`ctrace`) after the image                             | many Huawei models (TECHNICAL.md)                 | kept                                            |
+| APP7, APP8, APP9 segments starting `HUAWEI`; APP9 `0000`            | VOG-L09/L29 (P30 Pro), ELE-L04, GEM-703L, PLK-L01 | kept (no places of the scan found in them)      |
+| A copy of the EXIF thumbnail after the image, pointed at by nothing | Honor ANY-LX1                                     | kept as found, the length kept                  |
+| Bokeh (wide-aperture) data after the image, named `HiHonor_Bokeh`   | Honor ELI-NX9                                     | kept as found, the length kept; format to study |
+| A 16-byte `best` mark after the image                               | Huawei FRD-L19 (Honor 8)                          | kept as found, the length kept                  |
+
+## Xiaomi, Redmi, POCO
+
+| What                                                                      | Seen in                 | stego-core                                                                                          |
+| ------------------------------------------------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------- |
+| APP4 `QTI Debug Metadata` (Qualcomm), one segment holding the file length | MI 8 (one of two files) | kept; the file keeps its length, so the field stays true                                            |
+| APP3 `ALGO_COMMON` and `OISINFO…` (stabiliser data) with an MPF gain map  | Xiaomi 15               | kept                                                                                                |
+| A second whole JPEG and raw data (depth-like) after the image             | Redmi Note 9 Pro        | refused when that JPEG is larger than half the photo each way (`SecondPicture`); container to study |
+| 1,209 bytes of `d9…` and smooth values after the image                    | MI MAX 3                | kept as found, the length kept                                                                      |
+| Memory-like tails (mostly 00/FF)                                          | MI 5s, Redmi Note 6 Pro | kept as found, the length kept; camera-memory candidates                                            |
+| APP5 `NVDA00` (NVIDIA Tegra)                                              | MI3                     | kept                                                                                                |
+
+## OPPO, OnePlus, realme (ColorOS family)
+
+| What                                                                                              | Seen in                                        | stego-core                                                                    |
+| ------------------------------------------------------------------------------------------------- | ---------------------------------------------- | ----------------------------------------------------------------------------- |
+| A ColorOS trailer: model name, JSON (`private.emptyspace`, `watermark.device`), tag `jxrs`/`wtmk` | OPPO A40m, Find X5 Pro, OnePlus 12             | kept as found, the length kept                                                |
+| An MPF size 16 bytes over the gain map, covering the start of that trailer                        | OnePlus 12                                     | kept as found, the length kept                                                |
+| 16 random-looking bytes after the image                                                           | OPPO Reno5 A (and the A40m trailer's start)    | kept as found, the length kept; not a hash of the file, image, scan or header |
+| `\r\n` after the image                                                                            | OnePlus Nord 2                                 | kept as found, the length kept                                                |
+| APP4 `QTI Debug Metadata`                                                                         | realme GT Master Edition, OPPO                 | kept                                                                          |
+| The rest of the camera's buffer after the image (camera memory)                                   | OnePlus 8T, 3; OnePlus 2 and 7T Pro look alike | the length kept (camera memory, TECHNICAL.md); others kept as found           |
+
+## Samsung, Google, Sony phones, ASUS, Kyocera, nubia
+
+| What                                                                  | Seen in                                       | stego-core                                                                    |
+| --------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------- |
+| SEF records after the image                                           | Samsung phones (TECHNICAL.md)                 | kept                                                                          |
+| A baseline scan whose header says Se = 0 instead of 63                | Galaxy S21 FE photo edited in Samsung Gallery | refused (`JpegProfile`); to be kept as it is (decoders ignore Se in baseline) |
+| Debug records after the image                                         | Pixel 3a, 5, 7 (TECHNICAL.md)                 | kept                                                                          |
+| Empty APP3, APP4, APP5 segments                                       | Sony Xperia H8416, XQ-DQ62                    | kept                                                                          |
+| A text trailer `<camera>appversion=…,modeid=…,frame count=…</camera>` | ASUS Zenfone 9 (AI2202)                       | kept as found, the length kept                                                |
+| Progressive JPEG                                                      | Kyocera WX04K                                 | refused (`JpegProfile`); progressive writing is planned                       |
+| A memory-like tail of about 171 KB                                    | nubia Z11                                     | kept as found, the length kept; camera-memory candidate                       |
+
+## Cameras
+
+| What                                                                           | Seen in                                                                   | stego-core                                 |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------------------------ |
+| Exif, an XMP rating, nothing after the image                                   | Canon EOS 5D Mark IV (16 census originals, 96 donated in L, M, S1, S2)    | taken                                      |
+| Previews at an aligned place after the image, earlier photos' bytes in the gap | Canon, Panasonic, Leica, OM System, Olympus (TECHNICAL.md, camera memory) | the length kept unless the memory is blank |
+| A preview pointed at by the maker note                                         | Sony, Leica, Olympus, OM System (TECHNICAL.md)                            | kept, offsets rewritten                    |
+
+## What is still to be done
+
+Writing without shift ([writing-without-shift.md](writing-without-shift.md)) and the treatment of
+edited photos ([edited-photos.md](edited-photos.md)) now take every case above where something
+after the image or a length field must not move. Left:
+
+- Known tails to follow rather than keep as found, so that such a photo can also take a new length:
+  the Honor thumbnail copy, the ColorOS trailer, the `best` mark, the ASUS text, `\r\n`; the
+  OnePlus 12 MPF size as written.
+- Formats to study: Honor bokeh, Xiaomi's second image with depth data, the memory-like tails.
