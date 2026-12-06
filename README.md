@@ -1,9 +1,12 @@
 # stego-core
 
+[![CI](https://github.com/hobby-eng/stego-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hobby-eng/stego-core/actions/workflows/ci.yml)
+[![RustSec audit](https://github.com/hobby-eng/stego-core/actions/workflows/audit.yml/badge.svg)](https://github.com/hobby-eng/stego-core/actions/workflows/audit.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fhobby-eng%2Fstego-core%2Fmain%2FCargo.toml&query=%24.package.version&label=version)](CHANGELOG.md)
+
 > [!WARNING]
 > **Research prototype, not ready for production.** This version holds every mode, site rule, cost model and cost tuning that the detectability measurements compare, so that the measurements test this code itself; which of them hides well is not known yet. The release after the measurements keeps only those that pass. The code, the API, the defaults and the record format will still change, files written now may not open in later versions, and no independent cryptographer has reviewed it. Do not rely on it for anything you cannot afford to lose, and keep the originals.
-
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
 stego-core hides a text or a file in ordinary JPEG photos, protected by a password. Only someone with the password finds the message; to everyone else the photo looks and opens as before. It is the core library of the StegoCode program and works offline: it opens no file, network connection or clock of its own.
 
