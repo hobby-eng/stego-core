@@ -34,10 +34,10 @@ Every file went through two readers:
    last image, and a search of the header for 32-bit values equal to positions in the file (to
    find fields that point into the image).
 2. `stego-lab admit` from this repository: whether stego-core takes the photo, how it writes into
-   it, and whether its camera leaves memory in the file. Of the study's collection, 14,364 of the
-   14,659 photos are accepted (13,552 taking a new length, 812 keeping theirs); the others are
+   it, and whether its camera leaves memory in the file. Of the study's collection, 14,365 of the
+   14,659 photos are accepted (13,553 taking a new length, 812 keeping theirs); the others are
    another JPEG kind (168, mostly progressive), a motion photo's video (81), a second picture (26),
-   cut short (13), not parsed (3), signed (3) and one scan that does not code back. Of Forchheim's,
+   cut short (13), not parsed (3) and signed (3). Of Forchheim's,
    3,824 of 3,851 are accepted; the 27 others are the Pixel 3's motion photos.
 
 A file that the survey or stego-core found unusual was looked at by hand, byte by byte where

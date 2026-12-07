@@ -89,7 +89,7 @@ photo you have written into, or its original.
 
 ### Phones
 
-3353 models checked, 3192 supported in full.
+3353 models checked, 3193 supported in full.
 
 | Maker                         | Model (as the file names it)                                  | Photos checked  | Supported                                                                                   |
 | ----------------------------- | ------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------- |
@@ -1517,7 +1517,7 @@ photo you have written into, or its original.
 | Pentacon                      | luxmedia 12-Z4                                                | 1               | ✓                                                                                           |
 | phase-one                     | phase-one-xf-100mp                                            | 2               | ✓                                                                                           |
 | Pixel 8 (shiba)               | Google                                                        | 1               | not accepted: 1 a second picture in the file                                                |
-| Polaroid                      | iF045                                                         | 4               | partly, 3 of 4; the rest: 1 coding that cannot be repeated exactly                          |
+| Polaroid                      | iF045                                                         | 4               | ✓                                                                                           |
 | POLYTRON                      | P552                                                          | 1               | ✓                                                                                           |
 | PRAKTICA                      | Z212                                                          | 2               | ✓                                                                                           |
 | PTAC                          | ALH-BD00                                                      | 3               | ✓                                                                                           |
@@ -3624,7 +3624,7 @@ photo you have written into, or its original.
 
 ### Cameras
 
-2312 models checked, 2162 supported in full.
+2312 models checked, 2163 supported in full.
 
 | Maker                       | Model (as the file names it)                     | Photos checked | Supported                                                                                                                    |
 | --------------------------- | ------------------------------------------------ | -------------- | ---------------------------------------------------------------------------------------------------------------------------- |
@@ -5064,7 +5064,7 @@ photo you have written into, or its original.
 | Panasonic                   | DC-S5M2                                          | 15             | ✓                                                                                                                            |
 | Panasonic                   | DC-S5M2X                                         | 1              | ✓                                                                                                                            |
 | Panasonic                   | DC-S9                                            | 16             | ✓                                                                                                                            |
-| Panasonic                   | DC-TS7                                           | 2              | not accepted: 2 coding that cannot be repeated exactly                                                                       |
+| Panasonic                   | DC-TS7                                           | 2              | ✓                                                                                                                            |
 | Panasonic                   | DC-TX2D                                          | 3              | ✓                                                                                                                            |
 | Panasonic                   | DC-TZ200                                         | 4              | ✓                                                                                                                            |
 | Panasonic                   | DC-TZ202                                         | 1              | ✓                                                                                                                            |

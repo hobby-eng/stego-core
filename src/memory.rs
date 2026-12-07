@@ -14,6 +14,9 @@ use crate::sites::SiteRule;
 pub(crate) const BROWSER_MEMORY: u64 = 3 << 30;
 /// A decoded coefficient.
 const COEFFICIENT_BYTES: u64 = 2;
+/// Coefficients per byte of the map of ZRLs some encoders write before a block's end: two bits a
+/// block of 64.
+const COEFFICIENTS_PER_ZRL_BYTE: u64 = 256;
 /// Copies of its file a photo holds: its own, and about two that the re-encoding at admission
 /// leaves with the allocator.
 const PHOTO_FILES: u64 = 3;
@@ -132,9 +135,14 @@ fn work(settings: &Settings) -> Work {
     }
 }
 
-/// What a photo's file and coefficients hold.
+/// What a photo's file, coefficients and map of ZRLs hold.
 fn photo(sizes: Sizes) -> u64 {
-    PHOTO_FILES * sizes.file + COEFFICIENT_BYTES * sizes.coefficients
+    PHOTO_FILES * sizes.file + decoded(sizes)
+}
+
+/// What one decoding of a photo of `sizes` holds: its coefficients and its map of ZRLs.
+const fn decoded(sizes: Sizes) -> u64 {
+    COEFFICIENT_BYTES * sizes.coefficients + sizes.coefficients.div_ceil(COEFFICIENTS_PER_ZRL_BYTE)
 }
 
 /// The memory of reading any of `sizes`'s photos: a password that opens nothing tries every rule.
@@ -159,7 +167,7 @@ fn estimate(sizes: Sizes, sites: u64, nonzero_ac: u64, work: Work) -> Memory {
     };
     let after = changed + (AFTER_PER_SITE * sites).max(SITE_LIST_PER_SITE * sites + 2 * sizes.file);
     let write = (work.per_site * sites).max(after) + second;
-    let check = CHECK_FILES * sizes.file + COEFFICIENT_BYTES * sizes.coefficients;
+    let check = CHECK_FILES * sizes.file + decoded(sizes);
     let tried = match work.through {
         Through::Own => sites,
         Through::NonZero => sites.max(nonzero_ac),

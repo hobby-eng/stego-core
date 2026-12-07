@@ -10,7 +10,7 @@
 
 stego-core hides a text or a file in ordinary JPEG photos, protected by a password. Only someone with the password finds the message; to everyone else the photo is meant to look and open as before, which the detectability measurements are still to show. It is the core library of the StegoCode program and works offline: it opens no file, network connection or clock of its own.
 
-The [documentation index](docs/README.md) lists the guides; [How it works](docs/TECHNICAL.md) explains every algorithm. [Checked devices](docs/DEVICES.md) lists the 5,973 phone, tablet, camera, action camera and drone models whose photos were checked, 5,649 of them accepted in full.
+The [documentation index](docs/README.md) lists the guides; [How it works](docs/TECHNICAL.md) explains every algorithm. [Checked devices](docs/DEVICES.md) lists the 5,973 phone, tablet, camera, action camera and drone models whose photos were checked, 5,651 of them accepted in full.
 
 ## Contents
 

@@ -334,9 +334,12 @@ impl Jpeg {
         meter.check()?;
         let pass = interval.units.len() as u64;
         let (frame, scan) = (&self.plan.frame, &self.plan.scans[interval.scan]);
-        // The interval's own padding bit: some phones pad each interval as it comes (J13).
+        // The interval's own padding: some phones pad each interval as it comes (J13, J15).
         let index = interval.units.start.checked_div(scan.restart).unwrap_or(0);
-        let (padding, planes) = (self.padding[interval.scan].bit(index), planes(luma, chroma));
+        let (padding, planes) = (
+            self.padding[interval.scan].fill(index),
+            planes(luma, chroma),
+        );
         let (first, end) = (interval.units.start, interval.units.end);
         let mut writer = Writer::counter().padding(padding);
         let mut predictions = vec![0_i32; scan.selectors.len()];
@@ -758,6 +761,7 @@ fn moves_in(
 mod tests {
     use super::*;
     use crate::Cover;
+    use crate::jpeg::bits::Fill;
     use crate::progress::Step;
     use crate::progress::tests::Recorder;
     use crate::record::tests::Counter;
@@ -803,31 +807,44 @@ mod tests {
 
     #[test]
     fn a_zrl_before_a_block_s_end_comes_back_and_takes_either_length() {
-        // An encoder that writes a ZRL right before the end of a chroma block, as old Samsung
-        // phones do in a few blocks of a photo (DEVIATIONS.md J14).
+        // An encoder that writes a ZRL right before the end of chroma blocks: old Samsung phones
+        // in a few blocks of a photo, a Polaroid iF045 in four of ten (DEVIATIONS.md J14). Here
+        // the Cb blocks keep their first 40 coefficients, as a coarser encoder leaves them, and
+        // every second one gets a ZRL, each without AC three, the most such a block holds.
         let bytes = photo(0);
         let jpeg = Jpeg::read(bytes.clone()).unwrap();
-        let block = jpeg.planes[1]
-            .chunks(COEFFICIENTS)
-            .position(|b| {
-                let last = (1..COEFFICIENTS)
-                    .rev()
-                    .find(|&k| b[crate::jpeg::ZIGZAG[k]] != 0)
-                    .unwrap_or(0);
-                63 - last > 16
-            })
-            .unwrap();
-        // And three before the end of a chroma block without AC, the most such a block holds.
-        let flat = jpeg.planes[1]
-            .chunks(COEFFICIENTS)
-            .position(|b| (1..COEFFICIENTS).all(|k| b[k] == 0));
-        let mut zrls = vec![(1, block as u32, 1)];
-        zrls.extend(flat.map(|flat| (1, flat as u32, 3)));
-        zrls.sort_unstable();
-        let scan = &jpeg.plan.scans[0];
+        let mut owned = jpeg.planes.clone();
+        for block in owned[1].chunks_mut(COEFFICIENTS) {
+            for &index in &crate::jpeg::ZIGZAG[40..] {
+                block[index] = 0;
+            }
+        }
+        let trailing = |b: &[i16]| {
+            let last = (1..COEFFICIENTS)
+                .rev()
+                .find(|&k| b[crate::jpeg::ZIGZAG[k]] != 0)
+                .unwrap_or(0);
+            63 - last
+        };
         let mut padding = jpeg.padding[0].clone();
-        padding.zrls.clone_from(&zrls);
-        let planes: Vec<&[i16]> = jpeg.planes.iter().map(Vec::as_slice).collect();
+        let blocks = owned[1].len() / COEFFICIENTS;
+        let mut noted = 0;
+        for (block, b) in owned[1].chunks(COEFFICIENTS).enumerate() {
+            let count = match trailing(b) {
+                63 => 3,
+                run if run > 16 && block % 2 == 0 => 1,
+                _ => continue,
+            };
+            padding.note_zrls((1, block), count, blocks).unwrap();
+            noted += 1;
+        }
+        assert!(
+            noted > blocks / 8,
+            "{noted} of {blocks} blocks, past the earlier limit"
+        );
+        let zrls = padding.zrls.clone();
+        let scan = &jpeg.plan.scans[0];
+        let planes: Vec<&[i16]> = owned.iter().map(Vec::as_slice).collect();
         let coded = crate::jpeg::encode_scan(&jpeg.plan.frame, scan, &planes, &padding).unwrap();
         let habit = [
             &bytes[..scan.entropy.start],
@@ -852,14 +869,18 @@ mod tests {
 
     #[test]
     fn intervals_padded_unlike_come_back_and_take_either_length() {
-        // A scan whose intervals are padded with one-bits and zero-bits by turns, as some phones'
-        // hardware writes them (DEVIATIONS.md J13).
+        // A scan whose intervals are padded with one-bits, zero-bits and mixed bits by turns, as
+        // some phones' hardware (DEVIATIONS.md J13) and a Panasonic TS7 (J15) write them.
         let bytes = photo(4);
         let jpeg = Jpeg::read(bytes.clone()).unwrap();
         let scan = &jpeg.plan.scans[0];
         let mut padding = jpeg.padding[0].clone();
-        for (index, bit) in padding.bits.iter_mut().enumerate() {
-            *bit = (index % 2) as u8;
+        for (index, fill) in padding.fills.iter_mut().enumerate() {
+            *fill = match index % 3 {
+                0 => Fill::bit(0),
+                1 => Fill::bit(1),
+                _ => Fill::bits(0b100_1101, 7),
+            };
         }
         let planes: Vec<&[i16]> = jpeg.planes.iter().map(Vec::as_slice).collect();
         let coded = crate::jpeg::encode_scan(&jpeg.plan.frame, scan, &planes, &padding).unwrap();
@@ -871,7 +892,8 @@ mod tests {
         .concat();
         assert_ne!(unlike, bytes);
         let read = Jpeg::read(unlike.clone()).unwrap();
-        assert!(read.padding[0].bits.contains(&0) && read.padding[0].bits.contains(&1));
+        let kinds: Vec<Option<u8>> = read.padding[0].fills.iter().map(|f| f.uniform()).collect();
+        assert!(kinds.contains(&Some(0)) && kinds.contains(&Some(1)) && kinds.contains(&None));
         let luma = longer(&read, 300);
         let kept = read
             .encode_kept(&luma, &Meter::idle(), &mut Counter(7))

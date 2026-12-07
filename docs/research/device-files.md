@@ -70,13 +70,15 @@ encoder writes it is not known (see TECHNICAL.md).
 
 ## Cameras
 
-| What                                                                           | Seen in                                                                   | stego-core                                                                                          |
-| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| Exif, an XMP rating, nothing after the image                                   | Canon EOS 5D Mark IV (16 census originals, 96 donated in L, M, S1, S2)    | taken                                                                                               |
-| Previews at an aligned place after the image, earlier photos' bytes in the gap | Canon, Panasonic, Leica, OM System, Olympus (TECHNICAL.md, camera memory) | the length kept; under `free` a new one when the memory is blank                                    |
-| A preview pointed at by the maker note                                         | Sony, Leica, Olympus, OM System (TECHNICAL.md)                            | kept, offsets rewritten                                                                             |
-| Two zero bytes after the MPF preview's Exif segment, the next one 512 bytes in | Leica M10-P (3 of 3); libjpeg warns of 2 extraneous bytes                 | passed over and kept; the preview at a 512-byte boundary, about 600 KB after it, so the length kept |
-| A whole byte of padding (0xFF, stuffed) after the scan's last block            | Kodak LS743                                                               | written back the same way, the length kept (DEVIATIONS.md J12)                                      |
+| What                                                                            | Seen in                                                                   | stego-core                                                                                          |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Exif, an XMP rating, nothing after the image                                    | Canon EOS 5D Mark IV (16 census originals, 96 donated in L, M, S1, S2)    | taken                                                                                               |
+| Previews at an aligned place after the image, earlier photos' bytes in the gap  | Canon, Panasonic, Leica, OM System, Olympus (TECHNICAL.md, camera memory) | the length kept; under `free` a new one when the memory is blank                                    |
+| A preview pointed at by the maker note                                          | Sony, Leica, Olympus, OM System (TECHNICAL.md)                            | kept, offsets rewritten                                                                             |
+| Two zero bytes after the MPF preview's Exif segment, the next one 512 bytes in  | Leica M10-P (3 of 3); libjpeg warns of 2 extraneous bytes                 | passed over and kept; the preview at a 512-byte boundary, about 600 KB after it, so the length kept |
+| A whole byte of padding (0xFF, stuffed) after the scan's last block             | Kodak LS743                                                               | written back the same way, the length kept (DEVIATIONS.md J12)                                      |
+| Padding bits that mix one-bits and zero-bits in the scan's last byte            | Panasonic TS7 (2 of 2)                                                    | written back as found; a new length takes the first of them or repeats them (DEVIATIONS.md J15)     |
+| A ZRL right before the end of about four in ten chroma blocks with room for one | Polaroid iF045 (2018)                                                     | each kept where it was, in a map of two bits a block (DEVIATIONS.md J14)                            |
 
 ## Action cameras and drones
 

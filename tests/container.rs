@@ -1120,8 +1120,9 @@ fn a_oneplus_buffer_after_the_image_is_its_memory_and_stops_writing() {
 fn a_scan_that_does_not_code_back_is_reported_so_even_where_writing_stops() {
     // A flat 8 × 8 grey photo codes its one block as DC 0 and an end of block. The same block
     // with a run of sixteen zeros before the end, as old Samsung phones write a few blocks
-    // (J14), comes back. Padding of a one-bit and a zero-bit in one byte decodes alike but no
-    // encoder writes it, so it cannot come back byte for byte.
+    // (J14), comes back, and so does padding of a one-bit and a zero-bit, as a Panasonic TS7
+    // leaves it (J15). Four runs of sixteen zeros and no end of block decode alike, but no
+    // encoder seen writes them, so they cannot come back byte for byte.
     let mut grey = Vec::new();
     Encoder::new(&mut grey, 90)
         .encode(&[128; 64], 8, 8, ColorType::Luma)
@@ -1134,8 +1135,12 @@ fn a_scan_that_does_not_code_back_is_reported_so_even_where_writing_stops() {
     );
     let zrl = [&grey[..end - 3], &[0x3F, 0xCD, 0x7F][..], &grey[end - 2..]].concat();
     assert!(Cover::new(zrl).is_ok());
-    let mut longer = grey.clone();
-    longer[end - 3] = 0x2A;
+    let mut mixed = grey.clone();
+    mixed[end - 3] = 0x2A;
+    assert!(Cover::new(mixed).is_ok());
+    // DC 0, four ZRLs (11111111001), one-bits; the fourth byte stuffed.
+    let coded = [0x3F, 0xCF, 0xF9, 0xFF, 0x00, 0x3F, 0xE7];
+    let longer = [&grey[..end - 3], &coded[..], &grey[end - 2..]].concat();
     assert!(Cover::new(longer.clone()).is_err_and(|e| e == StegoError::NotReproducible));
     // In a layout that stops writing, the scan is still what is reported (the preview smaller
     // than half the photo, as a camera's is).

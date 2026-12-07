@@ -13,7 +13,7 @@ mod syntax;
 
 use crate::StegoError;
 use crate::memory::Sizes;
-use bits::{Reader, Writer, category};
+use bits::{Fill, Reader, Writer, category};
 use container::Container;
 pub(crate) use container::{Tail, Trailer};
 use edit::Patch;
@@ -66,33 +66,54 @@ pub(crate) struct Jpeg {
     padding: Vec<Padding>,
 }
 
-/// How a scan's intervals are padded: each interval's bit as the file has it (most encoders pad
-/// every interval alike; some phones' hardware pads each as it comes, DEVIATIONS.md J13), and the
-/// whole bytes of it after the scan's last block, which a few cameras write (a Kodak LS743, one).
-/// With them, the ZRL symbols some encoders write right before a block's end (DEVIATIONS.md J14),
-/// by component and block, which a reader skips and a writer puts back.
+/// How a scan's intervals are padded: each interval's bits as the file has them (most encoders
+/// pad every interval alike; some phones' hardware pads each as it comes, DEVIATIONS.md J13, and a
+/// Panasonic TS7 leaves mixed bits, J15), and the whole bytes of padding after the scan's last
+/// block, which a few cameras write (a Kodak LS743, one). With them, the ZRL symbols some encoders
+/// write right before a block's end (DEVIATIONS.md J14), which a reader skips and a writer puts
+/// back: per component, two bits a block (0 to 3 ZRLs), four blocks to a byte, empty for a
+/// component without any.
 #[derive(Clone)]
 struct Padding {
-    bits: Vec<u8>,
+    fills: Vec<Fill>,
     bytes: usize,
-    zrls: Vec<(u32, u32, u8)>,
+    zrls: Vec<Vec<u8>>,
 }
 
 impl Padding {
-    /// The padding bit of the scan's interval `index`.
-    fn bit(&self, index: usize) -> u32 {
-        self.bits.get(index).map_or(1, |&bit| u32::from(bit))
+    /// The padding of the scan's interval `index`.
+    fn fill(&self, index: usize) -> Fill {
+        self.fills.get(index).copied().unwrap_or(Fill::ONES)
     }
 
     /// The ZRLs the encoder wrote before the end of `component`'s `block`, none for most.
     fn zrls(&self, component: usize, block: usize) -> u8 {
-        if self.zrls.is_empty() {
-            return 0;
-        }
-        let key = (component as u32, block as u32);
         self.zrls
-            .binary_search_by_key(&key, |&(c, b, _)| (c, b))
-            .map_or(0, |at| self.zrls[at].2)
+            .get(component)
+            .and_then(|map| map.get(block / 4))
+            .map_or(0, |byte| (byte >> (2 * (block % 4))) & 3)
+    }
+
+    /// Notes `count` ZRLs (at most 3, as a block holds) before the end of `component`'s `block`,
+    /// its map made for `blocks` blocks the first time.
+    fn note_zrls(
+        &mut self,
+        (component, block): (usize, usize),
+        count: u8,
+        blocks: usize,
+    ) -> Result<(), StegoError> {
+        if self.zrls.len() <= component {
+            self.zrls.resize_with(component + 1, Vec::new);
+        }
+        let map = &mut self.zrls[component];
+        if map.is_empty() {
+            map.try_reserve_exact(blocks.div_ceil(4))
+                .map_err(|_| StegoError::Memory)?;
+            map.resize(blocks.div_ceil(4), 0);
+        }
+        let byte = map.get_mut(block / 4).ok_or(StegoError::Jpeg)?;
+        *byte |= count.min(3) << (2 * (block % 4));
+        Ok(())
     }
 }
 
@@ -481,14 +502,16 @@ fn decode_scan(
     }
     let mut blocks = Vec::new();
     let mut unit = 0;
-    // Each interval's padding bit; one that ends on a byte boundary has none yet.
-    const NONE: u8 = 2;
-    let mut bits = Vec::new();
-    bits.try_reserve_exact(parts.len())
+    // Each interval's padding; one that ends on a byte boundary has none yet.
+    let mut padding = Padding {
+        fills: Vec::new(),
+        bytes: 0,
+        zrls: Vec::new(),
+    };
+    padding
+        .fills
+        .try_reserve_exact(parts.len())
         .map_err(|_| StegoError::Memory)?;
-    let mut whole = 0;
-    let mut zrls: Vec<(u32, u32, u8)> = Vec::new();
-    let most_zrls = (total * blocks_per_unit(frame, scan) / 256).max(16);
     for (index, part) in parts.iter().enumerate() {
         let last = index + 1 == parts.len();
         let mut reader = Reader::new(part);
@@ -511,43 +534,43 @@ fn decode_scan(
                         other => other,
                     })?;
                 if extra > 0 {
-                    // Real photos have a few such blocks in tens of thousands; past one in 256
-                    // the list would cost memory no estimate counts, so it is not followed.
-                    if zrls.len() >= most_zrls {
-                        return Err(StegoError::NotReproducible);
-                    }
-                    zrls.try_reserve(1).map_err(|_| StegoError::Memory)?;
-                    zrls.push((component as u32, block as u32, extra));
+                    // Most photos have a few such blocks in tens of thousands; a Polaroid iF045
+                    // has them in four of ten chroma blocks. The map costs a quarter byte a block.
+                    let blocks = planes[component].len() / COEFFICIENTS;
+                    padding.note_zrls((component, block), extra, blocks)?;
                 }
             }
             unit += 1;
         }
-        // Each interval keeps its own padding bit, so that intervals padded unlike come back.
-        // Whole bytes of padding are kept after the scan's last block; after another, they are
-        // left over.
-        let (bit, bytes) = reader.finish()?;
-        bits.push(bit.map_or(NONE, |bit| bit as u8));
+        // Each interval keeps its own padding, so that intervals padded unlike, or with mixed
+        // bits, come back. Whole bytes of padding are kept after the scan's last block; after
+        // another, they are left over.
+        let (fill, bytes) = reader.finish()?;
+        padding.fills.push(fill);
         if bytes > 0 && !last {
             return Err(StegoError::Damaged(crate::Damage::LeftOver));
         }
-        whole = bytes;
+        // Whole bytes after mixed bits are not a habit seen: they could not be written again.
+        if bytes > 0 && fill.uniform().is_none() {
+            return Err(StegoError::NotReproducible);
+        }
+        padding.bytes = bytes;
     }
-    // An interval without padding bits takes the bit before it, or the first there is.
-    let mut previous = bits.iter().copied().find(|&bit| bit != NONE).unwrap_or(1);
-    for bit in &mut bits {
-        if *bit == NONE {
-            *bit = previous;
+    // An interval without padding bits takes the padding before it, or the first there is.
+    let mut previous = padding
+        .fills
+        .iter()
+        .copied()
+        .find(|&fill| fill != Fill::NONE)
+        .unwrap_or(Fill::ONES);
+    for fill in &mut padding.fills {
+        if *fill == Fill::NONE {
+            *fill = previous;
         } else {
-            previous = *bit;
+            previous = *fill;
         }
     }
-    // Blocks come in the scan's order; the writer looks them up by component and block.
-    zrls.sort_unstable();
-    Ok(Padding {
-        bits,
-        bytes: whole,
-        zrls,
-    })
+    Ok(padding)
 }
 
 fn decode_block(
@@ -598,7 +621,7 @@ fn encode_scan(
     padding: &Padding,
 ) -> Result<Vec<u8>, StegoError> {
     let size_hint = scan.entropy.len();
-    let mut writer = Writer::with_capacity(size_hint + size_hint / 32).padding(padding.bit(0));
+    let mut writer = Writer::with_capacity(size_hint + size_hint / 32).padding(padding.fill(0));
     code_scan(frame, scan, planes, &mut writer, padding)?;
     Ok(writer.finish())
 }
@@ -610,13 +633,13 @@ fn scan_bytes(
     planes: &[&[i16]],
     padding: &Padding,
 ) -> Result<usize, StegoError> {
-    let mut writer = Writer::counter().padding(padding.bit(0));
+    let mut writer = Writer::counter().padding(padding.fill(0));
     code_scan(frame, scan, planes, &mut writer, padding)?;
     Ok(writer.counted())
 }
 
 /// Codes every unit of `scan` from `planes` into `writer`, restart markers included, and
-/// each interval padded with its own bit and the scan's whole bytes of padding after its last
+/// each interval padded with its own bits and the scan's whole bytes of padding after its last
 /// block.
 fn code_scan(
     frame: &Frame,
@@ -631,7 +654,7 @@ fn code_scan(
     for unit in 0..total {
         if scan.restart != 0 && unit != 0 && unit % scan.restart == 0 {
             writer.restart();
-            writer.pad_with(padding.bit(unit / scan.restart));
+            writer.pad_with(padding.fill(unit / scan.restart));
             predictions.fill(0);
         }
         blocks_of(frame, scan, unit, &mut blocks);

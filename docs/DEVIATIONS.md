@@ -263,7 +263,8 @@ whoever has it sees every change.
 | J11 | A damaged coded image: cut short, a code no block can have, other bytes after a block       | files cut or damaged on the way (a Canon EOS 600D, a Victure HC200, an iPad Pro 10.5 copy) | —     | ✗ `Damaged`                    | ✗ `Damaged`                                                       | ✗ `Damaged`          | ✗ `Damaged`                                          | ✗ `Damaged`         | ✗        | ✗       | tree                  |
 | J12 | Whole bytes of padding after the scan's last block                                          | a Kodak LS743                                                                              | —     | ✗ `Layout`                     | ✓ same                                                            | ✓ same               | ✓ same                                               | ✗ `Layout`          | ✓        | redo    | tree                  |
 | J13 | Restart intervals padded unlike: each interval's padding all one-bits or all zero-bits      | phones of Xiaomi, Redmi, realme, OPPO, Motorola, vivo, Sony, OnePlus, Infinix, Nothing     | —     | ✓ new                          | ✓ new unless a region must keep its place, else ✓ same            | ✓ same               | ✓ new                                                | ✓ new               | ✓        | redo    | tree                  |
-| J14 | A ZRL symbol right before a block's end, in a few blocks of a photo                         | old Samsung phones (GT-I8150, GT-S5220 and others of that series)                          | —     | ✓ new                          | ✓ new unless a region must keep its place, else ✓ same            | ✓ same               | ✓ new                                                | ✓ new               | ✓        | redo    | tree                  |
+| J14 | A ZRL symbol right before a block's end, in a few blocks of a photo or in many              | old Samsung phones (GT-I8150, GT-S5220 and others of that series), a Polaroid iF045        | —     | ✓ new                          | ✓ new unless a region must keep its place, else ✓ same            | ✓ same               | ✓ new                                                | ✓ new               | ✓        | redo    | tree                  |
+| J15 | Padding bits that mix one-bits and zero-bits within a byte                                  | a Panasonic TS7                                                                            | —     | ✓ new                          | ✓ new unless a region must keep its place, else ✓ same            | ✓ same               | ✓ new                                                | ✓ new               | ✓        | redo    | tree                  |
 
 - **J1.** Under `always` even a file with nothing after its image keeps its length: the steering
   and the chroma fix run although nothing in the file would show a new length; that pays only
@@ -316,15 +317,23 @@ whoever has it sees every change.
   refused so among 1,307 asked again. Each interval now keeps its own bit, written back as
   found; a changed interval keeps it too, an interval that ends on a byte taking the one before.
   Asked again with J13 and J14, 61 of the 63 photos last refused as `NotReproducible` in the
-  surveys are taken; the two left, both of a Panasonic TS7, mix one-bits and a zero-bit in the
-  padding of their last byte.
+  surveys are taken; with J15 and J14 without its limit, all 63 are.
 - **J14 (tree).** Some encoders write a ZRL (sixteen zeros) right before the end of a block, which
   a reader skips: in a GT-S5220 photo, 5 chroma blocks of about 74,000, with no rule found (tens of
   thousands of blocks of the same shape have none). Before, such photos were refused as
   `NotReproducible`. The blocks and their counts are kept as found and written back; a changed
-  block keeps its ZRLs as long as a zero is left for the end symbol. A scan with more such blocks
-  than one in 256 (at least 16) is not followed (`NotReproducible`): the list would cost memory no
-  estimate counts, and no camera seen writes that many.
+  block keeps its ZRLs as long as a zero is left for the end symbol. A Polaroid iF045 writes one
+  in about four of ten chroma blocks with room for it (84,349 blocks in one photo), again with no
+  rule found; a limit of one block in 256 refused it before. The counts are kept in a map of two
+  bits a block, a quarter byte, which the memory estimates count.
+- **J15 (tree).** A Panasonic TS7 leaves the padding of its scan's last byte neither all one-bits
+  nor all zero-bits (`11110` and `110101` in the two photos of the sets), bits that repeat
+  nothing earlier in the stream. Each interval's padding bits are kept as found and written back;
+  a new length that needs fewer takes the first of them, one that needs more repeats them. The
+  camera's rule for these bits is not known from two photos, so where the last byte holds more or
+  fewer padding bits than before (a new length, or a kept one, which keeps bytes, not bits), the
+  bits written may be ones the camera never writes; more samples would show the rule. Whole bytes
+  of padding after mixed bits are not followed (`NotReproducible`): no camera seen writes them.
 
 ## Header segments
 

@@ -84,25 +84,92 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// Checks the padding after the last block of the interval: one-bits as T.81 asks, or
-    /// zero-bits as some cameras (Samsung's) write, with any whole bytes of the same bit after the
-    /// partial one (a Kodak LS743 writes one). Returns the bit (`None` when there is none) and the
-    /// whole bytes. Mixed bits within a byte cannot be written again; past it, they are data left
-    /// over.
-    pub(crate) fn finish(mut self) -> Result<(Option<u32>, usize), StegoError> {
+    /// Reads the padding after the last block of the interval: the bits of its partial byte as
+    /// they are (one-bits as T.81 asks, zero-bits as Samsung's phones write, other bits as a
+    /// Panasonic TS7 leaves), then any whole bytes of one bit (a Kodak LS743 writes one). Returns
+    /// the padding and the whole bytes; the scan's reader refuses whole bytes after mixed bits,
+    /// which no camera seen writes. Whole bytes that mix bits, or differ from uniform bits before
+    /// them, are data left over.
+    pub(crate) fn finish(mut self) -> Result<(Fill, usize), StegoError> {
         let spare = self.data.len() * 8 - self.bit;
-        let mut padding = None;
-        for place in 0..spare {
-            let bit = u32::from(self.bit()?);
-            if *padding.get_or_insert(bit) != bit {
-                return Err(if place < spare % 8 {
-                    StegoError::NotReproducible
-                } else {
-                    StegoError::Damaged(Damage::LeftOver)
-                });
+        let (partial, whole) = ((spare % 8) as u8, spare / 8);
+        let mut bits = 0_u8;
+        for _ in 0..partial {
+            bits = (bits << 1) | self.bit()?;
+        }
+        let fill = Fill::bits(bits, partial);
+        if whole == 0 {
+            return Ok((fill, 0));
+        }
+        let first = self.bit()?;
+        for _ in 1..whole * 8 {
+            if self.bit()? != first {
+                return Err(StegoError::Damaged(Damage::LeftOver));
             }
         }
-        Ok((padding, spare / 8))
+        match fill.uniform() {
+            _ if partial == 0 => Ok((Fill::bit(first), whole)),
+            Some(bit) if bit == first => Ok((Fill::bit(bit), whole)),
+            Some(_) => Err(StegoError::Damaged(Damage::LeftOver)),
+            None => Ok((fill, whole)),
+        }
+    }
+}
+
+/// An interval's padding bits as the file has them, at most seven, first bit first. They sit in
+/// one byte followed by a one-bit mark, so their number is seven less the trailing zeros. Most
+/// encoders pad with one bit; a camera that leaves other bits keeps them (DEVIATIONS.md J15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fill(u8);
+
+impl Fill {
+    /// One-bits, as T.81 asks.
+    pub(crate) const ONES: Self = Self::bit(1);
+    /// No padding bits: an interval that ends on a byte.
+    pub(crate) const NONE: Self = Self(0x80);
+
+    /// Padding of `bit` (0 or 1) alone.
+    pub(crate) const fn bit(bit: u8) -> Self {
+        Self::bits(bit & 1, 1)
+    }
+
+    /// The low `count` bits of `bits` (`count` at most seven), the first the highest.
+    pub(crate) const fn bits(bits: u8, count: u8) -> Self {
+        if count == 0 {
+            return Self::NONE;
+        }
+        Self((bits << (8 - count)) | (1 << (7 - count)))
+    }
+
+    /// How many bits the file had.
+    pub(crate) const fn count(self) -> u32 {
+        7 - self.0.trailing_zeros()
+    }
+
+    /// The one bit every padding bit is, if they are all alike.
+    pub(crate) const fn uniform(self) -> Option<u8> {
+        let count = self.count();
+        if count == 0 {
+            return None;
+        }
+        let bits = self.0 >> (8 - count);
+        if bits == 0 {
+            Some(0)
+        } else if bits == (1 << count) - 1 {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// The padding bit at `place`: the file's bits over and over, so that a new length that needs
+    /// fewer takes the first of them and one that needs more repeats them.
+    const fn at(self, place: u32) -> u32 {
+        let count = self.count();
+        if count == 0 {
+            return 1;
+        }
+        (self.0 >> (7 - place % count)) as u32 & 1
     }
 }
 
@@ -118,8 +185,8 @@ pub(crate) struct Writer {
     accumulator: u32,
     filled: u8,
     marker: u8,
-    /// The bit that pads an interval: 1 as T.81 asks, 0 where the file did so.
-    fill: u32,
+    /// The bits that pad an interval: one-bits as T.81 asks, others where the file had them.
+    fill: Fill,
 }
 
 impl Writer {
@@ -132,7 +199,7 @@ impl Writer {
             accumulator: 0,
             filled: 0,
             marker: 0,
-            fill: 1,
+            fill: Fill::ONES,
         }
     }
 
@@ -165,15 +232,15 @@ impl Writer {
         self.bits
     }
 
-    /// Pads intervals with `bit` (0 or 1).
-    pub(crate) const fn padding(mut self, bit: u32) -> Self {
-        self.fill = bit & 1;
+    /// Pads intervals with `fill`.
+    pub(crate) const fn padding(mut self, fill: Fill) -> Self {
+        self.fill = fill;
         self
     }
 
-    /// Pads the intervals from here on with `bit` (0 or 1).
-    pub(crate) const fn pad_with(&mut self, bit: u32) {
-        self.fill = bit & 1;
+    /// Pads the intervals from here on with `fill`.
+    pub(crate) const fn pad_with(&mut self, fill: Fill) {
+        self.fill = fill;
     }
 
     /// Writes the low `count` bits of `value`, most significant first.
@@ -212,8 +279,10 @@ impl Writer {
     }
 
     fn pad(&mut self) {
+        let mut place = 0;
         while self.filled != 0 {
-            self.put(self.fill, 1);
+            self.put(self.fill.at(place), 1);
+            place += 1;
         }
     }
 
@@ -221,11 +290,11 @@ impl Writer {
     pub(crate) fn pad_bytes(&mut self, count: usize) {
         self.pad();
         for _ in 0..count {
-            self.put(if self.fill == 1 { 0xFF } else { 0 }, 8);
+            self.put(if self.fill.at(0) == 1 { 0xFF } else { 0 }, 8);
         }
     }
 
-    /// Pads the interval with its padding bit and writes the next restart marker.
+    /// Pads the interval with its padding bits and writes the next restart marker.
     pub(crate) fn restart(&mut self) {
         self.pad();
         self.count += 2;
@@ -261,8 +330,10 @@ mod tests {
             for _ in 0..5 {
                 reader.bit().unwrap();
             }
-            assert_eq!(reader.finish(), Ok((Some(bit), 0)));
-            let mut writer = Writer::with_capacity(1).padding(bit);
+            let (padding, whole) = reader.finish().unwrap();
+            assert_eq!((padding, whole), (Fill::bits(bit * 0b111, 3), 0));
+            assert_eq!(padding.uniform(), Some(bit));
+            let mut writer = Writer::with_capacity(1).padding(Fill::bit(bit));
             writer.put(0b10101, 5);
             assert_eq!(writer.finish(), [byte]);
         }
@@ -272,33 +343,62 @@ mod tests {
         for _ in 0..5 {
             reader.bit().unwrap();
         }
-        assert_eq!(reader.finish(), Ok((Some(1), 1)));
+        assert_eq!(reader.finish(), Ok((Fill::ONES, 1)));
         let mut writer = Writer::with_capacity(4);
         writer.put(0b10101, 5);
         writer.pad_bytes(1);
         assert_eq!(writer.finish(), [0b1010_1111, 0xFF, 0x00]);
-        // Mixed padding cannot be written again; mixed bits past the first byte are left over.
+        // Mixed bits, as a Panasonic TS7 leaves them, come back as they are; a new length takes
+        // the first of them, or repeats them.
         let mixed = [0b1010_1101];
         let mut reader = Reader::new(&mixed);
         for _ in 0..5 {
             reader.bit().unwrap();
         }
-        assert_eq!(reader.finish(), Err(StegoError::NotReproducible));
+        let (fill, _) = reader.finish().unwrap();
+        assert_eq!(
+            (fill, fill.count(), fill.uniform()),
+            (Fill::bits(0b101, 3), 3, None)
+        );
+        for (data, length, padded) in [
+            (0b10101, 5, 0b1010_1101),
+            (0b101011, 6, 0b1010_1110),
+            (0b1010, 4, 0b1010_1011),
+            (0, 1, 0b0101_1011),
+        ] {
+            let mut writer = Writer::with_capacity(1).padding(fill);
+            writer.put(data, length);
+            assert_eq!(writer.finish(), [padded], "{length} bits of data");
+        }
         let left = [0b1010_1111, 0x12];
         let mut reader = Reader::new(&left);
         for _ in 0..5 {
             reader.bit().unwrap();
         }
         assert_eq!(reader.finish(), Err(StegoError::Damaged(Damage::LeftOver)));
-        // Mixed bits in the partial byte stay mixed padding, whole bytes after it or not.
-        let mixed_then_whole = [0b1010_1101, 0xFF];
-        let mut reader = Reader::new(&mixed_then_whole);
+        // Whole bytes after mixed bits come back with them, for the scan's reader to refuse;
+        // other bytes after them are left over, as after any padding.
+        for (after, answer) in [
+            (0xFF, Ok((Fill::bits(0b101, 3), 1))),
+            (0x12, Err(StegoError::Damaged(Damage::LeftOver))),
+        ] {
+            let data = [0b1010_1101, after];
+            let mut reader = Reader::new(&data);
+            for _ in 0..5 {
+                reader.bit().unwrap();
+            }
+            assert_eq!(reader.finish(), answer);
+        }
+        // So are whole bytes of the other bit after uniform ones.
+        let other = [0b1010_1111, 0x00];
+        let mut reader = Reader::new(&other);
         for _ in 0..5 {
             reader.bit().unwrap();
         }
-        assert_eq!(reader.finish(), Err(StegoError::NotReproducible));
+        assert_eq!(reader.finish(), Err(StegoError::Damaged(Damage::LeftOver)));
         // No padding at all; a block that runs past the data is a file cut short.
-        assert_eq!(Reader::new(&[]).finish(), Ok((None, 0)));
+        assert_eq!(Reader::new(&[]).finish(), Ok((Fill::NONE, 0)));
+        assert_eq!(Fill::NONE.count(), 0);
         assert_eq!(
             Reader::new(&[]).bit(),
             Err(StegoError::Damaged(Damage::CutShort))
