@@ -72,8 +72,10 @@ struct Limits {
 
 /// How much room `secret` and `decoy` have in `covers` under `settings`. Fails for the same
 /// requests writing would refuse: no photos or too many, a duplicate photo, a photo that `settings`
-/// cannot write ([`crate::Length`]: `Layout`, `LengthNotKept`, `TrailingData` under the strictest)
-/// or whose Apple table of restart places has a form not known (`Metadata`), a decoy that
+/// cannot write ([`crate::Length`]: `Layout`, `LengthNotKept`, `TrailingData` under `strict`,
+/// `NotPlain` under `plain`) or whose Apple table of restart places has a form not known
+/// (`Metadata`), a record that may check the image under `strict` (`SuspectRecord`), the camera's
+/// own image authentication (`Signed`), a decoy that
 /// doesn't match the mode, an impossible threshold, or a site rule whose moves a photo's Huffman
 /// table cannot code.
 pub fn fit(

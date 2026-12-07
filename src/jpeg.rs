@@ -114,8 +114,9 @@ impl Jpeg {
             return Err(StegoError::Damaged(crate::Damage::CutShort));
         }
         // A photo is decoded at any size the system gives memory for, and a refusal is an error,
-        // never an abort. Sites are 32-bit places in the luminance, so it holds fewer than 2^32
-        // coefficients (about 4 gigapixels); a browser module refuses far earlier (`Cover::new`).
+        // never an abort where the system refuses the pages (see `Cover::new`). Sites are 32-bit
+        // places in the luminance, so it holds fewer than 2^32 coefficients (about 4 gigapixels);
+        // a browser module refuses far earlier (`Cover::new`).
         let mut planes: Vec<Vec<i16>> = Vec::with_capacity(plan.frame.components.len());
         for (index, c) in plan.frame.components.iter().enumerate() {
             let length = usize::try_from(plane_length(c))

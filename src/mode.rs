@@ -98,7 +98,8 @@ pub enum Mode {
     /// One record, written with ±1 changes chosen by a ternary syndrome-trellis code.
     Standard,
     /// A decoy record with its own password, and the secret hidden in the directions of the
-    /// decoy's changes. Whoever has only the decoy password cannot tell a second record exists.
+    /// decoy's changes. It is designed so that whoever has only the decoy password cannot tell a
+    /// second record exists; the proof is still to be written.
     Decoy,
     /// A decoy record written as a standard one, whose padding of at least a quarter of its body
     /// holds the secret, sealed under its own password. Opening the secret takes the decoy

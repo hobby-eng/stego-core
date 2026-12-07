@@ -5,7 +5,8 @@ use crate::algorithm::stc::StcError;
 
 use std::fmt;
 
-/// Why an operation was refused. A wrong password is not an error: reading returns `None`.
+/// Why an operation was refused. A wrong password is not an error: reading finds nothing
+/// ([`crate::Reading::Nothing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StegoError {
     /// The bytes are not a JPEG file this crate can parse.
@@ -176,7 +177,7 @@ impl fmt::Display for StegoError {
             }
             Self::Damaged(Damage::LeftOver) => "the photo is damaged: stray bytes follow its image",
             Self::JpegProfile => {
-                "this kind of JPEG is not supported yet (only baseline JPEG with 8-bit samples)"
+                "this kind of JPEG is not supported yet (only sequential JPEG with 8-bit samples)"
             }
             Self::TrailingData => {
                 "the photo carries data or a field the program does not follow, an outdated table of restart places or several scans, which the strict setting refuses; choose another photo or a less strict setting"

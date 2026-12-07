@@ -65,8 +65,10 @@ to some quality, most often 90. "Own" Huffman tables are made for the image (lib
   their own (11 % and 0 % IJG), and Instagram writes restart markers in every file.
 - **Progressive output** comes mainly from GIMP (47 %) and Photoshop (17 %), so those cannot be
   followed before progressive JPEG is supported.
-- **Mobile editors** (Snapseed, VSCO, PicsArt, BeautyPlus, Polarr, Camera360) mostly write IJG
-  tables with standard Huffman tables, as Android's image library writes them.
+- **Mobile editors** (Snapseed, VSCO, PicsArt, BeautyPlus, Polarr, Camera360) often write IJG
+  tables with standard Huffman tables, as Android's image library writes them, though not in most
+  files of each: VSCO in 40 %, PicsArt in 50 %, Camera360's standard Huffman tables in 50 % (the
+  table above).
 
 ## Still to check
 

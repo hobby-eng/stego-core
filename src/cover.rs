@@ -169,7 +169,10 @@ impl Cover {
     /// Parses `bytes` and checks that the photo codes again to its own bytes; whether a message
     /// can be written into it is [`Cover::writable`]. Fails for a photo this crate cannot use, or
     /// with [`StegoError::Memory`] when there is no memory to decode it or, in the WebAssembly
-    /// build, for the most demanding job on it.
+    /// build, for the most demanding job on it. A system that promises memory it may not have
+    /// (Linux's overcommit) can instead end the process on a crafted file whose header claims an
+    /// image of gigabytes ([`memory_estimate`] reads that size first): a host opens files from
+    /// others in a worker with a memory limit.
     pub fn new(bytes: Vec<u8>) -> Result<Self, StegoError> {
         #[cfg(target_arch = "wasm32")]
         if crate::memory::bound(crate::jpeg::sizes_of_file(&bytes)?) > crate::memory::BROWSER_MEMORY

@@ -58,23 +58,41 @@ encoder writes it is not known (see TECHNICAL.md).
 
 ## Samsung, Google, Sony phones, ASUS, Kyocera, nubia
 
-| What                                                                  | Seen in                                       | stego-core                                                                    |
-| --------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------- |
-| SEF records after the image                                           | Samsung phones (TECHNICAL.md)                 | kept                                                                          |
-| A baseline scan whose header says Se = 0 instead of 63                | Galaxy S21 FE photo edited in Samsung Gallery | refused (`JpegProfile`); to be kept as it is (decoders ignore Se in baseline) |
-| Debug records after the image                                         | Pixel 3a, 5, 7 (TECHNICAL.md)                 | kept                                                                          |
-| Empty APP3, APP4, APP5 segments                                       | Sony Xperia H8416, XQ-DQ62                    | kept                                                                          |
-| A text trailer `<camera>appversion=…,modeid=…,frame count=…</camera>` | ASUS Zenfone 9 (AI2202)                       | kept as found, the length kept                                                |
-| Progressive JPEG                                                      | Kyocera WX04K                                 | refused (`JpegProfile`); progressive writing is planned                       |
-| A memory-like tail of about 171 KB                                    | nubia Z11                                     | kept as found, the length kept; camera-memory candidate                       |
+| What                                                                  | Seen in                                       | stego-core                                                                                                                                                                                          |
+| --------------------------------------------------------------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SEF records after the image                                           | Samsung phones (TECHNICAL.md)                 | kept; a well-formed trailer with a record of another kind or value kept in place with the length and a notice, as a possible digest, and refused under `strict` (`SuspectRecord`, DEVIATIONS.md T3) |
+| A baseline scan whose header says Se = 0 instead of 63                | Galaxy S21 FE photo edited in Samsung Gallery | kept as it is (decoders ignore Se in baseline; DEVIATIONS.md J8)                                                                                                                                    |
+| Debug records after the image                                         | Pixel 3a, 5, 7 (TECHNICAL.md)                 | kept                                                                                                                                                                                                |
+| Empty APP3, APP4, APP5 segments                                       | Sony Xperia H8416, XQ-DQ62                    | kept                                                                                                                                                                                                |
+| A text trailer `<camera>appversion=…,modeid=…,frame count=…</camera>` | ASUS Zenfone 9 (AI2202)                       | kept as found, the length kept                                                                                                                                                                      |
+| Progressive JPEG                                                      | Kyocera WX04K                                 | refused (`JpegProfile`); progressive writing is planned                                                                                                                                             |
+| A memory-like tail of about 171 KB                                    | nubia Z11                                     | kept as found, the length kept; camera-memory candidate                                                                                                                                             |
 
 ## Cameras
 
-| What                                                                           | Seen in                                                                   | stego-core                                 |
-| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------------------------ |
-| Exif, an XMP rating, nothing after the image                                   | Canon EOS 5D Mark IV (16 census originals, 96 donated in L, M, S1, S2)    | taken                                      |
-| Previews at an aligned place after the image, earlier photos' bytes in the gap | Canon, Panasonic, Leica, OM System, Olympus (TECHNICAL.md, camera memory) | the length kept unless the memory is blank |
-| A preview pointed at by the maker note                                         | Sony, Leica, Olympus, OM System (TECHNICAL.md)                            | kept, offsets rewritten                    |
+| What                                                                           | Seen in                                                                   | stego-core                                                                                          |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Exif, an XMP rating, nothing after the image                                   | Canon EOS 5D Mark IV (16 census originals, 96 donated in L, M, S1, S2)    | taken                                                                                               |
+| Previews at an aligned place after the image, earlier photos' bytes in the gap | Canon, Panasonic, Leica, OM System, Olympus (TECHNICAL.md, camera memory) | the length kept; under `free` a new one when the memory is blank                                    |
+| A preview pointed at by the maker note                                         | Sony, Leica, Olympus, OM System (TECHNICAL.md)                            | kept, offsets rewritten                                                                             |
+| Two zero bytes after the MPF preview's Exif segment, the next one 512 bytes in | Leica M10-P (3 of 3); libjpeg warns of 2 extraneous bytes                 | passed over and kept; the preview at a 512-byte boundary, about 600 KB after it, so the length kept |
+| A whole byte of padding (0xFF, stuffed) after the scan's last block            | Kodak LS743                                                               | written back the same way, the length kept (DEVIATIONS.md J12)                                      |
+
+## Action cameras and drones
+
+| What                                                                                                                                            | Seen in                                                                                                                 | stego-core                                   |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| A restart interval of 65535 (`DRI ffff`) and a restart marker with the next number after the last, partial interval, just before the end marker | Insta360 Ace Pro (8), Ace Pro 2 (4), X5 (2), OneR (1); DJI Osmo Pocket (5), DJI Pocket (3), OT110, FC7303: 25 originals | written back the same way (DEVIATIONS.md J3) |
+| Chains of full-size APP2 segments without an identifier; in the Ace Pro 2 the first starts a JFIF JPEG                                          | Insta360 X5, Ace Pro, Ace Pro 2                                                                                         | kept                                         |
+| An APP6 segment of GoPro's metadata                                                                                                             | GoPro HERO6, HERO7, HERO8 Black (every original), HERO12 Black (1 of 24)                                                | kept                                         |
+| An MPF preview after the image                                                                                                                  | GoPro HERO4 Black (17 of 17)                                                                                            | kept as found, the length kept               |
+| Chains of full-size APP2 segments                                                                                                               | GoPro HD2, HERO3, HERO4 Session                                                                                         | kept                                         |
+
+## Damaged files
+
+Files that the sets hold damaged, which libjpeg shows with a warning: a Canon EOS 600D file with a
+code no block can have and 588 bytes left before its end marker, a Victure HC200 file and an iPad
+Pro 10.5 copy cut short. stego-core refuses them as damaged (`Damaged`, DEVIATIONS.md J11).
 
 ## What is still to be done
 
