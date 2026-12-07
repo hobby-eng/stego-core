@@ -8,7 +8,8 @@ on:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
-  # A release workflow runs these checks on the tagged commit before it packages it.
+  # A release workflow, once there is one, runs these checks on the tagged commit before it
+  # packages it.
   workflow_call:
 
 # A newer push to the same branch or pull request makes a running check pointless.
@@ -56,6 +57,13 @@ jobs:
             cargo clippy --locked --all-targets --target "$target" -- -D warnings
           done
           cargo clippy --locked --lib --target wasm32-unknown-unknown -- -D warnings
+          for target in aarch64-linux-android aarch64-apple-ios; do
+            cargo clippy --locked --lib --target "$target" -- -D warnings
+          done
+      - name: Check and lint the fuzz targets
+        run: |
+          cargo fmt --check --manifest-path fuzz/Cargo.toml
+          cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
       - name: Run the tests of the library, of the measurements' tool and without any format
         run: |
           cargo test --locked
@@ -65,6 +73,29 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps
+
+  # The browser build run in a WebAssembly engine: wasm/run.mjs counts the checks of wasm/src.
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.0"
+      - name: Format-check, lint and build the WebAssembly checks
+        run: |
+          cargo fmt --manifest-path wasm/Cargo.toml --check
+          cargo clippy --locked --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          cargo build --locked --release --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Run the WebAssembly checks in Node
+        run: node wasm/run.mjs wasm/target/wasm32-unknown-unknown/release/stego_core_wasm_checks.wasm
 
   # The tests on each other system the crate runs on natively: the protected pages and the
   # isolation are made by other calls on each of them.

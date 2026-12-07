@@ -8,7 +8,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-# The only crate that turns on the `research` feature; the library's own builds never do.
+# With the fuzz targets, the only crate that turns on the `research` feature; the library's own
+# builds never do.
 stego-core = { path = "..", features = ["research"] }
 
 [lints.rust]

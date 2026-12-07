@@ -1,0 +1,3 @@
+# The fuzz crate's own settings: the library's list of disallowed calls (`std::fs` and the
+# like) is for the library, and the fuzzing harness and its seed writer must read and write files.
+too-many-lines-threshold = 150

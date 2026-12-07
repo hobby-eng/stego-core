@@ -10,7 +10,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace]
-# The measurements' tool, the one crate that turns on the `research` feature. A plain build of
+# The measurements' tool, the one member that turns on the `research` feature (the fuzz crate,
+# a workspace of its own, does too). A plain build of
 # the library (`cargo build`, `cargo test` here) leaves it out; `--workspace` takes it in.
 members = ["lab"]
 

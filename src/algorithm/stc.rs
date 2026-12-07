@@ -26,8 +26,8 @@ pub enum StcError {
     Stopped,
 }
 
-/// Deterministic matrix columns of a height from 1 to 32, for research runs. The product derives
-/// them from the record key.
+/// Deterministic matrix columns of a height from 1 to 32, for research runs (a height outside it
+/// is taken as the nearest). The product derives them from the record key.
 pub fn columns(count: usize, height: usize, seed: u64) -> Vec<u32> {
     (0..count)
         .map(|index| column(seed, height, index))
@@ -42,7 +42,8 @@ pub(crate) fn column(seed: u64, height: usize, index: usize) -> u32 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;
-    let mask = (1_u32 << height) - 1;
+    let height = height.clamp(1, 32) as u32;
+    let mask = u32::MAX >> (32 - height);
     ((z as u32) & mask) | 1 | (1 << (height - 1))
 }
 
@@ -395,7 +396,8 @@ fn viterbi(
 }
 
 /// Reads `length` message bits from stego parities. The reader must use the same `length`,
-/// `segment` and number of elements as the writer.
+/// `segment` and number of elements as the writer; with fewer `columns` than elements it reads
+/// nothing, and a height outside 1 to 32 is taken as the nearest.
 pub fn binary_extract(
     stego: &[u8],
     length: usize,
@@ -403,7 +405,11 @@ pub fn binary_extract(
     height: usize,
     segment: usize,
 ) -> Vec<u8> {
-    let (n, mask) = (stego.len(), (1_usize << height) - 1);
+    let n = stego.len();
+    if columns.len() < n {
+        return Vec::new();
+    }
+    let mask = u32::MAX >> (32 - height.clamp(1, 32) as u32);
     let segment = segment.max(1);
     let mut message = Vec::with_capacity(length.min(n));
     let mut state = 0_usize;
@@ -415,7 +421,7 @@ pub fn binary_extract(
         let end = bit_end(k, n, length);
         for j in start..end {
             if stego[j] & 1 == 1 {
-                state ^= columns[j] as usize & mask;
+                state ^= (columns[j] & mask) as usize;
             }
         }
         message.push((state & 1) as u8);

@@ -479,6 +479,31 @@ pub(crate) fn quorum(parts: Vec<Part>) -> Result<Quorum, NoQuorum> {
 
 #[cfg(test)]
 mod tests {
+    /// Bytes of every length up to `most` from a SplitMix64 stream, `count` of them.
+    fn noise(count: usize, most: usize) -> Vec<Vec<u8>> {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        (0..count)
+            .map(|_| {
+                let length = (next() % (most as u64 + 1)) as usize;
+                (0..length).map(|_| next() as u8).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn any_bytes_parse_without_a_fault() {
+        for bytes in noise(20_000, 200) {
+            let _ = Part::parse(&bytes);
+        }
+    }
+
     use super::*;
     use crate::record::tests::Counter;
 

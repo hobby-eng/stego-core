@@ -3,3 +3,5 @@
 /test-results/
 /tmp/
 __pycache__/
+# Audit evidence stays local (the workspace audit procedure).
+docs/audits/*-evidence/

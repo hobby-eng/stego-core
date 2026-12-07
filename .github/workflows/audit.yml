@@ -20,7 +20,7 @@ on:
   schedule:
     - cron: "41 4 * * 1"
   workflow_dispatch:
-  # A release workflow runs it on the tagged commit before it packages it.
+  # A release workflow, once there is one, runs it on the tagged commit before it packages it.
   workflow_call:
 
 concurrency:

@@ -474,6 +474,38 @@ fn aad(set: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// Bytes of every length up to `most` from a SplitMix64 stream, `count` of them.
+    fn noise(count: usize, most: usize) -> Vec<Vec<u8>> {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        (0..count)
+            .map(|_| {
+                let length = (next() % (most as u64 + 1)) as usize;
+                (0..length).map(|_| next() as u8).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn any_payloads_are_judged_without_a_fault() {
+        let pieces = noise(3_000, 160);
+        for set in pieces.chunks(3) {
+            let payloads: Vec<(usize, &[u8])> = set
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i + 1, p.as_slice()))
+                .collect();
+            let _ = form(&payloads);
+            let _ = join(&payloads, b"set");
+        }
+    }
+
     use super::*;
     use crate::record::tests::Counter;
 

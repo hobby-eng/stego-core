@@ -1,0 +1,2 @@
+# The checks crate's own settings, apart from the library's list of disallowed calls.
+too-many-lines-threshold = 150

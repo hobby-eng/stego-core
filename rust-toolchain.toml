@@ -1,6 +1,13 @@
 [toolchain]
 channel = "1.100.1"
 profile = "minimal"
-# The browser binding and the release targets of the desktop systems, for clippy.
-targets = ["wasm32-unknown-unknown", "x86_64-pc-windows-gnu", "aarch64-apple-darwin"]
+# The browser binding, the desktop systems, Android and iOS, for clippy; the browser build runs in
+# Node.
+targets = [
+  "wasm32-unknown-unknown",
+  "x86_64-pc-windows-gnu",
+  "aarch64-apple-darwin",
+  "aarch64-linux-android",
+  "aarch64-apple-ios",
+]
 components = ["rustfmt", "clippy"]
