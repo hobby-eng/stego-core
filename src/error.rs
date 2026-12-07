@@ -68,7 +68,9 @@ pub enum StegoError {
     PasswordCharacter,
     /// The original and the decoy use the same password.
     PasswordsEqual,
-    /// A file name is empty, too long or holds a path separator or control character.
+    /// A file name is not one every system saves as it is: empty, longer than 255 bytes, with a
+    /// folder separator or another character Windows reserves (`: * ? " < > |`), a control or
+    /// format character, a dot or space at its end, or a Windows device name (`CON`, `COM1` …).
     FileName,
     /// The message is empty.
     MessageEmpty,
@@ -213,7 +215,7 @@ impl fmt::Display for StegoError {
             Self::PasswordCharacter => "the password holds a control character",
             Self::PasswordsEqual => "the decoy password must differ from the secret's password",
             Self::FileName => {
-                "the file name is empty, too long or holds a path or control character"
+                "the file name cannot be saved as it is on every system: it is empty or too long, holds a character such as / \\ : * ? \" < > | or an invisible one, ends in a dot or space, or is a device name such as CON; rename the file"
             }
             Self::MessageEmpty => "the message is empty",
             Self::MessageLong => "the message does not fit into this photo in this mode",

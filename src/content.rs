@@ -43,7 +43,11 @@ impl Content {
         Self::new(Kind::Text, "", text.as_bytes(), false)
     }
 
-    /// A file's bytes with its name. `name` is the bare file name, without any folder.
+    /// A file's bytes with its name. `name` is the bare file name, without any folder, that
+    /// every system can save as it is: no `/ \ : * ? " < > |`, no control or format character
+    /// (an invisible mark, or a right-to-left override that would hide the real extension), no
+    /// Windows device name (`CON`, `NUL`, `COM1` …, with any extension), and no dot or space at
+    /// its end.
     ///
     /// # Errors
     ///
@@ -167,7 +171,15 @@ impl Content {
             KIND_TEXT if name.is_empty() && std::str::from_utf8(data).is_ok() => {
                 Self::new(Kind::Text, "", data, true).ok()
             }
-            KIND_FILE if usable_name(name) => Self::new(Kind::File, name, data, true).ok(),
+            // A name an earlier version took, or a forged one, comes back made safe rather
+            // than losing the message: a host saves it as it is.
+            KIND_FILE => {
+                let mut safe = [0_u8; SAFE_NAME_BYTES];
+                let content = safe_name(name, &mut safe)
+                    .and_then(|name| Self::new(Kind::File, name, data, true).ok());
+                safe.zeroize();
+                content
+            }
             _ => None,
         }
     }
@@ -201,19 +213,215 @@ impl fmt::Debug for Content {
     }
 }
 
+/// Bytes of a name made safe: one more than the longest name, for the mark before a device name.
+const SAFE_NAME_BYTES: usize = FILE_NAME_MAX + 1;
+
+/// Whether `name` is a bare file name that every system saves as it is.
 fn usable_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= FILE_NAME_MAX
-        && name != "."
-        && name != ".."
-        && !name
-            .chars()
-            .any(|c| c == '/' || c == '\\' || c.is_control())
+        && !name.chars().any(forbidden)
+        && !name.ends_with(['.', ' '])
+        && !device(name)
+}
+
+/// A character no file name may hold on some system: a folder separator, one Windows reserves,
+/// a control character, or a format character (Unicode category Cf) or line separator, which
+/// shows nothing and may reverse the text around it.
+fn forbidden(c: char) -> bool {
+    matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{600}'..='\u{605}'
+                | '\u{61c}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{890}'..='\u{891}'
+                | '\u{8e2}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
+        )
+}
+
+/// Whether `name` is a Windows device name, which no folder can hold as a file: `CON`, `PRN`,
+/// `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0` to `COM9` and `LPT0` to `LPT9` (with the superscript
+/// digits too), with any extension and any case.
+fn device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let numbered = |prefix: &str| {
+        stem.get(..3)
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            && stem.get(3..).is_some_and(|digit| {
+                digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit()
+                    || matches!(digit, "\u{b9}" | "\u{b2}" | "\u{b3}")
+            })
+    };
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        || numbered("COM")
+        || numbered("LPT")
+}
+
+/// `name` made into one [`usable_name`] takes, in `out`: each forbidden character as `_`, a dot or
+/// space at the end as `_`, a device name or an empty one after `_`. `None` only if no such name could be made.
+fn safe_name<'a>(name: &str, out: &'a mut [u8; SAFE_NAME_BYTES]) -> Option<&'a str> {
+    let mut length = 0;
+    let mut put = |bytes: &[u8], length: &mut usize| -> Option<()> {
+        out.get_mut(*length..*length + bytes.len())?
+            .copy_from_slice(bytes);
+        *length += bytes.len();
+        Some(())
+    };
+    if name.is_empty() || device(name) {
+        put(b"_", &mut length)?;
+    }
+    let mut buffer = [0_u8; 4];
+    for c in name.chars() {
+        let c = if forbidden(c) { '_' } else { c };
+        put(c.encode_utf8(&mut buffer).as_bytes(), &mut length)?;
+    }
+    buffer.zeroize();
+    // The mark before a device name may take one byte past the longest name: its last character
+    // goes.
+    while length > FILE_NAME_MAX {
+        length -= 1;
+        while length > 0 && out.get(length).is_some_and(|byte| byte & 0xC0 == 0x80) {
+            length -= 1;
+        }
+    }
+    while length > 0 && matches!(out.get(length - 1), Some(b'.' | b' ')) {
+        out[length - 1] = b'_';
+    }
+    let safe = std::str::from_utf8(out.get(..length)?).ok()?;
+    usable_name(safe).then_some(safe)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_name_must_be_one_every_system_saves_as_it_is() {
+        for name in [
+            "seed.txt",
+            "Сид фразы.txt",
+            "CONSOLE.txt",
+            "COM10",
+            ".hidden",
+            "a b",
+        ] {
+            assert!(Content::file(name, b"x".to_vec()).is_ok(), "{name:?}");
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "C:evil.exe",
+            "a.txt:stream",
+            "what?",
+            "a*b",
+            "CON",
+            "con.txt",
+            "NUL ",
+            "COM1",
+            "lpt9.log",
+            "COM\u{b9}",
+            "CONIN$",
+            "conout$.txt",
+            "name.",
+            "name ",
+            "photo\u{202e}gpj.exe",
+            "zero\u{200b}width",
+            "line\u{2028}break",
+            "tab\tname",
+        ] {
+            assert_eq!(
+                Content::file(name, b"x".to_vec()).err(),
+                Some(StegoError::FileName),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unsafe_name_read_back_is_made_safe() {
+        // A record written by an earlier version, or forged, with a name a host could not save.
+        let encoded = |name: &str| {
+            let mut bytes = vec![KIND_FILE, name.len() as u8];
+            bytes.extend(name.as_bytes());
+            bytes.extend(b"data");
+            bytes
+        };
+        for (name, safe) in [
+            ("C:evil.exe", "C_evil.exe"),
+            ("a/b", "a_b"),
+            ("CON", "_CON"),
+            ("nul.txt", "_nul.txt"),
+            ("CONOUT$.txt", "_CONOUT$.txt"),
+            ("name.", "name_"),
+            ("photo\u{202e}gpj.exe", "photo_gpj.exe"),
+            ("", "_"),
+            ("..", "._"),
+            ("seed.txt", "seed.txt"),
+        ] {
+            let content = Content::decode(&encoded(name)).unwrap();
+            assert_eq!(content.name(), safe, "{name:?}");
+            assert_eq!(content.bytes(), b"data");
+        }
+        let longest = "a".repeat(FILE_NAME_MAX);
+        let content = Content::decode(&encoded(&format!("CON.{}", &longest[4..]))).unwrap();
+        assert_eq!(content.name().len(), FILE_NAME_MAX);
+        assert!(content.name().starts_with("_CON."));
+    }
+
+    /// Bytes of every length up to `most` from a SplitMix64 stream, `count` of them.
+    fn noise(count: usize, most: usize) -> Vec<Vec<u8>> {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        (0..count)
+            .map(|_| {
+                let length = (next() % (most as u64 + 1)) as usize;
+                (0..length).map(|_| next() as u8).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn any_bytes_decode_without_a_fault_and_what_decodes_encodes_back() {
+        for mut bytes in noise(20_000, 300) {
+            // Half of them start as this version's kinds do, so that the names are reached.
+            if let Some(kind) = bytes.first_mut() {
+                *kind = 1 + *kind % 2;
+            }
+            if let Some(content) = Content::decode(&bytes) {
+                let again = Content::decode(&content.encoded().unwrap()).unwrap();
+                assert!(again.same_as(&content));
+            }
+        }
+    }
 
     #[test]
     fn a_file_survives_encoding_with_its_name() {
