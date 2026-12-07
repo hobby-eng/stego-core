@@ -158,8 +158,9 @@ pub(crate) enum Assembly {
     /// Parts are missing: `found` of the `needed`.
     Incomplete { found: usize, needed: usize },
     /// Two parts claim the same number with different contents, or the parts of a k-of-n set
-    /// do not agree with each other.
-    Conflict,
+    /// do not agree with each other: the photos, by their places among those given, that the
+    /// parts show to disagree, where they tell.
+    Conflict(Vec<usize>),
     /// The parts opened under the password but are not in a form this version writes.
     Unsupported,
     /// The system gave no memory for joining them.
@@ -232,10 +233,11 @@ fn distinct(set: &[Part]) -> usize {
     set.chunk_by(|a, b| a.index == b.index).count()
 }
 
-/// Why the parts of one set do not give its message.
+/// Why the parts of one set do not give its message; a conflict names the photos, by their
+/// places among those given, that the parts show to disagree.
 enum Flawed {
     Incomplete { found: usize, needed: usize },
-    Conflict,
+    Conflict(Vec<usize>),
     Unsupported,
     Memory,
 }
@@ -244,7 +246,7 @@ impl From<Flawed> for Assembly {
     fn from(flawed: Flawed) -> Self {
         match flawed {
             Flawed::Incomplete { found, needed } => Self::Incomplete { found, needed },
-            Flawed::Conflict => Self::Conflict,
+            Flawed::Conflict(photos) => Self::Conflict(photos),
             Flawed::Unsupported => Self::Unsupported,
             Flawed::Memory => Self::Memory,
         }
@@ -261,6 +263,8 @@ struct Checked {
     issued: u16,
     /// The photos every part was read from, the copies of one part included.
     members: Vec<usize>,
+    /// The number of every part read and the photo it was read from, the copies included.
+    copies: Vec<(u16, usize)>,
 }
 
 impl Checked {
@@ -272,24 +276,40 @@ impl Checked {
     }
 }
 
+/// The photos, by their places among those given, that carry a part of one of these numbers, of
+/// the parts read (`copies`: each part's number and photo).
+fn photos_of(copies: &[(u16, usize)], numbers: &[usize]) -> Vec<usize> {
+    let mut photos: Vec<usize> = copies
+        .iter()
+        .filter(|(index, _)| numbers.contains(&usize::from(*index)))
+        .map(|&(_, source)| source)
+        .collect();
+    photos.sort_unstable();
+    photos
+}
+
 /// Checks the parts of one set, sorted by number, before anything is made of them.
 fn check(mut set: Vec<Part>) -> Result<Checked, Flawed> {
     // What every copy says is taken before the copies are dropped, so that the answer does not
     // depend on the order the photos were given in.
     let members: Vec<usize> = set.iter().map(|p| p.source).collect();
+    let copies: Vec<(u16, usize)> = set.iter().map(|p| (p.index, p.source)).collect();
     let issued = set.iter().map(|p| p.count).max().unwrap_or(0);
     let fewest = set.iter().map(|p| p.count).min().unwrap_or(0);
     // The same part read twice (the same photo under two names) counts once; two different
-    // parts under one number are a conflict, never a silent choice.
-    let mut conflict = false;
+    // parts under one number are a conflict, never a silent choice, and every photo that carries
+    // a part of that number is named.
+    let mut conflicting = Vec::new();
     set.dedup_by(|a, b| {
         let same_place = a.index == b.index;
-        conflict |= same_place && a.payload != b.payload;
+        if same_place && a.payload != b.payload {
+            conflicting.push(usize::from(a.index));
+        }
         same_place
     });
     let first = set.first().ok_or(Flawed::Unsupported)?;
-    if conflict {
-        return Err(Flawed::Conflict);
+    if !conflicting.is_empty() {
+        return Err(Flawed::Conflict(photos_of(&copies, &conflicting)));
     }
     if first.scheme != THRESHOLD {
         let needed = usize::from(first.count);
@@ -298,6 +318,7 @@ fn check(mut set: Vec<Part>) -> Result<Checked, Flawed> {
             needed,
             issued,
             members,
+            copies,
         });
     }
     // What a k-of-n set needs is in its payloads, which are checked before they are believed.
@@ -307,7 +328,7 @@ fn check(mut set: Vec<Part>) -> Result<Checked, Flawed> {
         .collect();
     let needed = match threshold::form(&payloads) {
         threshold::Form::Agreed { needed } => needed,
-        threshold::Form::Inconsistent => return Err(Flawed::Conflict),
+        threshold::Form::Inconsistent => return Err(Flawed::Conflict(Vec::new())),
         threshold::Form::Malformed => return Err(Flawed::Unsupported),
     };
     // No writer issues fewer photos than the set needs.
@@ -319,6 +340,7 @@ fn check(mut set: Vec<Part>) -> Result<Checked, Flawed> {
         needed,
         issued,
         members,
+        copies,
     })
 }
 
@@ -341,8 +363,12 @@ fn message(set: &Checked) -> Result<Plain, Flawed> {
         threshold::Joined::Message(encoded) => Ok(encoded),
         threshold::Joined::Malformed => Err(Flawed::Unsupported),
         threshold::Joined::Memory => Err(Flawed::Memory),
-        // Enough authenticated parts that do not open together: report it, never "nothing".
-        threshold::Joined::Inconsistent | threshold::Joined::Unreadable => Err(Flawed::Conflict),
+        // Enough authenticated parts that do not open together: report it, never "nothing", with
+        // the photos whose parts the spare ones show wrong.
+        threshold::Joined::Inconsistent { wrong } => {
+            Err(Flawed::Conflict(photos_of(&set.copies, &wrong)))
+        }
+        threshold::Joined::Unreadable => Err(Flawed::Conflict(Vec::new())),
     }
 }
 
@@ -433,7 +459,7 @@ pub(crate) fn quorum(parts: Vec<Part>) -> Result<Quorum, NoQuorum> {
     }
     let flaw = |flawed| match flawed {
         Flawed::Incomplete { found, needed } => NoQuorum::Incomplete { found, needed },
-        Flawed::Conflict => NoQuorum::Conflict,
+        Flawed::Conflict(_) => NoQuorum::Conflict,
         Flawed::Unsupported => NoQuorum::Unsupported,
         Flawed::Memory => NoQuorum::Memory,
     };
@@ -478,11 +504,14 @@ mod tests {
             Some(Assembly::Memory)
         ));
         assert!(matches!(
-            picked(vec![set(Assembly::Memory), set(Assembly::Conflict)]),
+            picked(vec![
+                set(Assembly::Memory),
+                set(Assembly::Conflict(Vec::new()))
+            ]),
             Some(Assembly::Memory)
         ));
         assert!(matches!(
-            picked(vec![set(short()), set(Assembly::Conflict)]),
+            picked(vec![set(short()), set(Assembly::Conflict(Vec::new()))]),
             Some(Assembly::Incomplete { .. })
         ));
         let whole = Assembly::Complete(Content::text("whole").unwrap());
@@ -732,6 +761,38 @@ mod tests {
             Part::parse(&first[1]).unwrap(),
             Part::parse(&forged).unwrap(),
         ];
-        assert!(matches!(outcome(read), Some(Assembly::Conflict)));
+        assert!(matches!(outcome(read), Some(Assembly::Conflict(_))));
+    }
+
+    /// A conflict names the photos at fault by their places among those given: both photos of two
+    /// parts under one number, and in a k-of-n set with two spare photos the one whose key share
+    /// is wrong, given in another order than its number.
+    #[test]
+    fn a_conflict_names_the_photos_at_fault() {
+        let content = Content::text("abandon ability able").unwrap();
+        let read = |given: &[Vec<u8>]| {
+            let parts = given
+                .iter()
+                .enumerate()
+                .map(|(source, bytes)| Part {
+                    source,
+                    ..Part::parse(bytes).unwrap()
+                })
+                .collect();
+            outcome(parts)
+        };
+        let split = spread(&content, &[1, 1], None, &mut Counter(5)).unwrap();
+        let mut forged = split[1].to_vec();
+        if let Some(last) = forged.last_mut() {
+            *last ^= 1;
+        }
+        let given = [split[0].to_vec(), split[1].to_vec(), forged];
+        assert!(matches!(read(&given), Some(Assembly::Conflict(photos)) if photos == [1, 2]));
+        let set = spread(&content, &[1; 5], Some(3), &mut Counter(6)).unwrap();
+        let mut given: Vec<Vec<u8>> = set.iter().map(|part| part.to_vec()).collect();
+        given.swap(0, 4);
+        // A byte of the key share's value: after the threshold, the share's length and number.
+        given[2][PART_HEADER + 4 + 5] ^= 1;
+        assert!(matches!(read(&given), Some(Assembly::Conflict(photos)) if photos == [2]));
     }
 }

@@ -173,19 +173,22 @@ fn parallel_map<J: Sync, R: Send>(
         return jobs.iter().map(f).collect();
     }
     let per = jobs.len().div_ceil(workers.min(jobs.len()));
-    let strict = crate::strict::required();
+    // What the strict work on this thread requires, this crate's or a host's own, read here for
+    // the threads it starts, which secret-protection-core leaves to their starter.
+    let required = crate::protect::strict_required();
+    let strict = (!required.is_empty()).then_some(required.as_slice());
     std::thread::scope(|scope| {
         let spawned: Vec<_> = jobs
             .chunks(per)
             .map(|chunk| {
                 let work = move || chunk.iter().map(f).collect::<Vec<R>>();
                 let job = move || {
-                    if strict {
-                        return crate::strict::helper(work);
+                    if let Some(required) = strict {
+                        return crate::strict::helper(required, work);
                     }
                     // The system may keep a finished thread's stack for the next thread: it is
                     // overwritten first.
-                    Some((Ok(crate::protect::with_cleared_stack(work)), None))
+                    (Some(Ok(crate::protect::with_cleared_stack(work))), None)
                 };
                 // A test refuses the threads it names, as a system may.
                 #[cfg(test)]
@@ -200,20 +203,23 @@ fn parallel_map<J: Sync, R: Send>(
             .collect();
         // Each worker in turn is joined, the refusals it met noted, or its jobs run here where the
         // system gave it no thread or no protected stack, a panic kept; then the first panic in
-        // job order, this module's or the host monitor's, is passed on unchanged.
+        // job order, this module's or the host monitor's, is passed on unchanged. A worker refused
+        // a page gives back nothing, as strict work does: its answer is settled and its panic, if
+        // any, lost to it, and its jobs run here only to the first checkpoint, which stops them.
         let mut failed = false;
         let done: Vec<_> = spawned
             .into_iter()
             .map(|(chunk, handle)| {
-                let results = match handle.map(|h| h.join()) {
-                    Some(Ok(Some((results, refusal)))) => {
-                        crate::strict::note_refusal(refusal);
-                        results
-                    }
+                let joined = handle.map(|h| h.join());
+                if let Some(Ok((_, refusal))) = &joined {
+                    crate::strict::note_refusal(*refusal);
+                }
+                let results = match joined {
+                    Some(Ok((Some(results), _))) => results,
                     Some(Err(panic)) => Err(panic),
                     // After a panic, which is passed on, a refused thread's jobs need not run.
-                    Some(Ok(None)) | None if failed => Ok(Vec::new()),
-                    Some(Ok(None)) | None => {
+                    Some(Ok((None, _))) | None if failed => Ok(Vec::new()),
+                    Some(Ok((None, _))) | None => {
                         let here = || chunk.iter().map(f).collect::<Vec<R>>();
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(here))
                     }
@@ -955,7 +961,47 @@ mod tests {
                     break;
                 }
             }
+            assert!(helped.load(Relaxed), "no run had a helper thread");
         }
+    }
+
+    /// A page that secret-protection-core itself refuses on a thread of a strict job, past the
+    /// lock limit and with no test's simulation, is the job's answer. The page is asked for only
+    /// off the job's thread, so the chunk that then runs there is not refused: the answer can come
+    /// only from the helper.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_workers_real_refusal_is_the_answer() {
+        use crate::StegoError;
+        use crate::protect::Guarantee;
+        use crate::strict::tests::past_the_lock_limit;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let Some(past) = past_the_lock_limit() else {
+            return;
+        };
+        let helped = AtomicBool::new(false);
+        for _ in 0..20 {
+            let answer = crate::strict::strict(|| {
+                let main = std::thread::current().id();
+                let take = |job: &u8| {
+                    if *job == 1 && std::thread::current().id() != main {
+                        helped.store(true, Relaxed);
+                        return crate::strict::zeroed(past).is_ok();
+                    }
+                    true
+                };
+                Ok(parallel_map(&[0_u8, 1], &take, 2))
+            });
+            // Another test's locked stacks may leave the helper none; then the case runs again.
+            if helped.load(Relaxed) {
+                assert_eq!(
+                    answer.map(|_| ()),
+                    Err(StegoError::NotGuaranteed(Guarantee::Locked))
+                );
+                return;
+            }
+        }
+        panic!("no run had a helper thread");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1051,6 +1097,7 @@ mod tests {
                     break;
                 }
             }
+            assert!(helped.load(Relaxed), "no run had a helper thread");
         }
     }
 

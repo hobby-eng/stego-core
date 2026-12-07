@@ -36,7 +36,13 @@ pub enum Reading {
     Complete(Revealed),
     /// Two photos carry different parts under one number, or the parts do not agree: photos of
     /// two different sets were mixed, or one was altered.
-    Conflict,
+    Conflict {
+        /// The photos, by their places among those given, whose parts disagree with the rest:
+        /// those that carry two different parts under one number, or the parts of a k-of-n set
+        /// that its spare photos show wrong, two spare photos for each. Empty where the parts do
+        /// not tell which, as with no spare photo.
+        photos: Vec<usize>,
+    },
     /// The password opened a record, so it is right, but what the record holds is not in a form
     /// this version reads, as a record of another version of the program would be. The tag
     /// says the record is whole, not who wrote it.
@@ -139,6 +145,9 @@ pub(crate) fn reading_behind(
     watching: Watching<'_>,
 ) -> Result<Reading, StegoError> {
     crate::strict::check_given([outer.lacking(), inner.lacking()])?;
+    // In a browser module, the decoy's stretch too; reading counts the secret's.
+    #[cfg(target_arch = "wasm32")]
+    check_memory(covers, outer.work())?;
     read(
         covers,
         inner.work(),
@@ -207,6 +216,20 @@ impl<'a> Watching<'a> {
     }
 }
 
+/// Refuses before any work a set too large for a browser module, with a stretch of `work`: the
+/// module cannot recover from a failed allocation.
+#[cfg(target_arch = "wasm32")]
+fn check_memory(covers: &[&Cover], work: WorkFactor) -> Result<(), StegoError> {
+    let parts = covers
+        .iter()
+        .map(|c| crate::memory::reading(c.jpeg().sizes()));
+    if crate::memory::fits_browser(parts, work) {
+        Ok(())
+    } else {
+        Err(StegoError::Memory)
+    }
+}
+
 /// Opens one record per photo with `open_cover`, given the photo and its number of how many, and
 /// puts the parts together. `work` is the password work the report names, `locked` whether every
 /// password lay in locked pages.
@@ -219,16 +242,8 @@ pub(crate) fn read(
     if covers.is_empty() || covers.len() > CARRIERS_MAX {
         return Err(StegoError::Carriers);
     }
-    // A browser module cannot recover from a failed allocation: a set too large for it is
-    // refused before any work.
     #[cfg(target_arch = "wasm32")]
-    if !crate::memory::fits_browser(
-        covers
-            .iter()
-            .map(|c| crate::memory::reading(c.jpeg().sizes())),
-    ) {
-        return Err(StegoError::Memory);
-    }
+    check_memory(covers, work)?;
     let watch = Watch::start();
     let mut parts = Vec::new();
     let mut files = Vec::new();
@@ -281,7 +296,7 @@ pub(crate) fn read(
     };
     Ok(match outcome {
         Assembly::Incomplete { found, needed } => Reading::Incomplete { found, needed },
-        Assembly::Conflict => Reading::Conflict,
+        Assembly::Conflict(photos) => Reading::Conflict { photos },
         Assembly::Unsupported => Reading::Unsupported,
         Assembly::Memory => return Err(StegoError::Memory),
         Assembly::Complete(content) => {

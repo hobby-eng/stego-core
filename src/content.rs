@@ -91,7 +91,6 @@ impl Content {
         data.push(bytes)?;
         let mut held = pages(name.len())?;
         held.push(name.as_bytes())?;
-        crate::plain::note(data.is_locked() && held.is_locked());
         Ok(Self {
             kind,
             name: held,

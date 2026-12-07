@@ -1,11 +1,12 @@
-//! The strict mode: a job run on a stack of its own in protected pages, in which every page a
-//! secret goes in must be protected as the mode requires, or the job is refused before the first
-//! secret byte is written there. Every page for a secret the crate makes comes from here.
+//! The strict mode: a job run as secret-protection-core's strict work, on a stack of its own in
+//! protected pages, in which every page a secret goes in must be protected as the mode requires,
+//! or the job is refused before the first secret byte is written there. That crate refuses its own
+//! buffers; this module adds what it does not see: the passwords and messages a host gives, the
+//! threads a job starts, and each job's own answer. Every page for a secret the crate makes comes
+//! from here.
 
 use crate::StegoError;
-use crate::protect::{
-    Guarantee, Secret, SecretError, StackError, StackProperties, WorkArea, run_on_protected_stack,
-};
+use crate::protect::{Guarantee, Nfkd, Secret, StackError, StrictError, WorkArea};
 use std::cell::Cell;
 
 thread_local! {
@@ -19,7 +20,9 @@ thread_local! {
         )
     )]
     static STRICT: Cell<bool> = const { Cell::new(false) };
-    /// The first guarantee a strict job found missing: its answer, whatever the job made of it.
+    /// The first guarantee a strict job found missing where secret-protection-core does not look:
+    /// in what the host gave, on a thread the job started, or on a page a test refuses. Its answer,
+    /// whatever the job made of it, as that crate's own refusals are.
     #[cfg_attr(
         target_os = "android",
         allow(
@@ -32,7 +35,7 @@ thread_local! {
 }
 
 /// What the strict mode requires of a page a secret goes in. Apple's systems keep no single page
-/// out of a dump; there only the process's own limit on dumps does, which the host sets.
+/// out of a dump; there the process's own limits on dumps must, which [`strict`] checks.
 const GUARANTEES: &[Guarantee] = if cfg!(target_vendor = "apple") {
     &[Guarantee::Locked, Guarantee::OutOfChildren]
 } else {
@@ -43,13 +46,6 @@ const GUARANTEES: &[Guarantee] = if cfg!(target_vendor = "apple") {
     ]
 };
 
-/// What the stack of a strict job, and of each thread it starts, must have.
-const STACK: StackProperties = StackProperties {
-    locked: true,
-    out_of_dumps: !cfg!(target_vendor = "apple"),
-    out_of_children: true,
-};
-
 /// Bytes of the stack a strict job runs on, and each thread it starts: several times the deepest
 /// frames of a job.
 pub(crate) const STACK_BYTES: usize = 1 << 20;
@@ -57,9 +53,10 @@ pub(crate) const STACK_BYTES: usize = 1 << 20;
 /// Runs `work` in the strict mode: on a stack of its own in locked pages kept out of child
 /// processes and dumps, wiped after, where every buffer this crate makes for a secret, and every
 /// password and message a job is given, must be protected so too, or the call answers
-/// [`StegoError::NotGuaranteed`] before a secret byte goes in. On Apple's systems only the host's
-/// core limit keeps pages out of a dump; the BSDs' stacks lack protections; Windows and
-/// WebAssembly give no such stack. Each job answers a refusal it met. More in docs/TECHNICAL.md.
+/// [`StegoError::NotGuaranteed`] before a secret byte goes in. On Apple's systems, which keep no
+/// single page out of a dump, the process must write none (both core limits 0); the BSDs' stacks
+/// lack protections; WebAssembly gives no such stack. Each job answers a refusal it met. More in
+/// docs/TECHNICAL.md.
 ///
 /// # Errors
 ///
@@ -73,36 +70,53 @@ pub fn strict<R: Send>(
     if required() {
         return job(work);
     }
+    #[cfg(target_vendor = "apple")]
+    if !crate::protect::core_dumps_off() {
+        return Err(StegoError::NotGuaranteed(Guarantee::OutOfDumps));
+    }
     let run = || {
         let _scope = Scope::enter();
         answer(work())
     };
-    match run_on_protected_stack(STACK_BYTES, STACK, run) {
-        Ok(run) => run.value,
-        Err(StackError::NotProtected(has)) => Err(StegoError::NotGuaranteed(
-            lacking(has.locked, has.out_of_dumps, has.out_of_children).unwrap_or(Guarantee::Locked),
-        )),
-        Err(StackError::Unsupported) => Err(StegoError::StrictUnavailable),
+    settled(crate::protect::strict(GUARANTEES, STACK_BYTES, run))
+}
+
+/// The answer of strict work that gives a job's answer.
+fn settled<R>(done: Result<Result<R, StegoError>, StrictError>) -> Result<R, StegoError> {
+    match done {
+        Ok(done) => done,
+        Err(StrictError::NotGuaranteed(guarantee)) => Err(StegoError::NotGuaranteed(guarantee)),
+        Err(StrictError::Stack(StackError::Unsupported)) => Err(StegoError::StrictUnavailable),
         Err(_) => Err(StegoError::Memory),
     }
 }
 
-/// Runs `work` for a thread a strict job starts, on a protected stack of its own and strict
-/// there too, and gives back the first refusal it met with its result, or with its panic, which
-/// the caller passes on once every thread's refusal is noted; `None` where the system gives no
-/// such stack, so that the job's own thread does the work.
+/// Runs `work` for a thread a strict job starts, as strict work of its own with what the job
+/// requires (`required`, read on the job's thread), and gives back its result, or its panic,
+/// which the caller passes on once every thread's refusal is noted, with the first refusal it
+/// met. No result where a page was refused there, or where the system gives no protected stack:
+/// the job's own thread then does the work, refused only for a page.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn helper<R: Send>(
+    required: &[Guarantee],
     work: impl FnOnce() -> R + Send,
-) -> Option<(std::thread::Result<R>, Option<Guarantee>)> {
+) -> (Option<std::thread::Result<R>>, Option<Guarantee>) {
+    let ran = std::sync::atomic::AtomicBool::new(false);
     let run = || {
+        ran.store(true, std::sync::atomic::Ordering::Relaxed);
         let _scope = Scope::enter();
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
         (done, REFUSED.with(Cell::get))
     };
-    run_on_protected_stack(STACK_BYTES, STACK, run)
-        .ok()
-        .map(|run| run.value)
+    match crate::protect::strict(required, STACK_BYTES, run) {
+        Ok((done, refusal)) => (Some(done), refusal),
+        Err(StrictError::NotGuaranteed(guarantee))
+            if ran.load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            (None, Some(guarantee))
+        }
+        Err(_) => (None, None),
+    }
 }
 
 /// Records on this thread a refusal a helper thread met.
@@ -121,24 +135,36 @@ pub(crate) fn required() -> bool {
 /// Whether the strict job running on this thread was refused a page: its answer is settled, so
 /// its next checkpoint stops it.
 pub(crate) fn refused_yet() -> bool {
-    REFUSED.with(Cell::get).is_some()
+    REFUSED.with(Cell::get).is_some() || crate::protect::strict_refused().is_some()
 }
 
 /// Runs one job of the crate's interface. In a strict call it answers a refusal it met itself,
 /// whatever it made of it, and is not stopped by one an earlier job met; the call answers both.
-pub(crate) fn job<R>(work: impl FnOnce() -> Result<R, StegoError>) -> Result<R, StegoError> {
-    /// Gives the enclosing call back its refusal, with the job's added, when a panic unwinds too.
-    struct Keep(Option<Guarantee>);
+/// So it is strict work of its own inside the call's, which secret-protection-core runs in place.
+/// In a host's own strict work of that crate the job answers a refusal its threads met as well,
+/// and leaves nothing behind on the host's thread.
+pub(crate) fn job<R: Send>(
+    work: impl FnOnce() -> Result<R, StegoError> + Send,
+) -> Result<R, StegoError> {
+    /// Gives the enclosing call of this crate back its refusal, with the job's added, when a
+    /// panic unwinds too; outside one, what was there before.
+    struct Keep(Option<Guarantee>, bool);
     impl Drop for Keep {
         fn drop(&mut self) {
-            REFUSED.with(|refused| refused.set(self.0.or(refused.get())));
+            REFUSED.with(|refused| {
+                refused.set(if self.1 {
+                    self.0.or(refused.get())
+                } else {
+                    self.0
+                });
+            });
         }
     }
-    if !required() {
+    if !strict_work() {
         return work();
     }
-    let _keep = Keep(REFUSED.with(|refused| refused.replace(None)));
-    answer(work())
+    let _keep = Keep(REFUSED.with(|refused| refused.replace(None)), required());
+    settled(crate::protect::strict(&[], STACK_BYTES, || answer(work())))
 }
 
 /// A refusal is the job's answer: a reading that found no record where a page was refused might
@@ -214,7 +240,8 @@ pub(crate) fn lacking_in(secret: &Secret) -> Option<Guarantee> {
     reason = "the place that makes pages for secrets, each admitted"
 )]
 pub(crate) fn zeroed(length: usize) -> Result<Secret, StegoError> {
-    admitted(Secret::try_zeroed(length)?)
+    admitted()?;
+    Ok(Secret::try_zeroed(length)?)
 }
 
 /// An empty buffer for up to `capacity` bytes of a secret, refused as by [`zeroed`].
@@ -223,17 +250,25 @@ pub(crate) fn zeroed(length: usize) -> Result<Secret, StegoError> {
     reason = "the place that makes pages for secrets, each admitted"
 )]
 pub(crate) fn with_capacity(capacity: usize) -> Result<Secret, StegoError> {
-    admitted(Secret::try_with_capacity(capacity)?)
+    admitted()?;
+    Ok(Secret::try_with_capacity(capacity)?)
 }
 
 /// [`zeroed`] for bytes read from a photo already in memory, which bounds their size: like a
-/// `Vec`, it ends the process where the system gives no pages.
+/// `Vec`, it ends the process where the system gives no pages. In strict work it asks as
+/// [`zeroed`] does, so that a refusal comes back as an error, never as the unwind by which
+/// secret-protection-core refuses an infallible constructor, which a host built to abort on a
+/// panic would not survive.
 #[allow(
     clippy::disallowed_methods,
     reason = "the place that makes pages for secrets, each admitted"
 )]
 pub(crate) fn zeroed_for_reading(length: usize) -> Result<Secret, StegoError> {
-    admitted(Secret::zeroed(length))
+    if strict_work() {
+        return out_of_memory_ends(zeroed(length), length);
+    }
+    admitted()?;
+    Ok(Secret::zeroed(length))
 }
 
 /// [`with_capacity`] for bytes read from a photo already in memory, as [`zeroed_for_reading`].
@@ -242,7 +277,32 @@ pub(crate) fn zeroed_for_reading(length: usize) -> Result<Secret, StegoError> {
     reason = "the place that makes pages for secrets, each admitted"
 )]
 pub(crate) fn with_capacity_for_reading(capacity: usize) -> Result<Secret, StegoError> {
-    admitted(Secret::with_capacity(capacity))
+    if strict_work() {
+        return out_of_memory_ends(with_capacity(capacity), capacity);
+    }
+    admitted()?;
+    Ok(Secret::with_capacity(capacity))
+}
+
+/// Whether this thread runs strict work that requires a protection, this crate's or a host's own
+/// through secret-protection-core.
+fn strict_work() -> bool {
+    required() || !crate::protect::strict_required().is_empty()
+}
+
+/// Pages for bytes read from a photo, where the system gave none: the process ends, as a vector's
+/// allocation ends it, rather than a reading taking the shortage for a record that does not open.
+fn out_of_memory_ends(
+    pages: Result<Secret, StegoError>,
+    bytes: usize,
+) -> Result<Secret, StegoError> {
+    match pages {
+        Err(StegoError::Memory) => std::alloc::handle_alloc_error(
+            std::alloc::Layout::array::<u8>(bytes)
+                .unwrap_or_else(|_| std::alloc::Layout::new::<u8>()),
+        ),
+        other => other,
+    }
 }
 
 /// A work area of `bytes` bytes for a password's stretch, refused as by [`zeroed`].
@@ -251,44 +311,41 @@ pub(crate) fn with_capacity_for_reading(capacity: usize) -> Result<Secret, Stego
     reason = "the place that makes pages for secrets, each admitted"
 )]
 pub(crate) fn work_area(bytes: usize) -> Result<WorkArea, StegoError> {
-    admitted(WorkArea::new(bytes).ok_or(StegoError::Memory)?)
-}
-
-/// New pages for a secret, which a strict job takes only where they have every guarantee it
-/// requires; refused pages go back before a byte is written in them.
-trait Pages: Sized {
-    fn require(self, required: &[Guarantee]) -> Result<Self, SecretError>;
-}
-
-impl Pages for Secret {
-    fn require(self, required: &[Guarantee]) -> Result<Self, SecretError> {
-        Self::require(self, required)
-    }
-}
-
-impl Pages for WorkArea {
-    fn require(self, required: &[Guarantee]) -> Result<Self, SecretError> {
-        Self::require(self, required)
-    }
-}
-
-/// `pages`, unless a strict job requires a guarantee they lack.
-fn admitted<P: Pages>(pages: P) -> Result<P, StegoError> {
-    if !required() {
-        return Ok(pages);
-    }
-    #[cfg(test)]
-    if let Some(admit) = tests::simulated() {
-        return if admit {
-            Ok(pages)
-        } else {
-            Err(refused(Guarantee::Locked))
-        };
-    }
-    pages.require(GUARANTEES).map_err(|error| match error {
-        SecretError::NotGuaranteed(guarantee) => refused(guarantee),
-        other => other.into(),
+    admitted()?;
+    WorkArea::new(bytes).ok_or_else(|| match crate::protect::strict_refused() {
+        Some(guarantee) => StegoError::NotGuaranteed(guarantee),
+        None => StegoError::Memory,
     })
+}
+
+/// A password's NFKD in new pages, refused as by [`zeroed`].
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the place that makes pages for secrets, each admitted"
+)]
+pub(crate) fn nfkd(text: Nfkd<'_>) -> Result<Secret, StegoError> {
+    admitted()?;
+    Ok(text.write()?)
+}
+
+/// Whether new pages may be made: secret-protection-core's strict work refuses those it cannot
+/// protect itself; in a test whose pages are simulated, the one named is refused here.
+#[cfg_attr(
+    not(test),
+    allow(
+        clippy::unnecessary_wraps,
+        clippy::missing_const_for_fn,
+        reason = "a test's refusal"
+    )
+)]
+fn admitted() -> Result<(), StegoError> {
+    #[cfg(test)]
+    if required()
+        && let Some(false) = tests::simulated()
+    {
+        return Err(refused(Guarantee::Locked));
+    }
+    Ok(())
 }
 
 /// Refuses, in a strict job, a password or a message the host made in pages that lack a guarantee:
@@ -353,9 +410,9 @@ pub(crate) mod tests {
         done
     }
 
-    /// In a simulated job, whether the next page is taken; the protection of the real pages is
-    /// not looked at, so that a job runs under a lock limit below its stretch. The job's stack
-    /// is real, and is locked.
+    /// In a simulated job, whether the next page is taken: the refusal of a page that
+    /// secret-protection-core would refuse for real, at a place the test chooses. The real
+    /// pages are checked all the same, and the job's stack is real, and is locked.
     pub(crate) fn simulated() -> Option<bool> {
         SIMULATION.with(|simulation| {
             let (taken, refuse) = simulation.get()?;
@@ -376,7 +433,8 @@ pub(crate) mod tests {
     /// Whether this process may lock the stacks of a strict job and of two helper threads, with
     /// room to spare. Below the stack itself, as under the 64 KiB of many containers, a strict
     /// call is refused at its stack: that is checked, and the caller skips the rest. A system
-    /// whose stacks lack a protection, as the BSDs', refuses every strict call.
+    /// whose stacks lack a protection, as the BSDs', refuses every strict call; Apple's systems
+    /// refuse it while a crash could write a core dump, which CI turns off before the tests.
     #[cfg(unix)]
     pub(crate) fn room_to_lock() -> bool {
         #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
@@ -389,13 +447,7 @@ pub(crate) mod tests {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
-            let line = limits
-                .lines()
-                .find(|line| line.starts_with("Max locked memory"))
-                .unwrap();
-            let soft = line.split_whitespace().nth(3).unwrap();
-            let limit = soft.parse().unwrap_or(u64::MAX);
+            let limit = lock_limit();
             if limit < STACK_BYTES as u64 {
                 assert_eq!(
                     strict(|| Ok(())),
@@ -405,7 +457,45 @@ pub(crate) mod tests {
             limit >= 4 * STACK_BYTES as u64
         }
         #[cfg(target_vendor = "apple")]
-        true
+        {
+            if !crate::protect::core_dumps_off() {
+                assert_eq!(
+                    strict(|| Ok(())),
+                    Err(StegoError::NotGuaranteed(Guarantee::OutOfDumps))
+                );
+                return false;
+            }
+            true
+        }
+    }
+
+    /// The bytes this process may lock: the hard limit, to which secret-protection-core raises the
+    /// soft one before its first lock, or no limit where that crate tells none (`CAP_IPC_LOCK` in
+    /// the first user namespace, which it checks).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn lock_limit() -> u64 {
+        if crate::protect::lockable_bytes().is_none() {
+            return u64::MAX;
+        }
+        let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
+        let line = limits
+            .lines()
+            .find(|line| line.starts_with("Max locked memory"))
+            .unwrap();
+        line.split_whitespace()
+            .nth(4)
+            .unwrap()
+            .parse()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// A size past the lock limit that the system can still give, for a test of a real refusal;
+    /// none where there is no limit or so large a buffer would not be given at all.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn past_the_lock_limit() -> Option<usize> {
+        let past = lock_limit().checked_add(1 << 20)?;
+        let room = crate::protect::available_memory().unwrap_or(0);
+        (room_to_lock() && past.saturating_mul(2) <= room).then(|| usize::try_from(past).ok())?
     }
 
     /// Runs `job` in the strict mode with every page taken, then with the first page refused,
@@ -798,18 +888,69 @@ pub(crate) mod tests {
         assert_eq!(taken, Ok(64));
     }
 
-    /// Without a protected stack the job does not run at all.
-    #[cfg(not(unix))]
+    /// Pages past the lock limit are refused by secret-protection-core itself, with no test's
+    /// simulation: the job that asked for them answers the refusal, a later job in the same call
+    /// its own answer, and the call the refusal. It skips where no limit applies, or where so
+    /// large a buffer would not be given at all ([`past_the_lock_limit`]).
+    #[cfg(target_os = "linux")]
     #[test]
-    fn without_a_protected_stack_nothing_runs() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let ran = AtomicBool::new(false);
-        let job = strict(|| {
-            ran.store(true, Ordering::Relaxed);
+    fn pages_past_the_lock_limit_are_refused_for_real() {
+        let Some(past) = past_the_lock_limit() else {
+            return;
+        };
+        let refused = Err(StegoError::NotGuaranteed(Guarantee::Locked));
+        let call = strict(|| {
+            assert_eq!(job(|| zeroed(past).map(|_| ())), refused);
+            assert_eq!(job(|| Ok(7)), Ok(7));
             Ok(())
         });
-        assert_eq!(job, Err(StegoError::StrictUnavailable));
-        assert!(!ran.load(Ordering::Relaxed));
+        assert_eq!(call, refused);
+    }
+
+    /// Windows gives a strict job a stack of its own, locked and kept out of error reports, and
+    /// protected pages; a refusal there, as of a password made outside, is its answer.
+    #[cfg(windows)]
+    #[test]
+    fn windows_runs_a_strict_job() {
+        let caller = std::thread::current().id();
+        let (thread, taken) = strict(|| {
+            let taken = zeroed(64)?.as_bytes().len();
+            Ok((std::thread::current().id(), taken))
+        })
+        .unwrap();
+        assert_ne!(thread, caller);
+        assert_eq!(taken, 64);
+        let refused = strict(|| check_given([Some(Guarantee::Locked)]));
+        assert_eq!(refused, Err(StegoError::NotGuaranteed(Guarantee::Locked)));
+    }
+
+    /// A whole strict job on Windows: a message written into a photo, on two threads, and read
+    /// back, as an ordinary job writes and reads it.
+    #[cfg(all(windows, feature = "jpeg"))]
+    #[test]
+    fn windows_writes_and_reads_in_a_strict_job() {
+        use crate::{hide, reveal};
+        let cover = noisy(9, 256);
+        let password = Password::new("a public test password").unwrap();
+        let message = Content::text("abandon ability able").unwrap();
+        let given = crate::Secret {
+            content: &message,
+            password: &password,
+        };
+        let settings = Settings {
+            workers: 2,
+            ..Settings::default()
+        };
+        let write = || hide(&[&cover], &settings, given, None, &mut Counter(1));
+        let ordinary = light(write).unwrap();
+        let written = strict(|| light(write)).unwrap();
+        assert_eq!(written.files(), ordinary.files());
+        let back = Cover::new(written.files()[0].clone()).unwrap();
+        let Reading::Complete(found) = strict(|| light(|| reveal(&[&back], &password))).unwrap()
+        else {
+            panic!("the message was not read back")
+        };
+        assert!(found.content().same_as(&message));
     }
 
     #[test]

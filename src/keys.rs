@@ -105,7 +105,6 @@ impl Keys {
     ) -> Result<Self, StegoError> {
         let work = password.work();
         let mut root = crate::strict::zeroed(KEY_BYTES)?;
-        crate::plain::note(root.is_locked());
         stretch(
             password.bytes(),
             context,
@@ -142,7 +141,6 @@ impl Keys {
         let mut order = crate::strict::zeroed(KEY_BYTES)?;
         let mut coder = Zeroizing::new([0; 8]);
         let mut cipher = crate::strict::zeroed(KEY_BYTES)?;
-        crate::plain::note(order.is_locked() && cipher.is_locked());
         hkdf.expand_multi_info(&[ORDER_LABEL, &info], order.as_mut_bytes())
             .map_err(|_| StegoError::Crypto)?;
         hkdf.expand_multi_info(&[CODER_LABEL, &info], coder.as_mut())
@@ -226,23 +224,21 @@ pub(crate) fn stretch(
     };
     let parameters = Params::new(memory_kib, passes, KDF_LANES, Some(out.len()))
         .map_err(|_| StegoError::Crypto)?;
-    // A Block's alignment more, for an area on WebAssembly's heap, which aligns it less.
     let area_bytes = parameters
         .block_count()
         .checked_mul(Block::SIZE)
-        .and_then(|bytes| bytes.checked_add(align_of::<Block>()))
         .ok_or(StegoError::Memory)?;
     let mut area = crate::strict::work_area(area_bytes)?;
-    crate::plain::note_stretch(area.is_locked());
     let stretched = Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters)
         .hash_password_into_with_memory(password, salt, out, blocks(area.as_mut_slice()));
     area.as_mut_slice().zeroize();
     stretched.map_err(|_| StegoError::Crypto)
 }
 
-/// The area as Argon2 blocks, from its first byte where a Block may start: pages start on a page
-/// boundary, but WebAssembly's heap aligns less than a Block's 64. A deliberate copy of `blocks`
-/// in mhfe_core's `src/engine/native.rs`, which runs on pages only (CORE-10).
+/// The area as Argon2 blocks, from its first byte where a Block may start: a work area starts on
+/// a 4 KiB boundary on every system, WebAssembly's heap included, so that is its first byte; were
+/// it not, fewer Blocks would fit and Argon2 would refuse. A deliberate copy of `blocks` in
+/// mhfe_core's `src/engine/native.rs`, which runs on pages only (CORE-10).
 #[allow(
     unsafe_code,
     reason = "RustCrypto takes its memory as Blocks, and bytes become Blocks through a raw pointer"

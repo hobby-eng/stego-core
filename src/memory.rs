@@ -9,10 +9,7 @@ use crate::sites::SiteRule;
 /// allocation there aborts the module.
 #[cfg_attr(
     not(target_arch = "wasm32"),
-    allow(
-        dead_code,
-        reason = "a browser module checks a set's memory before a job"
-    )
+    allow(dead_code, reason = "a browser module plans within its address space")
 )]
 pub(crate) const BROWSER_MEMORY: u64 = 3 << 30;
 /// A decoded coefficient.
@@ -211,8 +208,8 @@ pub(crate) fn bound(sizes: Sizes) -> u64 {
     estimate(sizes, sizes.positions, sizes.positions, WORST).total
 }
 
-/// Whether a set's job fits a browser module: every photo's part held through the whole job, and
-/// the largest rest of one photo's job, which run one after another.
+/// What a set's job takes: every photo's part held through the whole job, and the largest rest of
+/// one photo's job or of a stretch of `work`, which run one after another.
 #[cfg_attr(
     not(target_arch = "wasm32"),
     allow(
@@ -220,13 +217,23 @@ pub(crate) fn bound(sizes: Sizes) -> u64 {
         reason = "a browser module checks a set's memory before a job"
     )
 )]
-pub(crate) fn fits_browser(parts: impl IntoIterator<Item = Memory>) -> bool {
-    let (mut kept, mut rest) = (0_u64, 0_u64);
+fn need(parts: impl IntoIterator<Item = Memory>, work: WorkFactor) -> u64 {
+    let (mut kept, mut rest) = (0_u64, u64::from(work.memory_kib()) * 1024);
     for part in parts {
         kept = kept.saturating_add(part.photo);
         rest = rest.max(part.total.saturating_sub(part.photo));
     }
-    kept.saturating_add(rest) <= BROWSER_MEMORY
+    kept.saturating_add(rest)
+}
+
+/// Whether a set's job ([`need`]) fits a browser module, which cannot recover from a failed
+/// allocation. Elsewhere the host compares a job's memory with what the system can give, before
+/// it isolates itself (`Capacity::memory_bytes`, `protect::available_memory`): a library cannot
+/// tell the photos the host already holds from the memory still free, nor read the room after
+/// isolation.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn fits_browser(parts: impl IntoIterator<Item = Memory>, work: WorkFactor) -> bool {
+    need(parts, work) <= BROWSER_MEMORY
 }
 
 #[cfg(test)]
@@ -319,14 +326,30 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_takes_a_set_while_its_parts_and_largest_rest_fit() {
+    fn a_set_needs_its_parts_and_its_largest_rest() {
         let part = |photo, total| Memory { total, photo };
-        let gib = 1_u64 << 30;
-        assert!(fits_browser([part(gib, 2 * gib), part(gib / 2, gib)]));
-        // Kept parts add up, the rests do not: 1 + 1 GiB kept and a 1.5 GiB rest pass 3 GiB.
-        assert!(!fits_browser([part(gib, 2 * gib), part(gib, 5 * gib / 2)]));
-        assert!(fits_browser([part(BROWSER_MEMORY, BROWSER_MEMORY)]));
-        assert!(!fits_browser([part(BROWSER_MEMORY, BROWSER_MEMORY + 1)]));
+        let (gib, stretch) = (1_u64 << 30, 128_u64 << 20);
+        let work = WorkFactor::default();
+        assert_eq!(
+            need([part(gib, 2 * gib), part(gib / 2, gib)], work),
+            5 * gib / 2
+        );
+        // Kept parts add up, the rests do not: 1 + 1 GiB kept and a 1.5 GiB rest.
+        assert_eq!(
+            need([part(gib, 2 * gib), part(gib, 5 * gib / 2)], work),
+            7 * gib / 2
+        );
+        // The stretch is a rest of its own, run while the photos are held.
+        assert_eq!(need([part(gib, gib)], work), gib + stretch);
+        assert_eq!(need([], work), stretch);
+        // A browser module takes a set up to 3 GiB.
+        assert!(
+            need(
+                [part(BROWSER_MEMORY - stretch, BROWSER_MEMORY - stretch)],
+                work
+            ) <= BROWSER_MEMORY
+        );
+        assert!(need([part(BROWSER_MEMORY, BROWSER_MEMORY)], work) > BROWSER_MEMORY);
         // A 37-megapixel photo is taken under any settings; the 150-megapixel one is not.
         let middle = Sizes {
             file: 2_848_064,

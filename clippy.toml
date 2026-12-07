@@ -15,7 +15,8 @@ disallowed-methods = [
   { path = "std::thread::Builder::spawn_scoped", reason = "the host sets how many threads a job may use; only the trellis's parallel_map starts them" },
   { path = "std::fs::read", reason = "the host reads files" },
   { path = "std::fs::write", reason = "the host writes files" },
-  # Every page for a secret comes from src/strict.rs, which a strict job checks (admitted).
+  # Every page for a secret comes from src/strict.rs, where a strict job's refusals come back as
+  # answers and a test can refuse any of them.
   { path = "secret_protection_core::Secret::zeroed", reason = "pages for a secret come from crate::strict" },
   { path = "secret_protection_core::Secret::try_zeroed", reason = "pages for a secret come from crate::strict" },
   { path = "secret_protection_core::Secret::with_capacity", reason = "pages for a secret come from crate::strict" },
@@ -30,6 +31,9 @@ disallowed-methods = [
   { path = "secret_protection_core::SecretLine::with_capacity", reason = "pages for a secret come from crate::strict" },
   { path = "secret_protection_core::ClosedSecret::with_capacity", reason = "pages for a secret come from crate::strict" },
   { path = "secret_protection_core::ClosedSecret::locked", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::ClosedSecret::preferring_lock", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::Secret::read_from", reason = "pages for a secret come from crate::strict" },
+  { path = "secret_protection_core::Nfkd::write", reason = "pages for a secret come from crate::strict" },
 ]
 disallowed-types = [
   { path = "std::fs::File", reason = "the host reads and writes files" },

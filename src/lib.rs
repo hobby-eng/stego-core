@@ -2,7 +2,9 @@
 //!
 //! The host admits photos with [`Cover::new`], hides with [`hide`] and reads with [`reveal`]. The
 //! library opens no file, network or clock, starts only the threads the host allows
-//! ([`Settings::workers`]), and returns a file only after it reads back with every password.
+//! ([`Settings::workers`]; a [`strict`] job runs on a protected stack of its own, and so does each
+//! further worker, up to twice as many threads), and returns a file only after it reads back with
+//! every password.
 //! [`strict`] runs a job where every page a secret goes in must be protected, or it is refused.
 //! The record format is experimental until the detectability tests are done.
 

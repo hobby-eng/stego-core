@@ -141,9 +141,10 @@ pub struct HideReport {
     pub locking: Locking,
 }
 
-/// Whether a job's memory stayed out of swap. Pages are locked only within the system's lock
-/// limit (`RLIMIT_MEMLOCK`, 8 MiB by default on Linux, which secret memory counts toward); beyond
-/// it they are used unlocked. The counts are the process's while the job ran.
+/// Whether a job's memory stayed out of swap and of crash dumps, so that a host warns where it
+/// did not. Pages are locked only within the system's lock limit (`RLIMIT_MEMLOCK`, 8 MiB by
+/// default on Linux, which secret memory counts toward); beyond it they are used unlocked. The
+/// counts are the process's while the job ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Locking {
     /// Every buffer that held a password, the message, a part of it, a key, or a set's ciphertext
@@ -151,6 +152,13 @@ pub struct Locking {
     pub secrets: bool,
     /// The password stretch's work area did; at the default 128 MiB it is above the default limit.
     pub stretch: bool,
+    /// A crash of the process would have written no core dump, at the job's start and at its end:
+    /// on Unix both core limits read 0, and on Linux and Android the process is not dumpable. On
+    /// Apple's systems, which keep no single page out of a dump, that is what keeps the secrets
+    /// out; elsewhere their pages are left out of dumps anyway, but not the registers or the rest
+    /// of the process. Always false on Windows, whose error reports hold the threads' stacks and
+    /// registers, and on WebAssembly, whose host decides.
+    pub no_core_dumps: bool,
 }
 
 /// The result of a reading job.

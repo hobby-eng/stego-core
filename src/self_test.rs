@@ -65,7 +65,7 @@ pub fn startup_self_test() -> SelfTest {
             reed_solomon_crate,
         ),
         (
-            "Shamir: shares built by hand over GF(2^8), polynomial 0x11B, open in vsss-rs",
+            "Shamir: shares built by hand over GF(2^8), polynomial 0x11B, open in reed-solomon-core",
             shamir,
         ),
         (
@@ -252,8 +252,8 @@ fn reed_solomon_crate() -> bool {
 
 /// Shares of the secret 53 CA 00 FF for 3 of 5, computed outside this crate by Shamir's formula
 /// f(x) = s + a1·x + a2·x² over GF(2^8) with the AES polynomial 0x11B, a1 = 01 02 03 04 and
-/// a2 = 10 20 30 40; each share is its number, then one value per secret byte, as vsss-rs
-/// writes them.
+/// a2 = 10 20 30 40; each share is its number, then one value per secret byte, as the sets of
+/// this crate keep them (and as vsss-rs wrote them).
 const HAND_SHARES: [[u8; 5]; 5] = [
     [0x01, 0x42, 0xe8, 0x33, 0xbb],
     [0x02, 0x11, 0x4e, 0xc6, 0xec],
@@ -262,26 +262,40 @@ const HAND_SHARES: [[u8; 5]; 5] = [
     [0x05, 0x5d, 0xd6, 0x12, 0xc7],
 ];
 
+/// The shares of `pick` as the sharing takes them: each under its number, its value after it.
+fn hand_shares(pick: &[usize]) -> Vec<(u16, &'static [u8])> {
+    pick.iter()
+        .map(|&i| (u16::from(HAND_SHARES[i][0]), &HAND_SHARES[i][1..]))
+        .collect()
+}
+
 fn shamir() -> bool {
+    let Ok(sharing) = crate::threshold::sharing(3) else {
+        return false;
+    };
     let secret = [0x53, 0xca, 0x00, 0xff];
     let open = |pick: &[usize]| {
-        let chosen: Vec<Vec<u8>> = pick.iter().map(|&i| HAND_SHARES[i].to_vec()).collect();
-        vsss_rs::Gf256::combine_bytes(&chosen).ok()
+        sharing
+            .secret(&hand_shares(pick))
+            .is_ok_and(|key| key.as_slice() == secret)
     };
-    open(&[0, 1, 2]).as_deref() == Some(&secret[..])
-        && open(&[4, 1, 3]).as_deref() == Some(&secret[..])
-        && open(&[0, 1]).as_deref() != Some(&secret[..])
+    open(&[0, 1, 2]) && open(&[4, 1, 3]) && open(&[0, 1, 2, 3, 4]) && !open(&[0, 1])
 }
 
 /// A photo added to a set later gets the share of its own number, worked out from any three
 /// shares at hand. The same polynomial at the points 6 and 7 was computed apart from this crate
-/// (twice, by two programs): 06 0E 70 E7 90 and 07 1F 52 D4 D4. A share that is at hand must come
-/// out as it is.
+/// (twice, by two programs): 06 0E 70 E7 90 and 07 1F 52 D4 D4. The share of a number at hand
+/// comes out as it is.
 fn further_shares() -> bool {
-    let at = |pick: [usize; 3], point: u8| {
-        let chosen: Vec<&[u8]> = pick.iter().map(|&i| &HAND_SHARES[i][..]).collect();
-        let share = crate::threshold::share_at(&chosen, point).ok()?;
-        share.get(..5).map(<[u8]>::to_vec)
+    let Ok(sharing) = crate::threshold::sharing(3) else {
+        return false;
+    };
+    let at = |pick: [usize; 3], point: u16| {
+        let share = sharing
+            .more_shares(&hand_shares(&pick), &[point])
+            .ok()?
+            .pop()?;
+        Some([&[point as u8], share.as_slice()].concat())
     };
     let sixth = [0x06, 0x0e, 0x70, 0xe7, 0x90];
     let seventh = [0x07, 0x1f, 0x52, 0xd4, 0xd4];

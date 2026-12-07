@@ -300,8 +300,9 @@ pub struct Settings {
     /// `Some(k)` makes any `k` photos enough: every photo carries a Reed–Solomon shard of 1/k
     /// of the encrypted message and a Shamir share of its key.
     pub needed: Option<u8>,
-    /// Threads the host lets a job use; 1 runs it in the calling thread. The written files do
-    /// not depend on it. A browser module always uses one.
+    /// Threads the host lets a job use; 1 runs it in the calling thread. In a [`crate::strict`]
+    /// job each worker runs on a protected stack, a thread of its own, so up to twice as many
+    /// start. The written files do not depend on it. A browser module always uses one.
     pub workers: usize,
     /// Whether a written photo keeps its file's exact length. A reader needs none of it.
     pub length: Length,

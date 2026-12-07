@@ -2,7 +2,7 @@
 
 The core library of StegoCode. Workspace rules: `AGENTS.md` in the workspace root.
 
-Toolchain: Rust 1.99.1 (`rust-toolchain.toml`). On the development machine set `CARGO_HOME` and `RUSTUP_HOME` as the workspace rules say, and run heavy commands under the CORE-53 thermal limits.
+Toolchain: Rust 1.100.1 (`rust-toolchain.toml`). On the development machine set `CARGO_HOME` and `RUSTUP_HOME` as the workspace rules say, and run heavy commands under the CORE-53 thermal limits.
 
 Fast gates (CORE-43):
 

@@ -2,10 +2,8 @@
 
 use crate::StegoError;
 use crate::keys::WorkFactor;
-use crate::protect::Secret;
+use crate::protect::{Nfkd, Secret};
 use std::fmt;
-use unicode_normalization::char::{canonical_combining_class, decompose_compatible};
-use zeroize::Zeroizing;
 
 /// Fewest normalized bytes a password may have. Every guess costs one Argon2id run, but a short
 /// password is still found by trying common ones.
@@ -24,7 +22,7 @@ impl Password {
     /// [`PASSWORD_MIN`]..=[`PASSWORD_MAX`] bytes, with [`StegoError::Memory`] where the system
     /// gives no pages for it, and in a [`crate::strict`] call with [`StegoError::NotGuaranteed`].
     pub fn new(text: &str) -> Result<Self, StegoError> {
-        // The normalizer keeps the characters it composes on the stack, which is cleared after.
+        // The characters the checks look at pass the stack too, which is cleared after.
         crate::protect::with_cleared_stack(|| Self::normalized(text))
     }
 
@@ -38,28 +36,17 @@ impl Password {
         {
             return Err(StegoError::PasswordCharacter);
         }
-        // Counted first, then decomposed and put in order on the stack, as the normalizer's own
-        // iterator would keep the characters it is still ordering in the allocator's memory.
-        let mut length = 0;
-        for c in text.chars() {
-            decompose_compatible(c, |d| length += d.len_utf8());
-        }
-        if length < PASSWORD_MIN {
+        // Counted first, then written straight into protected pages, the combining marks put in
+        // order in pages of their own, each pass with the stack cleared after it.
+        let nfkd = Nfkd::of(text);
+        if nfkd.bytes() < PASSWORD_MIN {
             return Err(StegoError::PasswordShort);
         }
-        if length > PASSWORD_MAX {
+        if nfkd.bytes() > PASSWORD_MAX {
             return Err(StegoError::PasswordLong);
         }
-        let mut chars = Zeroizing::new(['\0'; PASSWORD_MAX]);
-        let count = decomposed(text, &mut chars[..]);
-        let mut locked = crate::strict::with_capacity(length)?;
-        crate::plain::note(locked.is_locked());
-        let mut buffer = Zeroizing::new([0; 4]);
-        for c in &chars[..count] {
-            locked.push(c.encode_utf8(&mut *buffer).as_bytes())?;
-        }
         Ok(Self {
-            bytes: locked,
+            bytes: crate::strict::nfkd(nfkd)?,
             work: WorkFactor::default(),
         })
     }
@@ -104,33 +91,6 @@ impl fmt::Debug for Password {
     }
 }
 
-/// The NFKD of `text` in `out`, whose length it returns: each character's compatibility
-/// decomposition, then Unicode's canonical ordering, by which a run of combining characters
-/// takes the order of their classes, the text's order kept within a class. `out` holds every
-/// character: the caller counted them.
-fn decomposed(text: &str, out: &mut [char]) -> usize {
-    let mut count = 0;
-    for c in text.chars() {
-        decompose_compatible(c, |d| {
-            out[count] = d;
-            count += 1;
-        });
-    }
-    let chars = &mut out[..count];
-    for i in 1..chars.len() {
-        let c = chars[i];
-        let class = canonical_combining_class(c);
-        let mut place = i;
-        // A starter, class 0, ends the run; it never moves, nor does anything move past it.
-        while place > 0 && class != 0 && canonical_combining_class(chars[place - 1]) > class {
-            chars[place] = chars[place - 1];
-            place -= 1;
-        }
-        chars[place] = c;
-    }
-    count
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +114,14 @@ mod tests {
             StegoError::PasswordShort
         );
         assert!(Password::new("\u{fb01}\u{fb01}\u{fb01}\u{fb01}\u{fb01}\u{fb01}").is_ok());
+        // Marks out of order take the order of their classes: U+0316, class 220, before U+0301,
+        // class 230; a starter, U+00E9 decomposed, ends a run. Pinned, so that no later crate
+        // changes the bytes a password is stretched from.
+        let marks = Password::new("a\u{301}\u{316} e\u{301}\u{316}\u{e9}\u{316}").unwrap();
+        assert_eq!(
+            marks.bytes(),
+            b"a\xCC\x96\xCC\x81 e\xCC\x96\xCC\x81e\xCC\x96\xCC\x81"
+        );
     }
 
     #[test]
@@ -168,16 +136,17 @@ mod tests {
         );
     }
 
-    /// The decomposition gives what the normalizer's iterator gives: for every character, and
-    /// for runs of combining characters of many classes between starters, ligatures and syllables.
+    /// A password's bytes are what the normalizer's iterator gives, so that no password changes
+    /// with the crate that writes them: for every character, and for runs of combining characters
+    /// of many classes between starters, ligatures and syllables.
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the normalization itself, outside any job"
+    )]
     fn the_decomposition_is_the_normalizers_nfkd() {
         use unicode_normalization::UnicodeNormalization;
-        let ours = |text: &str| {
-            let mut out = vec!['\0'; text.chars().count() * 18];
-            let count = decomposed(text, &mut out);
-            out[..count].iter().collect::<String>()
-        };
+        let ours = |text: &str| Nfkd::of(text).write().unwrap().as_str().unwrap().to_owned();
         for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
             let text = c.to_string();
             assert_eq!(ours(&text), text.nfkd().collect::<String>(), "{c:?}");

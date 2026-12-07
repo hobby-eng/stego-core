@@ -2,7 +2,7 @@
 name = "stego-core"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 description = "Experimental JPEG steganography core: password-protected records, decoy records and selectable cost models"
 repository = "https://github.com/hobby-eng/stego-core"
 license = "MIT OR Apache-2.0"
@@ -17,24 +17,20 @@ members = ["lab"]
 # Exact versions (CORE-25); the reasons are in THIRD_PARTY_NOTICES.md.
 [dependencies]
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
-chacha20 = { version = "=0.10.2", default-features = false, features = [
-  "cipher",
-  "rng",
-  "zeroize",
-] }
+chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher", "zeroize"] }
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
 hkdf = "=0.13.0"
-sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
-vsss-rs = { version = "=6.0.1", default-features = false, features = ["std", "zeroize"] }
+sha2 = { version = "=0.11.3", default-features = false, features = ["zeroize"] }
 roxmltree = "=0.21.2"
+# The tables of the NFKD that secret-protection-core's `Nfkd` writes a password in, pinned here so
+# that no update changes the bytes a password is stretched from.
 unicode-normalization = "=0.1.26"
 zeroize = { version = "=1.9.2", features = ["zeroize_derive"] }
-# Pages for secrets and the isolation of the process.
-secret-protection-core = "=0.3.1"
-# The Reed–Solomon shards of a k-of-n set, in protected pages though they hold no secret: the
-# crate's default feature `protect`, which clears the stack after its calls through the same
-# secret-protection-core.
-reed-solomon-core = "=0.3.0"
+# Pages for secrets, strict work, a password's NFKD and the isolation of the process.
+secret-protection-core = { version = "=0.4.0", features = ["nfkd"] }
+# The Reed–Solomon shards of a k-of-n set and the Shamir shares of its key, in protected pages of
+# the same secret-protection-core, held to its strict work: the crate's default feature `protect`.
+reed-solomon-core = "=0.4.0"
 
 [features]
 # The detectability measurements' entry points (`stego_core::research`): keys from a seed instead
@@ -46,6 +42,8 @@ research = []
 [dev-dependencies]
 # Synthetic test photos only; no photo file is committed.
 jpeg-encoder = "=0.7.1"
+# Seeded coefficients for the tests of keeping a scan's length.
+chacha20 = { version = "=0.10.2", default-features = false, features = ["rng"] }
 
 [lints.rust]
 unsafe_code = "deny" # not "forbid": the operating-system modules allow it (RUST-07)

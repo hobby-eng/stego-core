@@ -3,47 +3,29 @@
 //! the keys themselves do.
 
 use crate::StegoError;
-use crate::protect::Secret;
+use crate::protect::{Secret, UnlockedCounts, core_dumps_off, unlocked_counts};
 use crate::report::Locking;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Buffers of secrets, and password stretches, that this process got unlocked pages for: beyond
-/// the lock limit pages are given all the same, and can reach swap.
-static UNLOCKED: AtomicUsize = AtomicUsize::new(0);
-static STRETCHES_UNLOCKED: AtomicUsize = AtomicUsize::new(0);
-
-/// Counts a buffer of secrets whose pages were not locked.
-pub(crate) fn note(locked: bool) {
-    if !locked {
-        UNLOCKED.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Counts a password stretch whose work area was not locked.
-pub(crate) fn note_stretch(locked: bool) {
-    if !locked {
-        STRETCHES_UNLOCKED.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// The counts when a job starts, to tell afterwards whether its memory stayed locked.
-pub(crate) struct Watch(usize, usize);
+/// The counts when a job starts, to tell afterwards whether its memory stayed locked: those of
+/// secret-protection-core, for every buffer, work area and protected stack of the process that
+/// held a secret in pages not locked, reed-solomon-core's shards and shares among them; and
+/// whether a crash could write a dump.
+pub(crate) struct Watch(UnlockedCounts, bool);
 
 impl Watch {
     pub(crate) fn start() -> Self {
-        Self(
-            UNLOCKED.load(Ordering::Relaxed),
-            STRETCHES_UNLOCKED.load(Ordering::Relaxed),
-        )
+        Self(unlocked_counts(), core_dumps_off())
     }
 
     /// What stayed locked since the start; `owners` says whether the caller's own buffers are.
     pub(crate) fn locking(&self, owners: bool) -> Locking {
+        let now = unlocked_counts();
         Locking {
-            secrets: owners && UNLOCKED.load(Ordering::Relaxed) == self.0,
-            stretch: STRETCHES_UNLOCKED.load(Ordering::Relaxed) == self.1,
+            secrets: owners && now.buffers == self.0.buffers && now.stacks == self.0.stacks,
+            stretch: now.work_areas == self.0.work_areas,
+            no_core_dumps: self.1 && core_dumps_off(),
         }
     }
 }
@@ -65,7 +47,6 @@ impl Plain {
     /// and in a strict job with [`StegoError::NotGuaranteed`] for pages it does not protect.
     pub(crate) fn zeros(length: usize) -> Result<Self, StegoError> {
         let secret = crate::strict::zeroed(length)?;
-        note(secret.is_locked());
         Ok(Self(secret))
     }
 
@@ -82,7 +63,6 @@ impl Plain {
     pub(crate) fn read_from(pieces: &[&[u8]]) -> Result<Self, StegoError> {
         let length = pieces.iter().map(|piece| piece.len()).sum();
         let mut plain = Self(crate::strict::zeroed_for_reading(length)?);
-        note(plain.0.is_locked());
         plain.fill(pieces);
         Ok(plain)
     }
@@ -146,7 +126,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     use crate::progress::{Monitor, Progress, Step};
     #[cfg(target_os = "linux")]
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// How deep below a test's frame [`stack_holds`] searches: four times what a clearing covers.
     #[cfg(target_os = "linux")]
@@ -224,23 +204,11 @@ pub(crate) mod tests {
         );
     }
 
+    /// The caller's own buffers count with the job's; the rest is secret-protection-core's count
+    /// of the process.
     #[test]
-    fn a_job_sees_a_buffer_left_unlocked_while_it_ran() {
-        let watch = Watch::start();
-        assert!(!watch.locking(false).secrets);
-        note(true);
-        note_stretch(true);
-        assert!(
-            watch.locking(true)
-                == Locking {
-                    secrets: true,
-                    stretch: true
-                }
-        );
-        note(false);
-        note_stretch(false);
-        let locking = watch.locking(true);
-        assert!(!locking.secrets && !locking.stretch);
+    fn a_job_counts_the_callers_buffers_too() {
+        assert!(!Watch::start().locking(false).secrets);
     }
 
     #[test]

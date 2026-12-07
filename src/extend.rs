@@ -342,16 +342,25 @@ fn extending(
         return Err(StegoError::DuplicatePhoto);
     }
     photo.writable_with(settings)?;
-    // A browser module cannot recover from a failed allocation: a set too large for it is
-    // refused before any work.
+    // A browser module cannot recover from a failed allocation: a set too large for it, with the
+    // largest stretch of its passwords, is refused before any work.
     #[cfg(target_arch = "wasm32")]
-    if !crate::memory::fits_browser(
-        photos
-            .iter()
-            .map(|c| crate::memory::reading(c.jpeg().sizes()))
-            .chain([photo.memory(settings)]),
-    ) {
-        return Err(StegoError::Memory);
+    {
+        let stretch = [Some(addition.password), addition.behind]
+            .into_iter()
+            .flatten()
+            .map(Password::work)
+            .max_by_key(|work| work.memory_kib())
+            .unwrap_or_default();
+        if !crate::memory::fits_browser(
+            photos
+                .iter()
+                .map(|c| crate::memory::reading(c.jpeg().sizes()))
+                .chain([photo.memory(settings)]),
+            stretch,
+        ) {
+            return Err(StegoError::Memory);
+        }
     }
     let front = Source::read(photos, addition.password, read)?;
     // A secret is behind this decoy only if it sits in photos of this very set, so the second

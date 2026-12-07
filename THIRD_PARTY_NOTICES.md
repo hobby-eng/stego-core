@@ -2,18 +2,17 @@
 
 Runtime dependencies, pinned exactly in `Cargo.toml`:
 
-| Crate                  | Why                                                                                                                        | License           |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------- |
-| argon2                 | Password stretching (Argon2id, RFC 9106)                                                                                   | MIT OR Apache-2.0 |
-| chacha20               | Keyed order of the sites; the share generator, wiped when dropped                                                          | MIT OR Apache-2.0 |
-| chacha20poly1305       | Record and threshold-set encryption                                                                                        | MIT OR Apache-2.0 |
-| hkdf, sha2             | Key separation and hashes                                                                                                  | MIT OR Apache-2.0 |
-| vsss-rs                | Constant-time GF(256) arithmetic for Shamir's sharing of the key of a k-of-n set                                           | Apache-2.0 OR MIT |
-| roxmltree              | Reading the Ultra HDR and Motion Photo items of a photo's XMP; it brings memchr (Unlicense OR MIT)                         | MIT OR Apache-2.0 |
-| unicode-normalization  | Decompositions and combining classes for the NFKD of passwords                                                             | MIT OR Apache-2.0 |
-| zeroize                | Wiping secrets                                                                                                             | MIT OR Apache-2.0 |
-| secret-protection-core | Pages for secrets and the isolation of the process; the workspace's own crate, which brings libc, windows-sys and landlock | MIT OR Apache-2.0 |
-| reed-solomon-core      | The Reed–Solomon shards of a k-of-n set, which are ciphertext; the workspace's own crate, with its protected pages         | MIT OR Apache-2.0 |
+| Crate                  | Why                                                                                                                                                                              | License           |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| argon2                 | Password stretching (Argon2id, RFC 9106)                                                                                                                                         | MIT OR Apache-2.0 |
+| chacha20               | Keyed order of the sites                                                                                                                                                         | MIT OR Apache-2.0 |
+| chacha20poly1305       | Record and threshold-set encryption                                                                                                                                              | MIT OR Apache-2.0 |
+| hkdf, sha2             | Key separation and hashes                                                                                                                                                        | MIT OR Apache-2.0 |
+| roxmltree              | Reading the Ultra HDR and Motion Photo items of a photo's XMP; it brings memchr (Unlicense OR MIT)                                                                               | MIT OR Apache-2.0 |
+| unicode-normalization  | Decompositions and combining classes for the NFKD of passwords, which secret-protection-core's `Nfkd` writes; pinned here                                                        | MIT OR Apache-2.0 |
+| zeroize                | Wiping secrets                                                                                                                                                                   | MIT OR Apache-2.0 |
+| secret-protection-core | Pages for secrets and the isolation of the process; the workspace's own crate, which brings libc, windows-sys and landlock                                                       | MIT OR Apache-2.0 |
+| reed-solomon-core      | The Reed–Solomon shards of a k-of-n set, which are ciphertext, and Shamir's sharing of its key; the workspace's own crate, in protected pages of the same secret-protection-core | MIT OR Apache-2.0 |
 
 Development dependency: jpeg-encoder (synthetic test photos), (MIT OR Apache-2.0) AND IJG.
 

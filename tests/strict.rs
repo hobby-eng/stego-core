@@ -14,15 +14,23 @@ use photos::{TestRandom, photo};
 use stego_core::protect::Guarantee;
 use stego_core::{Content, Password, Reading, Secret, Settings, StegoError, hide, reveal, strict};
 
-/// The process's limit on locked memory in bytes, from the kernel's list of its limits.
+/// The process's limit on locked memory in bytes, from the kernel's list of its limits: the hard
+/// one, to which secret-protection-core raises the soft one before its first lock, or none where
+/// that crate tells none (`CAP_IPC_LOCK` in the first user namespace, which it checks).
 fn locked_limit() -> u64 {
+    if stego_core::protect::lockable_bytes().is_none() {
+        return u64::MAX;
+    }
     let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
     let line = limits
         .lines()
         .find(|line| line.starts_with("Max locked memory"))
         .unwrap();
-    let soft = line.split_whitespace().nth(3).unwrap();
-    soft.parse().unwrap_or(u64::MAX)
+    line.split_whitespace()
+        .nth(4)
+        .unwrap()
+        .parse()
+        .unwrap_or(u64::MAX)
 }
 
 /// The stack of a strict job, which the system must lock first (`STACK_BYTES` in src/strict.rs).

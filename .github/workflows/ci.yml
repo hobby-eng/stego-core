@@ -84,4 +84,10 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup show
       - name: Run the tests
+        if: runner.os != 'macOS'
         run: cargo test --locked
+      # Apple's systems keep no single page out of a dump, so the strict mode runs there only in
+      # a process whose crash writes none: both core limits 0.
+      - name: Run the tests with core dumps off
+        if: runner.os == 'macOS'
+        run: ulimit -S -c 0 && ulimit -H -c 0 && cargo test --locked

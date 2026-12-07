@@ -149,11 +149,19 @@ fn hiding(
         return Err(StegoError::PasswordsEqual);
     }
     crate::threshold::check_needed(settings.needed, covers.len())?;
-    // A browser module cannot recover from a failed allocation: a set too large for it is
-    // refused before any work.
+    // A browser module cannot recover from a failed allocation: a set too large for it, with the
+    // largest stretch of its passwords, is refused before any work.
     #[cfg(target_arch = "wasm32")]
-    if !crate::memory::fits_browser(covers.iter().map(|c| c.memory(settings))) {
-        return Err(StegoError::Memory);
+    {
+        let stretch = [Some(secret), decoy]
+            .into_iter()
+            .flatten()
+            .map(|given| given.password.work())
+            .max_by_key(|work| work.memory_kib())
+            .unwrap_or_default();
+        if !crate::memory::fits_browser(covers.iter().map(|c| c.memory(settings)), stretch) {
+            return Err(StegoError::Memory);
+        }
     }
     let watch = Watch::start();
     // Each photo takes a part in proportion to the sites its record may change, so that every

@@ -119,8 +119,8 @@ pub enum StegoError {
     /// page a secret goes in, and of the passwords and messages its jobs are given; the host's
     /// own calls such as `Secret::require` give it too.
     NotGuaranteed(crate::protect::Guarantee),
-    /// The system gives no protected stack for a [`crate::strict`] call: Windows and WebAssembly.
-    /// A system whose stacks lack a protection, as the BSDs', answers `NotGuaranteed`.
+    /// The system gives no protected stack for a [`crate::strict`] call: WebAssembly. A system
+    /// whose stacks lack a protection, as the BSDs', answers `NotGuaranteed`.
     StrictUnavailable,
 }
 
