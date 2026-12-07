@@ -10,6 +10,8 @@
 
 stego-core hides a text or a file in ordinary JPEG photos, protected by a password. Only someone with the password finds the message; to everyone else the photo is meant to look and open as before, which the detectability measurements are still to show. It is the core library of the StegoCode program and works offline: it opens no file, network connection or clock of its own.
 
+It is not tied to one method. It holds four modes (standard, decoy, nested, separate), nine site rules, four cost models and their tuning, each selectable on its own or together as a profile, and it can spread one message over several photos, needing all of them or any k of n. It also follows how each camera and phone builds its files: a photo is taken only if the core writes it back to the very same bytes, with its own tables, its metadata, the previews and gain maps after the image and its encoder's habits, such as padding bits and restart markers. So a written photo stays as close to the original as the format allows: it keeps all of that, changes only what the message needs and, on request, keeps the original's exact length.
+
 The [documentation index](docs/README.md) lists the guides; [How it works](docs/TECHNICAL.md) explains every algorithm. [Checked devices](docs/DEVICES.md) lists the 5,973 phone, tablet, camera, action camera and drone models whose photos were checked, 5,651 of them accepted in full.
 
 ## Contents
