@@ -382,9 +382,9 @@ pub(crate) fn check_given(
 )]
 pub(crate) mod tests {
     use super::*;
-    #[cfg(unix)]
+    #[cfg(all(any(unix, windows), feature = "jpeg"))]
     use crate::record::tests::Counter;
-    #[cfg(unix)]
+    #[cfg(all(any(unix, windows), feature = "jpeg"))]
     use crate::{Content, Cover, Password, Reading, Settings};
 
     thread_local! {
@@ -620,7 +620,7 @@ pub(crate) mod tests {
     /// a set of 2 of 3 photos, at every fifth page and the last of writing it (whose check reads
     /// too) and of giving the set a fourth photo, the answer is that refusal, never a file or a
     /// reading that found nothing. Writing is sampled, as it is long even with light stretches.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "jpeg"))]
     #[test]
     fn every_refused_page_refuses_the_job() {
         use crate::{Addition, Place, extend, hide, reveal};
@@ -695,7 +695,7 @@ pub(crate) mod tests {
     /// The decoy mode and the nested mode answer a refusal too, in writing and in reading the
     /// secret behind the decoy; the first page, every eighth of writing, every fourth of reading
     /// and the last are refused.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "jpeg"))]
     #[test]
     fn the_modes_with_a_decoy_answer_a_refusal_too() {
         use crate::{hide, reveal, reveal_behind};
@@ -754,7 +754,7 @@ pub(crate) mod tests {
 
     /// Writing checks the message and the password it is given, and those of a decoy, before
     /// anything else.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "jpeg"))]
     #[test]
     fn writing_checks_what_it_is_given() {
         use crate::hide;
@@ -806,7 +806,7 @@ pub(crate) mod tests {
 
     /// A strict job checks each password it is given before any work: refused there, it starts
     /// no stretch.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "jpeg"))]
     #[test]
     fn given_passwords_are_checked_before_any_stretch() {
         use crate::progress::{Step, tests::Recorder};
@@ -857,7 +857,7 @@ pub(crate) mod tests {
     }
 
     /// A textured 4:4:4 photo of `side` by `side` pixels: gradients and noise from `seed`.
-    #[cfg(unix)]
+    #[cfg(all(any(unix, windows), feature = "jpeg"))]
     fn noisy(seed: u64, side: u16) -> Cover {
         let width = usize::from(side);
         let mut state = seed;

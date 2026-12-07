@@ -1,7 +1,7 @@
 //! A host's view of a long job: hiding, reading and adding a photo report their steps and stop
 //! when the host asks, keeping nothing, and a watched job writes the same bytes as one without a
 //! monitor, on one thread or several.
-
+#![cfg(feature = "jpeg")]
 #![allow(
     clippy::unwrap_used,
     reason = "the helpers fail the test on a broken fixture"

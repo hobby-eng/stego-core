@@ -2,7 +2,7 @@
 //! their offsets, an XMP container's primary length, known trailers, zeros after the image and a
 //! restart marker after the last interval; what is not followed is kept as found, and what cannot
 //! be kept right is refused. Apple's table of restart places: tests/restarts.rs.
-
+#![cfg(feature = "jpeg")]
 #![allow(
     clippy::unwrap_used,
     reason = "the helpers fail the test on a broken fixture"

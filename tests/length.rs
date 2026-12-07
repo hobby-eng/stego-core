@@ -1,7 +1,7 @@
 //! Writing without shift (`Settings::length`) and the notices of a written photo: a record that
 //! keeps the file's length reads back in every mode and layout, and the report tells the person
 //! what to do in each handling.
-
+#![cfg(feature = "jpeg")]
 #![allow(
     clippy::unwrap_used,
     reason = "the helpers fail the test on a broken fixture"

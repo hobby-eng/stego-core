@@ -1,6 +1,6 @@
 //! The strict mode under this system's own limits, in a test process of its own. Linux only: it
 //! reads the lock limit from /proc.
-
+#![cfg(feature = "jpeg")]
 #![cfg(target_os = "linux")]
 #![allow(
     clippy::unwrap_used,

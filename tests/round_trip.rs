@@ -1,5 +1,5 @@
 //! Whole jobs on synthetic photos: hide, save, read back with every password.
-
+#![cfg(feature = "jpeg")]
 #![allow(
     clippy::unwrap_used,
     reason = "the helpers fail the test on a broken fixture"

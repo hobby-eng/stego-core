@@ -1,11 +1,13 @@
 //! Shared types between cost models and the coder.
 
+#[cfg(feature = "jpeg")]
 use std::borrow::Cow;
 use std::fmt;
 
 /// Number of coefficients in one 8×8 block.
 pub const BLOCK: usize = 64;
 
+#[cfg(feature = "jpeg")]
 /// Quantized luminance DCT coefficients of one JPEG image.
 ///
 /// Layout: block `(by, bx)` starts at `(by * blocks_wide + bx) * 64`; inside a block the
@@ -24,6 +26,7 @@ pub struct DctPlane<'a> {
     pub quant: [u16; BLOCK],
 }
 
+#[cfg(feature = "jpeg")]
 impl DctPlane<'_> {
     /// Checks the layout invariants every cost model relies on.
     pub fn validate(&self) -> Result<(), CostError> {
@@ -188,6 +191,7 @@ impl Costs {
     }
 }
 
+#[cfg(feature = "jpeg")]
 /// A source of embedding costs.
 pub trait CostModel {
     /// Costs for the coefficients the coder will use. `positions` index the plane's coefficients and

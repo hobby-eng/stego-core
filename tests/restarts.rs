@@ -1,6 +1,6 @@
 //! Apple's table of restart places (APP10 `AROT`): a true table follows the new scan, a stale one
 //! of the known form stays as found, and one of another form stops writing.
-
+#![cfg(feature = "jpeg")]
 #![allow(
     clippy::unwrap_used,
     reason = "the helpers fail the test on a broken fixture"

@@ -4,13 +4,16 @@
 //! implementation where they exist; a format's own frozen answers and round trips through the
 //! code under test are named as such.
 
+#[cfg(feature = "jpeg")]
 mod sample;
 
 use crate::algorithm::stc::{
     HEIGHT, SEGMENT_BITS, binary_embed, binary_extract, column_prefix, columns, prefix_extract,
 };
 use crate::random::Random;
-use crate::{Content, Cover, Password, Reading, Secret, Settings, StegoError, hide, reveal};
+#[cfg(feature = "jpeg")]
+use crate::{Content, Cover, Reading, Secret, Settings, hide, reveal};
+use crate::{Password, StegoError};
 use argon2::{Algorithm, Argon2, AssociatedData, ParamsBuilder, Version};
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -84,15 +87,24 @@ pub fn startup_self_test() -> SelfTest {
             "Syndrome-trellis code: a fixed vector reads as this format always read it",
             trellis_frozen,
         ),
+    ];
+    #[cfg_attr(
+        not(feature = "jpeg"),
+        allow(unused_mut, reason = "only a format built in adds checks")
+    )]
+    let mut checks = checks.to_vec();
+    // Each format built in adds its own known answers.
+    #[cfg(feature = "jpeg")]
+    checks.extend([
         (
             "JPEG: an independent encoder's photo re-encodes to its exact bytes",
-            jpeg,
+            jpeg as fn() -> bool,
         ),
         (
             "JPEG: the sample's luma coefficients equal libjpeg's (SHA-256)",
             jpeg_luma,
         ),
-    ];
+    ]);
     SelfTest {
         checks: checks
             .iter()
@@ -113,6 +125,7 @@ pub fn full_self_test() -> SelfTest {
         name: "Argon2id at the default 128 MiB: the reference implementation's answer",
         passed: default_stretch(),
     });
+    #[cfg(feature = "jpeg")]
     all.checks.push(Check {
         name: "A whole job: hide in the sample photo and read back (round trip)",
         passed: whole_job(),
@@ -121,7 +134,7 @@ pub fn full_self_test() -> SelfTest {
 }
 
 /// The sample photo, for the tests of other modules.
-#[cfg(test)]
+#[cfg(all(test, feature = "jpeg"))]
 pub(crate) fn sample_photo() -> Vec<u8> {
     sample::SAMPLE.to_vec()
 }
@@ -381,6 +394,7 @@ fn trellis_reading() -> Option<[u8; 32]> {
     (read == prefix).then(|| Sha256::digest(&read).into())
 }
 
+#[cfg(feature = "jpeg")]
 fn jpeg() -> bool {
     Cover::new(sample::SAMPLE.to_vec()).is_ok_and(|cover| cover.bytes() == sample::SAMPLE)
 }
@@ -388,6 +402,7 @@ fn jpeg() -> bool {
 /// The decoder against an independent one: libjpeg (libjpeg-turbo 2.1.5 through jpeglib 1.0.2)
 /// read the sample's quantized luma coefficients, block rows top to bottom, each block in natural
 /// order, as little-endian i16; this is the SHA-256 of those bytes.
+#[cfg(feature = "jpeg")]
 fn jpeg_luma() -> bool {
     crate::jpeg::Jpeg::read(sample::SAMPLE.to_vec()).is_ok_and(|jpeg| {
         let bytes: Vec<u8> = jpeg.luma().iter().flat_map(|c| c.to_le_bytes()).collect();
@@ -407,6 +422,7 @@ fn default_stretch() -> bool {
     })
 }
 
+#[cfg(feature = "jpeg")]
 fn whole_job() -> bool {
     let (Ok(cover), Ok(text), Ok(key)) = (
         Cover::new(sample::SAMPLE.to_vec()),

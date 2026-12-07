@@ -2,7 +2,7 @@
 
 use crate::algorithm::model::CostError;
 use crate::algorithm::stc::StcError;
-use crate::extend::SetError;
+
 use std::fmt;
 
 /// Why an operation was refused. A wrong password is not an error: reading returns `None`.
@@ -262,6 +262,75 @@ impl fmt::Display for StegoError {
 
 impl std::error::Error for StegoError {}
 
+/// Why a set was not given a further photo. Nothing was written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetError {
+    /// The password opened nothing in the photos given.
+    Nothing,
+    /// The password opened more than one set, or records of different kinds: only the photos
+    /// of one set may be given, since a set is changed only when it is certain which.
+    Several,
+    /// The set needs every one of its photos, so it has nothing spare to make another from.
+    EveryPhotoNeeded,
+    /// Fewer photos of the set than it needs.
+    Incomplete {
+        /// Photos of the set that were given.
+        found: usize,
+        /// Photos the set needs.
+        needed: usize,
+    },
+    /// The photos of the set do not agree with each other.
+    Conflict,
+    /// What the password opened is not in a form this version reads.
+    Unsupported,
+    /// `Place::Next` found no number after the highest count the photos declare: the numbers
+    /// of a set end at 16. A number below it may still be free; `Place::Number` names it.
+    Full,
+    /// The number asked for is not one a set can have.
+    Number,
+    /// The password opens a secret behind a decoy. A photo is written with the decoy's
+    /// password; the secret's goes second.
+    DecoyPassword,
+    /// The second password opens no secret behind the decoy of these photos.
+    NothingBehind,
+    /// The password opens the secret of the nested or separate mode, which a further photo
+    /// cannot carry yet; that set's decoy can grow with the decoy's password alone.
+    SecretCannotGrow,
+}
+
+impl fmt::Display for SetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::Nothing => "the password opened nothing in these photos",
+            Self::Several => {
+                "the password opens more than one set in these photos; give the photos of one set only"
+            }
+            Self::EveryPhotoNeeded => {
+                "this set needs every one of its photos, so no photo can be added or replaced; hide the message again"
+            }
+            Self::Incomplete { found, needed } => {
+                return write!(
+                    f,
+                    "{found} of the {needed} photos this set needs were given; add the others"
+                );
+            }
+            Self::Conflict => "the photos of the set do not agree with each other",
+            Self::Unsupported => "the photos hold a set in a form this version does not read",
+            Self::Full => {
+                "the set's numbers run to 16 and none is left after the last one issued; name a free number if there is one"
+            }
+            Self::Number => "the photo's number must be from 1 to 16",
+            Self::DecoyPassword => {
+                "this password opens a secret behind a decoy; give the decoy's password first and this one second"
+            }
+            Self::NothingBehind => "the second password opens no secret behind these photos",
+            Self::SecretCannotGrow => {
+                "this password opens a secret that a further photo cannot carry yet; give the decoy's password alone to give the decoy a further photo"
+            }
+        };
+        f.write_str(text)
+    }
+}
 impl From<SetError> for StegoError {
     fn from(value: SetError) -> Self {
         Self::Set(value)

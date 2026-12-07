@@ -33,11 +33,18 @@ secret-protection-core = { version = "=0.4.0", features = ["nfkd"] }
 reed-solomon-core = "=0.4.0"
 
 [features]
+# Every carrier format is a feature of its own, so that a program builds in only the formats it
+# needs and none of the others' parsers. Without any, only the format-free core is built (records,
+# keys, encryption, the trellis codes, sets of photos, protected memory).
+default = ["jpeg"]
+# Baseline JPEG photos: the codec, the container, the site rules, the cost models and the jobs that
+# write and read records in photos.
+jpeg = []
 # The detectability measurements' entry points (`stego_core::research`): keys from a seed instead
 # of a password's stretch and random bytes from a seeded stream, so that every measured file can be
 # made again. Whoever enables it can open such records and recompute their coins; a program that
 # hides secrets never enables it.
-research = []
+research = ["jpeg"]
 
 [dev-dependencies]
 # Synthetic test photos only; no photo file is committed.

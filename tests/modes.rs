@@ -1,6 +1,6 @@
 //! Every site rule, the cost tuning, and the nested and separate modes on synthetic photos: what
 //! is written reads back with the right password and with no other.
-
+#![cfg(feature = "jpeg")]
 #![allow(
     clippy::unwrap_used,
     reason = "the helpers fail the test on a broken fixture"

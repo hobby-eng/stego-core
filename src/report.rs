@@ -1,9 +1,13 @@
 //! The technical record of a hiding or reading job, for the advanced view.
 
+#[cfg(feature = "jpeg")]
 use crate::cover::PhotoInfo;
 use crate::keys::KDF_LANES;
+#[cfg(feature = "jpeg")]
 use crate::mode::Settings;
+#[cfg(feature = "jpeg")]
 use crate::notice::Notice;
+#[cfg(feature = "jpeg")]
 use crate::sites::SiteRule;
 
 /// The fixed parameters every record uses.
@@ -73,6 +77,7 @@ impl Layer {
     }
 }
 
+#[cfg(feature = "jpeg")]
 /// One photo's record as written or read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordReport {
@@ -96,6 +101,7 @@ pub struct RecordReport {
     pub kdf_passes: u32,
 }
 
+#[cfg(feature = "jpeg")]
 /// One written photo.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FileReport {
@@ -121,6 +127,7 @@ pub struct FileReport {
     pub decoy: Option<RecordReport>,
 }
 
+#[cfg(feature = "jpeg")]
 /// The result of a hiding job. A report exists only after every photo was read back with each
 /// password and each message gave the same SHA-256.
 #[derive(Clone, Debug, PartialEq)]
@@ -161,6 +168,7 @@ pub struct Locking {
     pub no_core_dumps: bool,
 }
 
+#[cfg(feature = "jpeg")]
 /// The result of a reading job.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadReport {

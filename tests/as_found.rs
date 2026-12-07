@@ -2,7 +2,7 @@
 //! memory, a second large picture of the scene or a video stops writing wherever it sits, a
 //! credential in the EXIF block stops it too, and the strictest setting takes only what is
 //! followed in full.
-
+#![cfg(feature = "jpeg")]
 #![allow(
     clippy::unwrap_used,
     reason = "the helpers fail the test on a broken fixture"
