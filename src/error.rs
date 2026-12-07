@@ -10,6 +10,11 @@ use std::fmt;
 pub enum StegoError {
     /// The bytes are not a JPEG file this crate can parse.
     Jpeg,
+    /// The photo's coded image is damaged: it ends before its last block, holds a code no block
+    /// can have, or has bytes other than padding after a block. Other programs may still show it,
+    /// filling in or skipping what is wrong; writing is refused, since it could not be written
+    /// back as it is.
+    Damaged(Damage),
     /// A JPEG feature that is valid but not supported yet, such as progressive coding.
     JpegProfile,
     /// The photo holds data after its image, or a field, that the crate does not follow. Opening
@@ -124,6 +129,17 @@ pub enum StegoError {
     StrictUnavailable,
 }
 
+/// What is wrong with a damaged photo: [`StegoError::Damaged`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Damage {
+    /// The coded image ends before its last block, as a file cut short does.
+    CutShort,
+    /// The coded image holds a code that no block can have.
+    Corrupt,
+    /// Bytes other than padding follow the last block of an interval.
+    LeftOver,
+}
+
 impl From<crate::protect::SecretError> for StegoError {
     fn from(error: crate::protect::SecretError) -> Self {
         match error {
@@ -142,6 +158,13 @@ impl fmt::Display for StegoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             Self::Jpeg => "the file is not a readable JPEG photo",
+            Self::Damaged(Damage::CutShort) => {
+                "the photo is damaged: its image ends early, as in a file cut short"
+            }
+            Self::Damaged(Damage::Corrupt) => {
+                "the photo is damaged: its image holds a code no picture can have"
+            }
+            Self::Damaged(Damage::LeftOver) => "the photo is damaged: stray bytes follow its image",
             Self::JpegProfile => {
                 "this kind of JPEG is not supported yet (only baseline JPEG with 8-bit samples)"
             }

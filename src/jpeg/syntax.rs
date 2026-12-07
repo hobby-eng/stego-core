@@ -209,6 +209,7 @@ impl Plan {
         let mut restart = 0;
         let mut at = 2;
         for _ in 0..MAX_SEGMENTS {
+            at = past_zeros(data, at);
             if data.get(at) != Some(&0xFF) {
                 return Err(StegoError::Jpeg);
             }
@@ -369,13 +370,27 @@ fn read_scan(
         selectors.push(Selector { component, dc, ac });
     }
     let tail = &data[data.len() - 3..];
-    // Sequential DCT: spectral selection 0..63, no successive approximation (T.81 B.2.3).
-    if tail != [0, 63, 0] {
+    // Sequential DCT: spectral selection 0..63, no successive approximation (T.81 B.2.3). Samsung
+    // Gallery's edits say Se = 0, which a sequential decoder ignores, as libjpeg does with a
+    // warning: the scan is read as 0..63 and its header kept as found.
+    if tail != [0, 63, 0] && tail != [0, 0, 0] {
         return Err(StegoError::JpegProfile);
     }
     Ok(selectors)
 }
 
+/// The place after any zero bytes from `at`: every walk of the header passes over them before a
+/// marker, as libjpeg does (a Leica M10-P pads its preview's first segment to 512 bytes with
+/// them). They stay as found.
+pub(crate) fn past_zeros(data: &[u8], mut at: usize) -> usize {
+    while data.get(at) == Some(&0) {
+        at += 1;
+    }
+    at
+}
+
+/// Where the scan's coded data ends: at the first marker that is no restart. A file that ends
+/// before such a marker was cut short.
 fn entropy_end(data: &[u8], mut at: usize) -> Result<usize, StegoError> {
     while at < data.len() {
         if data[at] != 0xFF {
@@ -390,8 +405,8 @@ fn entropy_end(data: &[u8], mut at: usize) -> Result<usize, StegoError> {
         match data.get(at) {
             Some(0 | 0xD0..=0xD7) => at += 1,
             Some(_) => return Ok(marker_at),
-            None => return Err(StegoError::Jpeg),
+            None => break,
         }
     }
-    Err(StegoError::Jpeg)
+    Err(StegoError::Damaged(crate::Damage::CutShort))
 }

@@ -13,7 +13,7 @@ use chacha20::cipher::{KeyIvInit, StreamCipher};
 use super::bits::Writer;
 use super::length::{ac_bits, change_bits};
 use super::syntax::{COEFFICIENTS, Frame, Scan};
-use super::{Jpeg, blocks_of, encode_block, scan_bytes, tables, units};
+use super::{Jpeg, Padding, blocks_of, encode_block, scan_bytes, tables, units};
 use crate::StegoError;
 use crate::algorithm::uerd;
 use crate::progress::Meter;
@@ -144,7 +144,7 @@ impl Jpeg {
     fn scans_bytes(&self, luma: &[i16], chroma: &[Vec<i16>]) -> Result<usize, StegoError> {
         let planes = planes(luma, chroma);
         let mut sum = 0;
-        for (scan, &padding) in self.plan.scans.iter().zip(&self.padding) {
+        for (scan, padding) in self.plan.scans.iter().zip(&self.padding) {
             sum += scan_bytes(&self.plan.frame, scan, &planes, padding)?;
         }
         Ok(sum)
@@ -334,7 +334,9 @@ impl Jpeg {
         meter.check()?;
         let pass = interval.units.len() as u64;
         let (frame, scan) = (&self.plan.frame, &self.plan.scans[interval.scan]);
-        let (padding, planes) = (self.padding[interval.scan], planes(luma, chroma));
+        // The interval's own padding bit: some phones pad each interval as it comes (J13).
+        let index = interval.units.start.checked_div(scan.restart).unwrap_or(0);
+        let (padding, planes) = (self.padding[interval.scan].bit(index), planes(luma, chroma));
         let (first, end) = (interval.units.start, interval.units.end);
         let mut writer = Writer::counter().padding(padding);
         let mut predictions = vec![0_i32; scan.selectors.len()];
@@ -348,7 +350,13 @@ impl Jpeg {
                 window.predictions.clone_from(&predictions);
             }
             let ends = unit + 1 == window.units.end;
-            code_unit(frame, scan, &planes, unit, &mut writer, &mut predictions)?;
+            code_unit(
+                (frame, scan, &self.padding[interval.scan]),
+                &planes,
+                unit,
+                &mut writer,
+                &mut predictions,
+            )?;
             let bits = writer.bits();
             settling.retain(|&(w, from)| {
                 let settled = bits - from >= SETTLE;
@@ -377,7 +385,13 @@ impl Jpeg {
             let mut marks: Vec<(usize, usize, u8)> = Vec::new();
             let mut next = 0;
             for unit in interval.units.clone() {
-                code_unit(frame, scan, &planes, unit, &mut writer, &mut predictions)?;
+                code_unit(
+                    (frame, scan, &self.padding[interval.scan]),
+                    &planes,
+                    unit,
+                    &mut writer,
+                    &mut predictions,
+                )?;
                 while next < reach.len() && reach[next] == unit + 1 {
                     if reach[next] < end {
                         marks.push((next, writer.written(), writer.waiting()));
@@ -406,7 +420,13 @@ impl Jpeg {
         let planes = planes(luma, chroma);
         let (mut writer, mut predictions) = (window.start.clone(), window.predictions.clone());
         for unit in window.units.start..window.reach {
-            code_unit(frame, scan, &planes, unit, &mut writer, &mut predictions)?;
+            code_unit(
+                (frame, scan, &self.padding[interval.scan]),
+                &planes,
+                unit,
+                &mut writer,
+                &mut predictions,
+            )?;
         }
         if window.reach == interval.units.end {
             return Ok(Some(writer.counted()));
@@ -615,8 +635,7 @@ fn planes<'a>(luma: &'a [i16], chroma: &'a [Vec<i16>]) -> Vec<&'a [i16]> {
 
 /// Codes one unit of `scan` from `planes` into `writer`.
 fn code_unit(
-    frame: &Frame,
-    scan: &Scan,
+    (frame, scan, padding): (&Frame, &Scan, &Padding),
     planes: &[&[i16]],
     unit: usize,
     writer: &mut Writer,
@@ -631,7 +650,8 @@ fn code_unit(
         let source = planes[component]
             .get(start..start + COEFFICIENTS)
             .ok_or(StegoError::Coding)?;
-        encode_block(writer, dc, ac, &mut predictions[slot], source)?;
+        let zrls = padding.zrls(component, block);
+        encode_block(writer, (dc, ac), &mut predictions[slot], source, zrls)?;
     }
     Ok(())
 }
@@ -779,6 +799,87 @@ mod tests {
             }
         }
         luma
+    }
+
+    #[test]
+    fn a_zrl_before_a_block_s_end_comes_back_and_takes_either_length() {
+        // An encoder that writes a ZRL right before the end of a chroma block, as old Samsung
+        // phones do in a few blocks of a photo (DEVIATIONS.md J14).
+        let bytes = photo(0);
+        let jpeg = Jpeg::read(bytes.clone()).unwrap();
+        let block = jpeg.planes[1]
+            .chunks(COEFFICIENTS)
+            .position(|b| {
+                let last = (1..COEFFICIENTS)
+                    .rev()
+                    .find(|&k| b[crate::jpeg::ZIGZAG[k]] != 0)
+                    .unwrap_or(0);
+                63 - last > 16
+            })
+            .unwrap();
+        // And three before the end of a chroma block without AC, the most such a block holds.
+        let flat = jpeg.planes[1]
+            .chunks(COEFFICIENTS)
+            .position(|b| (1..COEFFICIENTS).all(|k| b[k] == 0));
+        let mut zrls = vec![(1, block as u32, 1)];
+        zrls.extend(flat.map(|flat| (1, flat as u32, 3)));
+        zrls.sort_unstable();
+        let scan = &jpeg.plan.scans[0];
+        let mut padding = jpeg.padding[0].clone();
+        padding.zrls.clone_from(&zrls);
+        let planes: Vec<&[i16]> = jpeg.planes.iter().map(Vec::as_slice).collect();
+        let coded = crate::jpeg::encode_scan(&jpeg.plan.frame, scan, &planes, &padding).unwrap();
+        let habit = [
+            &bytes[..scan.entropy.start],
+            &coded,
+            &bytes[scan.entropy.end..],
+        ]
+        .concat();
+        assert_ne!(habit, bytes);
+        let read = Jpeg::read(habit.clone()).unwrap();
+        assert_eq!(read.padding[0].zrls, zrls);
+        let luma = longer(&read, 300);
+        let kept = read
+            .encode_kept(&luma, &Meter::idle(), &mut Counter(7))
+            .unwrap();
+        assert_eq!(kept.len(), habit.len());
+        let again = Jpeg::read(kept).unwrap();
+        assert_eq!(again.luma(), &luma[..]);
+        assert_eq!(again.padding[0].zrls, zrls, "the ZRLs stay where they were");
+        let new = read.encode(&luma).unwrap();
+        assert_eq!(Jpeg::read(new).unwrap().luma(), &luma[..]);
+    }
+
+    #[test]
+    fn intervals_padded_unlike_come_back_and_take_either_length() {
+        // A scan whose intervals are padded with one-bits and zero-bits by turns, as some phones'
+        // hardware writes them (DEVIATIONS.md J13).
+        let bytes = photo(4);
+        let jpeg = Jpeg::read(bytes.clone()).unwrap();
+        let scan = &jpeg.plan.scans[0];
+        let mut padding = jpeg.padding[0].clone();
+        for (index, bit) in padding.bits.iter_mut().enumerate() {
+            *bit = (index % 2) as u8;
+        }
+        let planes: Vec<&[i16]> = jpeg.planes.iter().map(Vec::as_slice).collect();
+        let coded = crate::jpeg::encode_scan(&jpeg.plan.frame, scan, &planes, &padding).unwrap();
+        let unlike = [
+            &bytes[..scan.entropy.start],
+            &coded,
+            &bytes[scan.entropy.end..],
+        ]
+        .concat();
+        assert_ne!(unlike, bytes);
+        let read = Jpeg::read(unlike.clone()).unwrap();
+        assert!(read.padding[0].bits.contains(&0) && read.padding[0].bits.contains(&1));
+        let luma = longer(&read, 300);
+        let kept = read
+            .encode_kept(&luma, &Meter::idle(), &mut Counter(7))
+            .unwrap();
+        assert_eq!(kept.len(), unlike.len());
+        assert_eq!(Jpeg::read(kept).unwrap().luma(), &luma[..]);
+        let new = read.encode(&luma).unwrap();
+        assert_eq!(Jpeg::read(new).unwrap().luma(), &luma[..]);
     }
 
     #[test]

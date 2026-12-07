@@ -3,7 +3,7 @@
 
 mod format;
 
-use crate::{Cover, PhotoInfo, StegoError};
+use crate::{Cover, PhotoInfo, StegoError, jpeg::past_zeros};
 pub use format::Format;
 
 /// Largest number of segments listed; a longer list is cut and marked.
@@ -133,6 +133,7 @@ fn walk(bytes: &[u8]) -> (Vec<Segment>, usize, bool) {
     }];
     let mut at = 2;
     while segments.len() < SEGMENTS_MAX {
+        at = past_zeros(bytes, at);
         let offset = at;
         if bytes.get(at) != Some(&0xFF) {
             return (segments, 0, false);

@@ -10,7 +10,7 @@ mod restarts;
 mod trailer;
 
 use super::edit::{Patch, apply, moved};
-use super::syntax::Plan;
+use super::syntax::{Plan, past_zeros};
 use crate::StegoError;
 use placement::Placement;
 use preview::Preview;
@@ -66,6 +66,7 @@ fn segments(bytes: &[u8], plan: &Plan) -> Result<Vec<Segment>, StegoError> {
     let mut out = Vec::new();
     let mut at = 2;
     while at < plan.end {
+        at = past_zeros(bytes, at);
         if bytes.get(at) != Some(&0xFF) {
             return Err(StegoError::Jpeg);
         }

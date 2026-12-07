@@ -1,7 +1,7 @@
 //! Canonical Huffman tables of a JPEG file (T.81 annex C), for reading and for writing.
 
 use super::bits::Reader;
-use crate::StegoError;
+use crate::{Damage, StegoError};
 
 const LENGTHS: usize = 16;
 
@@ -63,7 +63,7 @@ impl Huffman {
         ))
     }
 
-    /// Decodes one symbol.
+    /// Decodes one symbol; a code the table lacks is a damaged image.
     pub(crate) fn decode(&self, bits: &mut Reader<'_>) -> Result<u8, StegoError> {
         let mut code = 0_usize;
         let mut first = 0;
@@ -77,7 +77,7 @@ impl Huffman {
             base += count;
             first = (first + count) * 2;
         }
-        Err(StegoError::Jpeg)
+        Err(StegoError::Damaged(Damage::Corrupt))
     }
 
     /// The code and its length for `symbol`; `None` when the table has no code for it.

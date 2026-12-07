@@ -48,7 +48,7 @@ mod tuning;
 
 pub use content::{Content, FILE_NAME_MAX, Kind};
 pub use cover::{AfterImage, Capacity, Cover, PhotoInfo, memory_estimate};
-pub use error::StegoError;
+pub use error::{Damage, StegoError};
 pub use extend::{
     Addition, ExtendReport, Extended, Membership, Place, SetError, extend, extend_monitored,
 };

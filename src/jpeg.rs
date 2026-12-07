@@ -18,7 +18,7 @@ use container::Container;
 pub(crate) use container::{Tail, Trailer};
 use edit::Patch;
 use huffman::Huffman;
-pub(crate) use syntax::{COEFFICIENTS, Frame, ZIGZAG};
+pub(crate) use syntax::{COEFFICIENTS, Frame, ZIGZAG, past_zeros};
 use syntax::{Plan, Scan};
 
 /// Fewest coded bits a block can take: one Huffman code for DC and one for AC.
@@ -62,8 +62,38 @@ pub(crate) struct Jpeg {
     container: Container,
     /// Per component, the MCU-padded block grid, natural order inside each block.
     planes: Vec<Vec<i16>>,
-    /// Per scan, the bit its intervals are padded with.
-    padding: Vec<u32>,
+    /// Per scan, how its intervals are padded.
+    padding: Vec<Padding>,
+}
+
+/// How a scan's intervals are padded: each interval's bit as the file has it (most encoders pad
+/// every interval alike; some phones' hardware pads each as it comes, DEVIATIONS.md J13), and the
+/// whole bytes of it after the scan's last block, which a few cameras write (a Kodak LS743, one).
+/// With them, the ZRL symbols some encoders write right before a block's end (DEVIATIONS.md J14),
+/// by component and block, which a reader skips and a writer puts back.
+#[derive(Clone)]
+struct Padding {
+    bits: Vec<u8>,
+    bytes: usize,
+    zrls: Vec<(u32, u32, u8)>,
+}
+
+impl Padding {
+    /// The padding bit of the scan's interval `index`.
+    fn bit(&self, index: usize) -> u32 {
+        self.bits.get(index).map_or(1, |&bit| u32::from(bit))
+    }
+
+    /// The ZRLs the encoder wrote before the end of `component`'s `block`, none for most.
+    fn zrls(&self, component: usize, block: usize) -> u8 {
+        if self.zrls.is_empty() {
+            return 0;
+        }
+        let key = (component as u32, block as u32);
+        self.zrls
+            .binary_search_by_key(&key, |&(c, b, _)| (c, b))
+            .map_or(0, |at| self.zrls[at].2)
+    }
 }
 
 impl Jpeg {
@@ -73,7 +103,7 @@ impl Jpeg {
         let container = Container::read(&bytes, &plan)?;
         // Every block takes at least two bits of coded data (a DC code and an end or an AC code), so
         // a header that claims more blocks than its scans can hold is refused before any plane is
-        // allocated: a few bytes cannot ask for gigabytes.
+        // allocated: a few bytes cannot ask for gigabytes. Coded data that short was cut.
         let coded_bits: u128 = plan.scans.iter().map(|s| s.entropy.len() as u128 * 8).sum();
         let blocks: u128 = plan
             .scans
@@ -81,7 +111,7 @@ impl Jpeg {
             .map(|s| units(&plan.frame, s) as u128 * blocks_per_unit(&plan.frame, s) as u128)
             .sum();
         if blocks * MIN_BLOCK_BITS > coded_bits {
-            return Err(StegoError::Jpeg);
+            return Err(StegoError::Damaged(crate::Damage::CutShort));
         }
         // A photo is decoded at any size the system gives memory for, and a refusal is an error,
         // never an abort. Sites are 32-bit places in the luminance, so it holds fewer than 2^32
@@ -288,7 +318,7 @@ impl Jpeg {
             return Err(StegoError::Coding);
         }
         let mut patches = Vec::with_capacity(self.plan.scans.len());
-        for (scan, &padding) in self.plan.scans.iter().zip(&self.padding) {
+        for (scan, padding) in self.plan.scans.iter().zip(&self.padding) {
             patches.push(Patch {
                 range: scan.entropy.clone(),
                 bytes: encode_scan(&self.plan.frame, scan, planes, padding)?,
@@ -323,8 +353,14 @@ impl Jpeg {
     }
 
     /// Whether a rewritten scan keeps the file as the camera writes it (`Layout`, `Metadata`).
+    /// Whole bytes of padding after a scan's last block, seen in one camera's file, keep the
+    /// length: whether their count follows where the last block ends is not known.
     pub(crate) fn writable(&self) -> Result<(), StegoError> {
-        self.container.writable()
+        self.container.writable()?;
+        if self.padding.iter().any(|padding| padding.bytes > 0) {
+            return Err(StegoError::Layout);
+        }
+        Ok(())
     }
 
     /// Whether the camera leaves bytes of its memory in the file.
@@ -402,7 +438,7 @@ fn decode_scan(
     frame: &Frame,
     scan: &Scan,
     planes: &mut [Vec<i16>],
-) -> Result<u32, StegoError> {
+) -> Result<Padding, StegoError> {
     let mut parts = bits::intervals(&bytes[scan.entropy.clone()])?;
     let total = units(frame, scan);
     let per = if scan.restart == 0 {
@@ -410,12 +446,11 @@ fn decode_scan(
     } else {
         scan.restart
     };
-    // A marker after the last interval is kept only when that interval is whole and nothing
-    // follows the marker; `intervals` has checked its number.
+    // A marker after the last interval, whole (Samsung's phones) or not (DJI's and Insta360's
+    // cameras, whose interval of 65535 leaves a partial one in their photos), is kept when nothing
+    // follows it; `intervals` has checked its number.
     if scan.terminal_restart
-        && (scan.restart == 0
-            || !total.is_multiple_of(per)
-            || parts.pop().is_none_or(|last| !last.is_empty()))
+        && (scan.restart == 0 || parts.pop().is_none_or(|last| !last.is_empty()))
     {
         return Err(StegoError::Jpeg);
     }
@@ -424,8 +459,16 @@ fn decode_scan(
     }
     let mut blocks = Vec::new();
     let mut unit = 0;
-    let mut padding = None;
-    for part in &parts {
+    // Each interval's padding bit; one that ends on a byte boundary has none yet.
+    const NONE: u8 = 2;
+    let mut bits = Vec::new();
+    bits.try_reserve_exact(parts.len())
+        .map_err(|_| StegoError::Memory)?;
+    let mut whole = 0;
+    let mut zrls: Vec<(u32, u32, u8)> = Vec::new();
+    let most_zrls = (total * blocks_per_unit(frame, scan) / 256).max(16);
+    for (index, part) in parts.iter().enumerate() {
+        let last = index + 1 == parts.len();
         let mut reader = Reader::new(part);
         let mut predictions = vec![0_i32; scan.selectors.len()];
         for _ in 0..per.min(total - unit) {
@@ -437,18 +480,52 @@ fn decode_scan(
                 let target = planes[component]
                     .get_mut(start..start + COEFFICIENTS)
                     .ok_or(StegoError::Jpeg)?;
-                decode_block(&mut reader, dc, ac, &mut predictions[slot], target)?;
+                // An interval before the last that runs out of bits is corrupt, not cut short.
+                let extra = decode_block(&mut reader, dc, ac, &mut predictions[slot], target)
+                    .map_err(|error| match error {
+                        StegoError::Damaged(crate::Damage::CutShort) if !last => {
+                            StegoError::Damaged(crate::Damage::Corrupt)
+                        }
+                        other => other,
+                    })?;
+                if extra > 0 {
+                    // Real photos have a few such blocks in tens of thousands; past one in 256
+                    // the list would cost memory no estimate counts, so it is not followed.
+                    if zrls.len() >= most_zrls {
+                        return Err(StegoError::NotReproducible);
+                    }
+                    zrls.try_reserve(1).map_err(|_| StegoError::Memory)?;
+                    zrls.push((component as u32, block as u32, extra));
+                }
             }
             unit += 1;
         }
-        // Every interval of a scan must be padded alike, or it could not be written again.
-        if let Some(bit) = reader.finish()?
-            && *padding.get_or_insert(bit) != bit
-        {
-            return Err(StegoError::NotReproducible);
+        // Each interval keeps its own padding bit, so that intervals padded unlike come back.
+        // Whole bytes of padding are kept after the scan's last block; after another, they are
+        // left over.
+        let (bit, bytes) = reader.finish()?;
+        bits.push(bit.map_or(NONE, |bit| bit as u8));
+        if bytes > 0 && !last {
+            return Err(StegoError::Damaged(crate::Damage::LeftOver));
+        }
+        whole = bytes;
+    }
+    // An interval without padding bits takes the bit before it, or the first there is.
+    let mut previous = bits.iter().copied().find(|&bit| bit != NONE).unwrap_or(1);
+    for bit in &mut bits {
+        if *bit == NONE {
+            *bit = previous;
+        } else {
+            previous = *bit;
         }
     }
-    Ok(padding.unwrap_or(1))
+    // Blocks come in the scan's order; the writer looks them up by component and block.
+    zrls.sort_unstable();
+    Ok(Padding {
+        bits,
+        bytes: whole,
+        zrls,
+    })
 }
 
 fn decode_block(
@@ -457,43 +534,50 @@ fn decode_block(
     ac: &Huffman,
     prediction: &mut i32,
     block: &mut [i16],
-) -> Result<(), StegoError> {
+) -> Result<u8, StegoError> {
+    // A size or a run that no block can have is a damaged image, as is a code the table lacks.
+    // Returns the ZRLs written right before the block's end, which some encoders add (J14).
+    let corrupt = StegoError::Damaged(crate::Damage::Corrupt);
     let size = dc.decode(reader)?;
     if size > DC_CATEGORY_MAX {
-        return Err(StegoError::Jpeg);
+        return Err(corrupt);
     }
     *prediction += reader.amplitude(size)?;
-    block[0] = i16::try_from(*prediction).map_err(|_| StegoError::Jpeg)?;
-    let mut k = 1;
+    block[0] = i16::try_from(*prediction).map_err(|_| corrupt)?;
+    let (mut k, mut zrls) = (1, 0_u8);
     while k < COEFFICIENTS {
         let rs = ac.decode(reader)?;
         let (run, size) = (usize::from(rs >> 4), rs & 15);
         if size == 0 {
             if rs != ZRL {
-                break;
+                return Ok(zrls);
             }
             k += ZRL_RUN;
+            zrls = zrls.saturating_add(1);
             continue;
         }
+        zrls = 0;
         k += run;
         if k >= COEFFICIENTS || size > AC_CATEGORY_MAX {
-            return Err(StegoError::Jpeg);
+            return Err(corrupt);
         }
-        block[ZIGZAG[k]] = i16::try_from(reader.amplitude(size)?).map_err(|_| StegoError::Jpeg)?;
+        block[ZIGZAG[k]] = i16::try_from(reader.amplitude(size)?).map_err(|_| corrupt)?;
         k += 1;
     }
-    Ok(())
+    // A block that ends at its last coefficient has no end symbol; ZRLs that reach it are not a
+    // habit this crate writes back, and the reproduction check refuses the photo.
+    Ok(0)
 }
 
 fn encode_scan(
     frame: &Frame,
     scan: &Scan,
     planes: &[&[i16]],
-    padding: u32,
+    padding: &Padding,
 ) -> Result<Vec<u8>, StegoError> {
     let size_hint = scan.entropy.len();
-    let mut writer = Writer::with_capacity(size_hint + size_hint / 32).padding(padding);
-    code_scan(frame, scan, planes, &mut writer)?;
+    let mut writer = Writer::with_capacity(size_hint + size_hint / 32).padding(padding.bit(0));
+    code_scan(frame, scan, planes, &mut writer, padding)?;
     Ok(writer.finish())
 }
 
@@ -502,19 +586,22 @@ fn scan_bytes(
     frame: &Frame,
     scan: &Scan,
     planes: &[&[i16]],
-    padding: u32,
+    padding: &Padding,
 ) -> Result<usize, StegoError> {
-    let mut writer = Writer::counter().padding(padding);
-    code_scan(frame, scan, planes, &mut writer)?;
+    let mut writer = Writer::counter().padding(padding.bit(0));
+    code_scan(frame, scan, planes, &mut writer, padding)?;
     Ok(writer.counted())
 }
 
-/// Codes every unit of `scan` from `planes` into `writer`, restart markers included.
+/// Codes every unit of `scan` from `planes` into `writer`, restart markers included, and
+/// each interval padded with its own bit and the scan's whole bytes of padding after its last
+/// block.
 fn code_scan(
     frame: &Frame,
     scan: &Scan,
     planes: &[&[i16]],
     writer: &mut Writer,
+    padding: &Padding,
 ) -> Result<(), StegoError> {
     let total = units(frame, scan);
     let mut predictions = vec![0_i32; scan.selectors.len()];
@@ -522,6 +609,7 @@ fn code_scan(
     for unit in 0..total {
         if scan.restart != 0 && unit != 0 && unit % scan.restart == 0 {
             writer.restart();
+            writer.pad_with(padding.bit(unit / scan.restart));
             predictions.fill(0);
         }
         blocks_of(frame, scan, unit, &mut blocks);
@@ -532,8 +620,12 @@ fn code_scan(
             let source = planes[component]
                 .get(start..start + COEFFICIENTS)
                 .ok_or(StegoError::Coding)?;
-            encode_block(writer, dc, ac, &mut predictions[slot], source)?;
+            let zrls = padding.zrls(component, block);
+            encode_block(writer, (dc, ac), &mut predictions[slot], source, zrls)?;
         }
+    }
+    if padding.bytes > 0 {
+        writer.pad_bytes(padding.bytes);
     }
     if scan.terminal_restart {
         writer.restart();
@@ -547,12 +639,14 @@ fn put_symbol(writer: &mut Writer, table: &Huffman, symbol: u8) -> Result<(), St
     Ok(())
 }
 
+/// Codes `block` after `prediction`, with `zrls` ZRL symbols before its end where the photo's
+/// encoder wrote them (J14), as many as leave a zero for the end symbol.
 fn encode_block(
     writer: &mut Writer,
-    dc: &Huffman,
-    ac: &Huffman,
+    (dc, ac): (&Huffman, &Huffman),
     prediction: &mut i32,
     block: &[i16],
+    zrls: u8,
 ) -> Result<(), StegoError> {
     let difference = i32::from(block[0]) - *prediction;
     *prediction = i32::from(block[0]);
@@ -582,6 +676,9 @@ fn encode_block(
         run = 0;
     }
     if run > 0 {
+        for _ in 0..usize::from(zrls).min((run - 1) / ZRL_RUN) {
+            put_symbol(writer, ac, ZRL)?;
+        }
         put_symbol(writer, ac, EOB)?;
     }
     Ok(())

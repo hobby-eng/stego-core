@@ -11,7 +11,7 @@ mod photos;
 use jpeg_encoder::SamplingFactor;
 use photos::{TestRandom, password, photo, styled};
 use stego_core::{
-    Addition, Content, Cover, Mode, Password, Place, Reading, Secret, SetError, Settings,
+    Addition, Content, Cover, Damage, Mode, Password, Place, Reading, Secret, SetError, Settings,
     StegoError, WorkFactor, extend, fit, hide, reveal,
 };
 
@@ -433,9 +433,13 @@ fn claims_huge_size() -> Vec<u8> {
 #[test]
 fn a_header_that_claims_more_blocks_than_its_data_holds_is_refused_at_once() {
     let file = claims_huge_size();
-    // The header alone already tells a host the job would be enormous.
+    // The header alone already tells a host the job would be enormous; the reader, before any
+    // work, names the file as cut short.
     assert!(stego_core::memory_estimate(&file).unwrap() > 100 << 30);
-    assert_eq!(Cover::new(file).err(), Some(StegoError::Jpeg));
+    assert_eq!(
+        Cover::new(file).err(),
+        Some(StegoError::Damaged(Damage::CutShort))
+    );
 }
 
 #[test]

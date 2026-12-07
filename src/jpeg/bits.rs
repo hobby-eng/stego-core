@@ -1,6 +1,6 @@
 //! Entropy-coded bits: byte stuffing, restart markers and padding (T.81 F.1.2.3, B.1.1.5).
 
-use crate::StegoError;
+use crate::{Damage, StegoError};
 
 pub(super) const MARKER: u8 = 0xFF;
 pub(super) const RST0: u8 = 0xD0;
@@ -53,7 +53,10 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn bit(&mut self) -> Result<u8, StegoError> {
-        let byte = self.data.get(self.bit / 8).ok_or(StegoError::Jpeg)?;
+        let byte = self
+            .data
+            .get(self.bit / 8)
+            .ok_or(StegoError::Damaged(Damage::CutShort))?;
         let value = (byte >> (7 - self.bit % 8)) & 1;
         self.bit += 1;
         Ok(value)
@@ -81,22 +84,25 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// Checks the padding after the last block of the interval and returns its bit: one-bits as
-    /// T.81 asks, or zero-bits as some cameras (Samsung's) write; `None` when there is none.
-    /// Mixed bits cannot be written again.
-    pub(crate) fn finish(mut self) -> Result<Option<u32>, StegoError> {
-        let total = self.data.len() * 8;
-        if total - self.bit >= 8 {
-            return Err(StegoError::Jpeg);
-        }
+    /// Checks the padding after the last block of the interval: one-bits as T.81 asks, or
+    /// zero-bits as some cameras (Samsung's) write, with any whole bytes of the same bit after the
+    /// partial one (a Kodak LS743 writes one). Returns the bit (`None` when there is none) and the
+    /// whole bytes. Mixed bits within a byte cannot be written again; past it, they are data left
+    /// over.
+    pub(crate) fn finish(mut self) -> Result<(Option<u32>, usize), StegoError> {
+        let spare = self.data.len() * 8 - self.bit;
         let mut padding = None;
-        while self.bit < total {
+        for place in 0..spare {
             let bit = u32::from(self.bit()?);
             if *padding.get_or_insert(bit) != bit {
-                return Err(StegoError::NotReproducible);
+                return Err(if place < spare % 8 {
+                    StegoError::NotReproducible
+                } else {
+                    StegoError::Damaged(Damage::LeftOver)
+                });
             }
         }
-        Ok(padding)
+        Ok((padding, spare / 8))
     }
 }
 
@@ -165,6 +171,11 @@ impl Writer {
         self
     }
 
+    /// Pads the intervals from here on with `bit` (0 or 1).
+    pub(crate) const fn pad_with(&mut self, bit: u32) {
+        self.fill = bit & 1;
+    }
+
     /// Writes the low `count` bits of `value`, most significant first.
     pub(crate) fn put(&mut self, value: u32, count: u8) {
         self.bits += u64::from(count);
@@ -206,7 +217,15 @@ impl Writer {
         }
     }
 
-    /// Pads the interval with one-bits and writes the next restart marker.
+    /// Pads the interval, then writes `count` whole bytes of the padding bit, as the file had.
+    pub(crate) fn pad_bytes(&mut self, count: usize) {
+        self.pad();
+        for _ in 0..count {
+            self.put(if self.fill == 1 { 0xFF } else { 0 }, 8);
+        }
+    }
+
+    /// Pads the interval with its padding bit and writes the next restart marker.
     pub(crate) fn restart(&mut self) {
         self.pad();
         self.count += 2;
@@ -242,20 +261,48 @@ mod tests {
             for _ in 0..5 {
                 reader.bit().unwrap();
             }
-            assert_eq!(reader.finish(), Ok(Some(bit)));
+            assert_eq!(reader.finish(), Ok((Some(bit), 0)));
             let mut writer = Writer::with_capacity(1).padding(bit);
             writer.put(0b10101, 5);
             assert_eq!(writer.finish(), [byte]);
         }
-        // Mixed padding cannot be written again.
+        // A whole byte of padding after the partial one, as a Kodak LS743 writes, comes back.
+        let kodak = [0b1010_1111, 0xFF];
+        let mut reader = Reader::new(&kodak);
+        for _ in 0..5 {
+            reader.bit().unwrap();
+        }
+        assert_eq!(reader.finish(), Ok((Some(1), 1)));
+        let mut writer = Writer::with_capacity(4);
+        writer.put(0b10101, 5);
+        writer.pad_bytes(1);
+        assert_eq!(writer.finish(), [0b1010_1111, 0xFF, 0x00]);
+        // Mixed padding cannot be written again; mixed bits past the first byte are left over.
         let mixed = [0b1010_1101];
         let mut reader = Reader::new(&mixed);
         for _ in 0..5 {
             reader.bit().unwrap();
         }
         assert_eq!(reader.finish(), Err(StegoError::NotReproducible));
-        // No padding at all.
-        assert_eq!(Reader::new(&[]).finish(), Ok(None));
+        let left = [0b1010_1111, 0x12];
+        let mut reader = Reader::new(&left);
+        for _ in 0..5 {
+            reader.bit().unwrap();
+        }
+        assert_eq!(reader.finish(), Err(StegoError::Damaged(Damage::LeftOver)));
+        // Mixed bits in the partial byte stay mixed padding, whole bytes after it or not.
+        let mixed_then_whole = [0b1010_1101, 0xFF];
+        let mut reader = Reader::new(&mixed_then_whole);
+        for _ in 0..5 {
+            reader.bit().unwrap();
+        }
+        assert_eq!(reader.finish(), Err(StegoError::NotReproducible));
+        // No padding at all; a block that runs past the data is a file cut short.
+        assert_eq!(Reader::new(&[]).finish(), Ok((None, 0)));
+        assert_eq!(
+            Reader::new(&[]).bit(),
+            Err(StegoError::Damaged(Damage::CutShort))
+        );
     }
 
     #[test]
