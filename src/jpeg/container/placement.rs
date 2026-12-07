@@ -2,7 +2,8 @@
 //! Nikon, Panasonic and Leica align the block to 512 bytes, Sony to 4096 from its quantization
 //! tables, OM System and Olympus to 128 or 64. After a rewritten scan the block goes where the
 //! camera would put it and the gap is filled as the camera fills it. A layout that the rule does
-//! not give back exactly is refused; one it cannot give for every length is not written into.
+//! not give back exactly is kept as found, and one it cannot give for every length, or that a
+//! camera not measured made, is written with its length kept.
 
 use crate::StegoError;
 use std::ops::Range;
@@ -213,6 +214,44 @@ fn alignment(value: usize, max: usize) -> usize {
         .map_or(max, |a| a.min(max))
 }
 
+/// Whether the camera (maker, model) is measured to leave bytes of its memory after the image:
+/// its fill does not clear the whole gap, or its layout is not predictable.
+pub(crate) fn leaves_memory((make, name): (Option<&[u8]>, Option<&[u8]>)) -> bool {
+    let maker = |m: &[u8]| make.is_some_and(|x| x.eq_ignore_ascii_case(m));
+    let model = |n: &[u8]| name.is_some_and(|x| x.eq_ignore_ascii_case(n));
+    UNPREDICTABLE.iter().any(|(m, n)| maker(m) && model(n))
+        || KNOWN
+            .iter()
+            .filter(|(m, n, _, _)| maker(m) && n.is_none_or(model))
+            .max_by_key(|(_, n, _, _)| n.is_some())
+            .is_some_and(|(_, _, _, fill)| !matches!(fill.clear, Clear::All))
+}
+
+/// Whether the maker is one that aligns the block after the image, measured on some of its models
+/// or seen to on others (DEVIATIONS.md C4): for a model not measured, a block right at the image's
+/// end does not show that it never aligns. Names are matched by their start, case aside, so that
+/// "OLYMPUS IMAGING CORP." and a Coolpix's "NIKON" count too.
+pub(crate) fn aligns(make: Option<&[u8]>) -> bool {
+    const ALIGNING: [&[u8]; 10] = [
+        b"canon",
+        b"nikon",
+        b"sony",
+        b"panasonic",
+        b"leica",
+        b"om digital",
+        b"olympus",
+        b"fujifilm",
+        b"ricoh",
+        b"sigma",
+    ];
+    make.is_some_and(|x| {
+        ALIGNING.iter().any(|m| {
+            x.get(..m.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(m))
+        })
+    })
+}
+
 /// What follows `end` in a file of whole sectors when it is less than a sector: the rest of the
 /// last one, which such a camera fills from its memory. Empty otherwise.
 pub(crate) fn last_sector_rest(length: usize, end: usize) -> Range<usize> {
@@ -286,7 +325,8 @@ impl Placement {
                 } else {
                     (from_file, Anchor::File)
                 };
-                // A gap that is not alignment moves as it is, if it holds nothing but zeros.
+                // A gap that is not alignment is taken if it holds nothing but zeros; it does not
+                // show the camera's rule, so the container keeps the length (DEVIATIONS.md C4).
                 if align < MIN_ALIGN {
                     return if bytes[end..block].iter().all(|&b| b == 0) {
                         Ok(None)
@@ -615,12 +655,38 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_camera_with_data_in_its_gap_is_refused() {
+    fn makers_that_align_on_measured_models_are_known() {
+        assert!(aligns(Some(b"Panasonic")));
+        assert!(aligns(Some(b"nikon corporation")));
+        assert!(aligns(Some(b"OLYMPUS IMAGING CORP.")));
+        assert!(aligns(Some(b"NIKON")));
+        assert!(aligns(Some(b"FUJIFILM")));
+        assert!(!aligns(Some(b"SON")));
+        assert!(!aligns(Some(b"Xiaomi")));
+        assert!(!aligns(None));
+    }
+
+    #[test]
+    fn cameras_measured_to_leave_memory_are_named() {
+        assert!(leaves_memory((Some(b"Canon"), Some(b"Canon EOS R5"))));
+        assert!(leaves_memory((Some(b"Panasonic"), Some(b"DC-GH6"))));
+        assert!(leaves_memory((Some(b"PANASONIC"), Some(b"DC-G9"))));
+        assert!(!leaves_memory((
+            Some(b"NIKON CORPORATION"),
+            Some(b"NIKON Z 8")
+        )));
+        assert!(!leaves_memory((Some(b"SONY"), None)));
+        assert!(!leaves_memory((None, None)));
+    }
+
+    #[test]
+    fn an_unknown_camera_with_data_in_its_gap_is_not_followed() {
         let mut bytes = vec![0x11; 1001];
         bytes.extend_from_slice(&[0x42; 23]);
         bytes.extend_from_slice(&[0xD8; 10]);
         let unknown = (None, None);
-        // Aligned or not, a gap that no fill gives byte for byte may hold a block of its own.
+        // Aligned or not, a gap that no fill gives byte for byte may hold a block of its own: the
+        // photo is kept as found.
         assert_eq!(
             Placement::read(&bytes, (1001, 1024), None, unknown, EMPTY).err(),
             Some(StegoError::TrailingData)

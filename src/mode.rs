@@ -19,9 +19,17 @@ pub enum Length {
     /// Only a plain JPEG, holding nothing but its image and a basic header (`NotPlain` for any
     /// other): nothing follows the image, so a new length moves nothing and no chroma moves.
     Plain,
-    /// Every photo keeps its length and every byte outside the scans, no field is rewritten but a
-    /// true table of restart places, and a photo with data or fields this crate does not follow,
-    /// or whose length cannot be kept, is refused.
+    /// Nothing after the image moves and nothing is kept as found: the photo takes a new length
+    /// unless some region or field must keep its place or size (anything after the end marker, a
+    /// field that holds the file's or the main image's length, a segment between the last scan
+    /// and the end marker, whole bytes of padding after the last block),
+    /// and keeps its length if one must, or is refused if it cannot. No field is rewritten but a
+    /// true table of restart places. Refused: data or a field kept as found, a stale table of
+    /// restart places, a photo of several scans (`TrailingData`), a record after the image that
+    /// may check it (`SuspectRecord`). What the header holds without
+    /// pointing at anything (an unknown maker note or segment) stays byte for byte and is taken.
+    /// A promise about the layout, not about meaning: it does not show that no field binds the
+    /// image.
     Strict,
     /// Every photo keeps its length; data this crate does not follow is kept as found.
     Always,
@@ -35,7 +43,7 @@ pub enum Length {
 }
 
 impl Length {
-    /// Every setting, strictest first.
+    /// Every setting, from the plainest to the freest.
     pub const ALL: [Self; 5] = [
         Self::Plain,
         Self::Strict,
@@ -64,7 +72,7 @@ impl Length {
                 "the simplest: only plain photos with nothing but the image, all others refused"
             }
             Self::Strict => {
-                "the most reliable for any photo: nothing outside the image changes, and any photo that cannot be written so is refused"
+                "the strictest layout: everything around the image stays where it was, the size kept only where something must stay in place; photos with data the program does not follow are refused"
             }
             Self::Always => {
                 "every photo keeps its exact size; data the program does not know is kept as it is"
@@ -329,8 +337,9 @@ impl Settings {
     /// Whether a record into `cover` keeps the file's exact length under these settings.
     pub(crate) fn keeps_length(&self, cover: &crate::Cover) -> bool {
         match self.length {
-            Length::Strict | Length::Always => true,
+            Length::Always => true,
             Length::Plain | Length::Free => false,
+            Length::Strict => cover.must_keep_place(),
             Length::WhenNeeded => cover.needs_kept_length(),
         }
     }

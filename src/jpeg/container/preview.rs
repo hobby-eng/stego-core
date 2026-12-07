@@ -224,57 +224,117 @@ fn ascii(tiff: &[u8], tag: u16) -> Result<Option<Vec<u8>>, StegoError> {
     Ok(Some(text[..length].trim_ascii_end().to_vec()))
 }
 
+/// Whether the camera's own image authentication is on in the MakerNote of the EXIF block `tiff`
+/// of `file`, by ExifTool's tag descriptions (DEVIATIONS.md H18): Nikon's ImageAuthentication
+/// (`0x0020`) set to 1, or Canon's original decision data, whose offset (`0x0083`, counted from
+/// the file's start) leads to the block's own start: four 0xFF bytes and a small version number.
+/// Any change of the image breaks that check; an edited copy's stale offset, which leads
+/// elsewhere, is no such check.
+pub(crate) fn authenticated(file: &[u8], tiff: &[u8]) -> Result<bool, StegoError> {
+    const CANON_DECISION_DATA: u16 = 0x0083;
+    const NIKON_AUTHENTICATION: u16 = 0x0020;
+    const NIKON_HEADER: &[u8] = b"Nikon\0";
+    let (Some(make), _) = camera(tiff) else {
+        return Ok(false);
+    };
+    let ifd = first_directory(tiff)?;
+    let Some(exif) = ifd.field(EXIF_IFD)? else {
+        return Ok(false);
+    };
+    let exif = Directory::new(tiff, exif.offset()?, ifd.little)?;
+    let Some(note) = exif.field(MAKER_NOTE)?.filter(|note| note.kind == 7) else {
+        return Ok(false);
+    };
+    let end = note
+        .value
+        .checked_add(note.count)
+        .ok_or(StegoError::Metadata)?;
+    let data = tiff.get(note.value..end).ok_or(StegoError::Metadata)?;
+    if make.eq_ignore_ascii_case(b"Canon") {
+        let tags = Directory::new(tiff, note.value, ifd.little)?;
+        let Some(field) = tags.field(CANON_DECISION_DATA)?.filter(|f| f.kind == 4) else {
+            return Ok(false);
+        };
+        let at = field.value;
+        let start = file.get(at..at.saturating_add(8));
+        return Ok(at != 0
+            && start.is_some_and(|s| {
+                s[..4] == [0xFF; 4]
+                    && (1..=15).contains(&u32::from_le_bytes([s[4], s[5], s[6], s[7]]))
+            }));
+    }
+    let nikon = make
+        .get(..5)
+        .is_some_and(|m| m.eq_ignore_ascii_case(b"NIKON"));
+    if nikon && data.starts_with(NIKON_HEADER) {
+        // Nikon's own TIFF header follows its 10-byte header, offsets counted from it.
+        let inner = data.get(10..).ok_or(StegoError::Metadata)?;
+        let little = little_endian(inner, 0)?;
+        let tags = Directory::new(inner, number32(inner, 4, little)? as usize, little)?;
+        let Some(field) = tags.field(NIKON_AUTHENTICATION)? else {
+            return Ok(false);
+        };
+        return Ok(field.kind == 1 && field.count >= 1 && inner.get(field.value_at) == Some(&1));
+    }
+    Ok(false)
+}
+
 /// Whether the EXIF block holds a JUMBF box (tag `0xcd41`), the TIFF home of a content
 /// credential, in any directory it reaches.
+///
+/// The walk goes on past a directory or pointer it cannot read, a pointer met twice, or a tag
+/// written twice, so that a malformed branch hides no credential in another; it stops after
+/// 32 directories.
 pub(crate) fn has_jumbf(tiff: &[u8]) -> Result<bool, StegoError> {
     const MAX_DIRECTORIES: usize = 32;
     const SUB_IFDS: u16 = 0x014a;
     const JUMBF: u16 = 0xcd41;
-    fn enqueue(pending: &mut [usize], count: &mut usize, next: usize) -> Result<(), StegoError> {
-        if next == 0 {
-            return Ok(());
+    // A pointer met before, or past the limit, is not walked again.
+    let enqueue = |pending: &mut [usize], count: &mut usize, next: usize| {
+        if next != 0 && *count < pending.len() && !pending[..*count].contains(&next) {
+            pending[*count] = next;
+            *count += 1;
         }
-        if *count == pending.len() || pending[..*count].contains(&next) {
-            return Err(StegoError::Metadata);
-        }
-        pending[*count] = next;
-        *count += 1;
-        Ok(())
-    }
+    };
     let little = little_endian(tiff, 0)?;
     let mut pending = [0_usize; MAX_DIRECTORIES];
     pending[0] = number32(tiff, 4, little)? as usize;
     let mut count = 1;
     let mut index = 0;
     while index < count {
-        let directory = Directory::new(tiff, pending[index], little)?;
-        if directory.field(JUMBF)?.is_some() {
+        let start = pending[index];
+        index += 1;
+        let Ok(directory) = Directory::new(tiff, start, little) else {
+            continue;
+        };
+        // A tag written twice is there all the same.
+        if !matches!(directory.field(JUMBF), Ok(None)) {
             return Ok(true);
         }
-        let mut edges = [directory.next()?, 0, 0, 0];
-        for (slot, tag) in edges[1..].iter_mut().zip([EXIF_IFD, 0x8825, 0xa005]) {
-            if let Some(field) = directory.field(tag)? {
-                *slot = field.offset()?;
+        enqueue(&mut pending, &mut count, directory.next().unwrap_or(0));
+        for tag in [EXIF_IFD, 0x8825, 0xa005] {
+            if let Ok(Some(field)) = directory.field(tag)
+                && let Ok(next) = field.offset()
+            {
+                enqueue(&mut pending, &mut count, next);
             }
         }
-        for next in edges {
-            enqueue(&mut pending, &mut count, next)?;
-        }
-        if let Some(field) = directory.field(SUB_IFDS)? {
-            if !matches!(field.kind, 4 | 13) || field.count == 0 || field.count > MAX_DIRECTORIES {
-                return Err(StegoError::Metadata);
-            }
-            for i in 0..field.count {
+        if let Ok(Some(field)) = directory.field(SUB_IFDS)
+            && matches!(field.kind, 4 | 13)
+        {
+            for i in 0..field.count.min(MAX_DIRECTORIES) {
                 let next = if field.count == 1 {
-                    field.value
+                    Some(field.value)
                 } else {
-                    let at = field.value.checked_add(4 * i).ok_or(StegoError::Metadata)?;
-                    number32(tiff, at, little)? as usize
+                    field
+                        .value
+                        .checked_add(4 * i)
+                        .and_then(|at| number32(tiff, at, little).ok())
+                        .map(|n| n as usize)
                 };
-                enqueue(&mut pending, &mut count, next)?;
+                enqueue(&mut pending, &mut count, next.unwrap_or(0));
             }
         }
-        index += 1;
     }
     Ok(false)
 }
@@ -696,7 +756,7 @@ impl Preview {
             end.checked_sub(physical_start)
                 .ok_or(StegoError::Metadata)?,
         )?;
-        let image = Plan::read(&bytes[preview.range.clone()])?;
+        let image = Plan::read(&bytes[preview.range.clone()]).map_err(super::embedded)?;
         if image.end != preview.range.len()
             || image.frame.width != number32(prefix, 4, little)? as usize
             || image.frame.height != number32(prefix, 8, little)? as usize

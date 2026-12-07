@@ -18,8 +18,9 @@ pub enum StegoError {
     /// A JPEG feature that is valid but not supported yet, such as progressive coding.
     JpegProfile,
     /// The photo holds data after its image, or a field, that the crate does not follow. Opening
-    /// keeps such a photo as found ([`crate::AfterImage::AsFound`]); the strictest setting
-    /// ([`crate::Length::Strict`]) refuses to write into it with this error.
+    /// keeps such a photo as found ([`crate::AfterImage::AsFound`]); the strict setting
+    /// ([`crate::Length::Strict`]) refuses to write into it with this error, and into a photo
+    /// with a stale table of restart places or of several scans, whose headers would move.
     TrailingData,
     /// A reference in the photo's metadata (an extra image's place or size, a preview's offset)
     /// contradicts the file, or could not be written again after a change. Opening keeps such a
@@ -33,12 +34,19 @@ pub enum StegoError {
     /// an unblurred original in XMP: a near-duplicate of the scene, which helps a detector.
     SecondPicture,
     /// The photo carries a content credential (C2PA or another JUMBF box) that binds its image
-    /// data; any change would show as tampering.
+    /// data, or the camera's own image authentication turned on in its MakerNote (Canon's
+    /// original decision data, Nikon's image authentication): any change would show as tampering.
     Signed,
+    /// The photo carries a vendor record of a kind not known to hold plain values (a Samsung SEF
+    /// record), which may be a digest of the image. The strict setting refuses it with this error;
+    /// `auto` and `always` keep it at its place, the length kept, with
+    /// [`crate::Notice::SuspectRecord`].
+    SuspectRecord,
     /// What follows the image cannot follow a new length of it: a camera's memory (an earlier
     /// photo's bytes before its next block, in the rest of its last sector, between blocks, or
-    /// after the image as OnePlus does), data kept as found, or a field that holds the file's
-    /// length. Such a photo is written with its length kept; under `Length::Free` it is refused.
+    /// after the image as OnePlus does), data kept as found, a field that holds the file's
+    /// length, or a record after the image that may check it. Such a photo is written with its
+    /// length kept; under `Length::Free` it is refused.
     Layout,
     /// The photo holds more than its image and a basic header (extra images, previews, vendor
     /// data, Apple's table of restart places), which the plainest setting does not take.
@@ -169,10 +177,10 @@ impl fmt::Display for StegoError {
                 "this kind of JPEG is not supported yet (only baseline JPEG with 8-bit samples)"
             }
             Self::TrailingData => {
-                "the photo carries data the program does not know, which the strictest setting refuses; choose another photo or a less strict setting"
+                "the photo carries data or a field the program does not follow, an outdated table of restart places or several scans, which the strict setting refuses; choose another photo or a less strict setting"
             }
             Self::Metadata => {
-                "the photo's metadata points at data that is not where it says; choose another photo"
+                "the photo's metadata points at data that is not where it says, or has a form the program does not know; choose another photo"
             }
             Self::Video => {
                 "the photo carries a video of the same moment, which would show the changes; choose a photo without one"
@@ -181,7 +189,10 @@ impl fmt::Display for StegoError {
                 "the photo carries a second large picture of the same moment, which would show the changes; choose a photo without one"
             }
             Self::Signed => {
-                "the photo carries a content credential that any change would break; choose another photo"
+                "the photo carries a content credential or the camera's own image authentication, which any change would break; choose another photo"
+            }
+            Self::SuspectRecord => {
+                "the photo carries a camera record that may check its image, which the strict setting does not take; choose another photo or a less strict setting"
             }
             Self::Layout => {
                 "what follows this photo's image cannot move, and its length may not be kept under these settings; choose another photo or keep the length"
@@ -190,7 +201,7 @@ impl fmt::Display for StegoError {
                 "the photo carries more than a plain image, which the plain setting does not take; choose a plain photo or a less strict setting"
             }
             Self::LengthNotKept => {
-                "this photo cannot keep its exact length with the record, which it needs; choose a colour photo or a shorter message"
+                "this photo cannot be written at its exact length, which these settings or the photo ask for; choose a colour photo, another photo or a freer setting"
             }
             Self::NotReproducible => {
                 "this photo was written in a way the program cannot reproduce exactly; choose another photo"

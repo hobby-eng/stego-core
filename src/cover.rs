@@ -102,10 +102,11 @@ pub enum AfterImage {
     /// Zeros, as some cameras leave.
     Zeros,
     /// The rest of the last 512-byte sector of a camera that writes whole sectors, after its
-    /// aligned preview: the camera's memory, so the photo takes a new length only when it is
-    /// blank, and keeps its length otherwise.
+    /// aligned preview: the camera's memory. The default setting keeps the length; under
+    /// `Length::Free` the photo takes a new one only when the rest is blank.
     SectorRest,
-    /// Samsung's SEF records of capture details.
+    /// Samsung's SEF records: of capture details, or with a record of a kind not known, which may
+    /// check the image ([`crate::Notice::SuspectRecord`]).
     SamsungRecords,
     /// Photo Mechanic's soft edits: crop, rotation, rating.
     PhotoMechanic,
@@ -224,7 +225,9 @@ impl Cover {
                 Tail::None => AfterImage::Nothing,
                 Tail::Zeros => AfterImage::Zeros,
                 Tail::SectorRest => AfterImage::SectorRest,
-                Tail::Trailer(Trailer::Samsung) => AfterImage::SamsungRecords,
+                Tail::Trailer(Trailer::Samsung | Trailer::SamsungSuspect) => {
+                    AfterImage::SamsungRecords
+                }
                 Tail::Trailer(Trailer::PhotoMechanic) => AfterImage::PhotoMechanic,
                 Tail::Trailer(Trailer::PixelDebug) => AfterImage::PixelDebug,
                 Tail::Trailer(Trailer::HuaweiTrace) => AfterImage::HuaweiTrace,
@@ -234,19 +237,23 @@ impl Cover {
         }
     }
 
-    /// Whether only a record that keeps the file's exact length can be written into this photo:
-    /// its camera's memory or layout after the image cannot follow a new length, or data or a
-    /// field this crate does not follow is kept as found.
+    /// Whether the default setting writes this photo with its exact length: its camera's memory or
+    /// layout after the image cannot follow a new length, data or a field this crate does not
+    /// follow is kept as found, a record after the image may check it, or a block follows the
+    /// image where an aligning camera put it (blank memory and a measured rule alike, until the
+    /// measurements say otherwise) or where it does not show whether one did.
     pub(crate) fn needs_kept_length(&self) -> bool {
-        self.jpeg.writable() == Err(StegoError::Layout)
+        self.jpeg.writable() == Err(StegoError::Layout) || self.jpeg.aligned()
     }
 
     /// Whether a record of a new length can be written into this photo as far as its file goes:
-    /// fails with [`StegoError::Layout`] when the camera's layout after the image cannot follow a
-    /// new length, or data or a field this crate does not follow is kept as found (such a photo is
-    /// written with its length kept, [`crate::Length`]), and with [`StegoError::Metadata`] when
-    /// Apple's table of restart places has a form not known. A stale table of the known form does
-    /// not stop writing: it is kept as found. Reading never needs it.
+    /// fails with [`StegoError::Signed`] when the camera's own image authentication is on (no
+    /// setting writes it), with [`StegoError::Layout`] when the camera's layout after the image
+    /// cannot follow a new length, data or a field this crate does not follow is kept as found, a
+    /// record after the image may check it, or whole bytes of padding follow the last block (such
+    /// a photo is written with its length kept, [`crate::Length`]), and with
+    /// [`StegoError::Metadata`] when Apple's table of restart places has a form not known. A stale
+    /// table of the known form does not stop writing: it is kept as found. Reading never needs it.
     pub fn writable(&self) -> Result<(), StegoError> {
         self.jpeg.writable()
     }
@@ -282,6 +289,20 @@ impl Cover {
         self.jpeg.plain()
     }
 
+    /// Whether some region or field must keep its place or size: anything after the main image,
+    /// a field that holds the file's or the main image's length, a segment between the last scan
+    /// and the end marker, or whole bytes of padding after the last block. The strict setting
+    /// keeps the length then, and takes a new one otherwise.
+    pub(crate) fn must_keep_place(&self) -> bool {
+        self.jpeg.must_keep_place()
+    }
+
+    /// Whether a record after the image may check it: kept at its place with the length, with a
+    /// notice of its own, and refused by the strict setting (DEVIATIONS.md T3).
+    pub(crate) fn suspect_record(&self) -> bool {
+        self.jpeg.suspect_record()
+    }
+
     /// Chroma coefficients that differ in `new`, this photo written.
     pub(crate) fn chroma_changes(&self, new: &Self) -> usize {
         (1..self.jpeg.frame().components.len())
@@ -294,7 +315,9 @@ impl Cover {
 
     /// [`Cover::writable`] under `settings`: a layout after the image that a new length cannot
     /// keep does not stop a record that keeps the length. The plainest setting takes only a plain
-    /// file (`NotPlain`), the strict one refuses data kept as found (`TrailingData`); a greyscale
+    /// file (`NotPlain`); the strict one refuses data kept as found, a stale table of restart
+    /// places and a photo of several scans, whose headers between the scans would move
+    /// (`TrailingData`), and a record that may check the image (`SuspectRecord`); a greyscale
     /// photo cannot keep its length (`LengthNotKept`).
     pub(crate) fn writable_with(&self, settings: &Settings) -> Result<(), StegoError> {
         if settings.length == crate::Length::Plain && !self.plain() {
@@ -302,8 +325,12 @@ impl Cover {
         }
         // Only chroma can make up a kept length; a greyscale photo has none.
         let greyscale = self.jpeg.frame().components.len() == 1;
-        let unfollowed = settings.length == crate::Length::Strict && self.as_found();
+        let strict = settings.length == crate::Length::Strict;
+        let unfollowed =
+            strict && (self.as_found() || self.restarts_stale() || self.jpeg.several_scans());
+        let suspect = strict && self.suspect_record();
         match self.writable() {
+            Ok(()) | Err(StegoError::Layout) if suspect => Err(StegoError::SuspectRecord),
             Ok(()) | Err(StegoError::Layout) if unfollowed => Err(StegoError::TrailingData),
             Ok(()) | Err(StegoError::Layout) if greyscale && settings.keeps_length(self) => {
                 Err(StegoError::LengthNotKept)
@@ -331,7 +358,8 @@ impl Cover {
 
     /// The room for a message under `settings`: none when writing would refuse the photo under
     /// them: a site rule that moves zeros its Huffman table cannot code, a layout `settings`
-    /// cannot write, or Apple's table of restart places of a form not known ([`Cover::writable`]).
+    /// cannot write, the camera's own image authentication, or Apple's table of restart places
+    /// of a form not known ([`Cover::writable`]).
     /// A stale table of the known form leaves the room as it is.
     #[must_use]
     pub fn capacity(&self, settings: &Settings) -> Capacity {

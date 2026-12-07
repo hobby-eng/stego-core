@@ -15,12 +15,26 @@ pub fn written(bytes: Vec<u8>) -> Vec<u8> {
 
 /// [`written`] with a message of `length` characters.
 pub fn written_with(bytes: Vec<u8>, length: usize) -> Vec<u8> {
+    written_under(bytes, length, &Settings::default())
+}
+
+/// [`written`] under the free length, which follows a camera's measured rule to a new length.
+pub fn written_free(bytes: Vec<u8>, length: usize) -> Vec<u8> {
+    let free = Settings {
+        length: stego_core::Length::Free,
+        ..Settings::default()
+    };
+    written_under(bytes, length, &free)
+}
+
+/// [`written_with`] under `settings`.
+pub fn written_under(bytes: Vec<u8>, length: usize, settings: &Settings) -> Vec<u8> {
     let cover = Cover::new(bytes).unwrap();
     let key = password("container test password");
     let content = Content::text(&"c".repeat(length)).unwrap();
     let result = hide(
         &[&cover],
-        &Settings::default(),
+        settings,
         Secret {
             content: &content,
             password: &key,

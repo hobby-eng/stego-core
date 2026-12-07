@@ -233,6 +233,7 @@ fn command_admit(files: &[String]) -> Result<ExitCode, Failure> {
                         .text("writable", &writable)
                         .text("length_kept", flag(Notice::SameLength))
                         .text("as_found", flag(Notice::KeptAsFound))
+                        .text("suspect_record", flag(Notice::SuspectRecord))
                         .text(
                             "camera_memory",
                             if info.camera_memory { "yes" } else { "no" },

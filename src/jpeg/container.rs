@@ -6,6 +6,7 @@
 
 mod placement;
 mod preview;
+mod refusals;
 mod restarts;
 mod trailer;
 
@@ -14,6 +15,7 @@ use super::syntax::{Plan, past_zeros};
 use crate::StegoError;
 use placement::Placement;
 use preview::Preview;
+use refusals::{declares_picture, holds_picture, media_box, signed};
 use restarts::RestartTable;
 use std::ops::Range;
 pub(crate) use trailer::Trailer;
@@ -139,102 +141,30 @@ fn holds_length(bytes: &[u8], segments: &[Segment]) -> bool {
         })
 }
 
-/// Brands of an `ftyp` box that name a still image (HEIF, AVIF, JPEG XL) rather than a video.
-const PICTURE_BRANDS: [&[u8; 4]; 8] = [
-    b"heic", b"heix", b"mif1", b"msf1", b"avif", b"avis", b"jxl ", b"JXL ",
-];
-
-/// What an ISO media box in `data` holds: a video (`Video`: an `ftyp` box of a video brand, or a
-/// QuickTime `moov` box with its `mvhd`) or a picture (`SecondPicture`: HEIF, AVIF, JPEG XL).
-fn media_box(data: &[u8]) -> Option<StegoError> {
-    let size = |at: usize| {
-        at.checked_sub(4)
-            .and_then(|from| data.get(from..at))
-            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    for (at, window) in data.windows(4).enumerate() {
-        if window == b"ftyp"
-            && size(at).is_some_and(|n| (8..=4096).contains(&n))
-            && let Some(brand) = data.get(at + 4..at + 8)
-            && brand
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || *b == b' ')
-        {
-            let picture = PICTURE_BRANDS.iter().any(|known| brand == &known[..]);
-            return Some(if picture {
-                StegoError::SecondPicture
-            } else {
-                StegoError::Video
-            });
-        }
-        if window == b"moov"
-            && size(at).is_some_and(|n| n >= 16)
-            && data.get(at + 8..at + 12) == Some(b"mvhd")
-        {
-            return Some(StegoError::Video);
-        }
-    }
-    None
-}
-
-/// Whether `data` holds a JPEG larger than half the main image (`width`, `height`) each way: a
-/// second picture of the scene rather than a preview or a gain map. Each JPEG's segments are
-/// walked to its frame header, fill bytes skipped; every step moves forward, so the walk ends.
-fn holds_picture(data: &[u8], (width, height): (usize, usize)) -> bool {
-    let mut start = 0;
-    while let Some(found) = data[start..]
-        .windows(3)
-        .position(|w| w == [0xFF, 0xD8, 0xFF])
-    {
-        let soi = start + found;
-        start = soi + 1;
-        let mut at = soi + 2;
-        while data.get(at) == Some(&0xFF) {
-            while data.get(at + 1) == Some(&0xFF) {
-                at += 1;
-            }
-            let Some(&marker) = data.get(at + 1) else {
-                break;
-            };
-            let field = |offset: usize| {
-                data.get(at + offset..at + offset + 2)
-                    .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
-            };
-            if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-                if let (Some(high), Some(wide)) = (field(5), field(7))
-                    && wide * 2 > width
-                    && high * 2 > height
-                {
-                    return true;
-                }
-                break;
-            }
-            match field(2) {
-                Some(length) if length >= 2 && marker != SOS && marker != EOI => at += 2 + length,
-                _ => break,
-            }
-        }
-    }
-    false
-}
-
-/// Whether an APP1 segment declares a second picture of the scene in XMP: Google Camera's Lens
-/// Blur keeps the unblurred original as `GImage:Data`, often in extended XMP.
-fn declares_picture(data: &[u8]) -> bool {
-    [&b"GImage:Data"[..], b"GImage:Mime"]
+/// Whether a segment of any kind (application data, a comment, a table) lies between the last
+/// scan and the end marker: inside what a camera or editor wrote as the image (DEVIATIONS.md H17).
+fn after_last_scan(segments: &[Segment]) -> bool {
+    segments
         .iter()
-        .any(|name| data.windows(name.len()).any(|w| w == *name))
+        .rposition(|s| s.marker == SOS)
+        .is_some_and(|last| last + 1 < segments.len())
 }
 
-/// Whether a segment carries a content credential: JPEG XT boxes (JUMBF), the home of a C2PA
-/// manifest, in APP11 or pointed at from the EXIF block.
-fn signed(marker: u8, data: &[u8]) -> bool {
-    match marker {
-        APP11 => data.starts_with(b"JP"),
-        // A malformed directory elsewhere is not a credential.
-        APP1 if data.starts_with(EXIF) => preview::has_jumbf(&data[EXIF.len()..]).unwrap_or(false),
-        _ => false,
+/// An image after the main one that the parser cannot read (progressive, 12-bit, damaged) is
+/// data the crate does not follow, kept as found; it is not the main image's fault.
+fn embedded(error: StegoError) -> StegoError {
+    match error {
+        StegoError::Memory => error,
+        _ => StegoError::Metadata,
     }
+}
+
+/// Whether some region or field of the file must keep its place or size: anything after the main
+/// image's end marker, a field that holds the file's length (`primary`: an XMP container's length
+/// of the main image), or a segment between the last scan and the end marker. The strict setting
+/// keeps the length then, and takes a new one otherwise.
+fn fixed(bytes: &[u8], plan: &Plan, segments: &[Segment], primary: bool) -> bool {
+    plan.end < bytes.len() || holds_length(bytes, segments) || after_last_scan(segments) || primary
 }
 
 /// The photo's extra data and the fields that point at it.
@@ -253,6 +183,18 @@ pub(crate) struct Container {
     restarts: Option<RestartTable>,
     /// Whether data or a field this crate does not follow is kept as found.
     as_found: bool,
+    /// Images besides the main one that the MPF index of a photo kept as found declares.
+    found_images: usize,
+    /// Whether some region or field must keep its place or size ([`fixed`]).
+    fixed: bool,
+    /// Whether a segment lies between the last scan and the end marker ([`after_last_scan`]).
+    after_scans: bool,
+    /// Whether a block follows the image at a place an aligning camera chose, or one that does
+    /// not show whether it did: `auto` keeps the length then (DEVIATIONS.md C1 to C8).
+    aligned: bool,
+    /// Whether the camera's own image authentication is on (DEVIATIONS.md H18): the photo opens
+    /// and reads, and every setting refuses to write into it (`Signed`).
+    authenticated: bool,
 }
 
 /// An image of an MPF index: where its size and offset fields are, and its bytes.
@@ -307,12 +249,21 @@ impl Container {
         {
             return Err(StegoError::SecondPicture);
         }
-        match Self::known(bytes, plan, &segments) {
+        // A camera's own image authentication stops writing only: a photo written before this
+        // check existed still opens and reads.
+        let authenticated = segments
+            .iter()
+            .any(|s| refusals::authenticated(bytes, s.marker, &bytes[s.body.clone()]));
+        let container = match Self::known(bytes, plan, &segments) {
             Err(why @ (StegoError::Metadata | StegoError::TrailingData)) => {
                 Self::kept_as_found(bytes, plan, &segments, why)
             }
             other => other,
-        }
+        };
+        container.map(|found| Self {
+            authenticated,
+            ..found
+        })
     }
 
     /// A file whose data and fields this crate does not all follow: everything but the scans
@@ -330,7 +281,7 @@ impl Container {
         if let Some(error) = media_box(after) {
             return Err(error);
         }
-        if holds_picture(after, (plan.frame.width, plan.frame.height)) {
+        if holds_picture(after, (plan.frame.width, plan.frame.height))? {
             return Err(StegoError::SecondPicture);
         }
         let tail = if after.is_empty() {
@@ -340,16 +291,34 @@ impl Container {
         } else {
             Tail::AsFound
         };
+        let body = |marker: u8, name: &[u8]| {
+            segments
+                .iter()
+                .find(|s| s.marker == marker && bytes[s.body.clone()].starts_with(name))
+                .map(|s| s.body.start + name.len()..s.body.end)
+        };
+        let camera = body(APP1, EXIF).map_or((None, None), |b| preview::camera(&bytes[b]));
+        let camera = (camera.0.as_deref(), camera.1.as_deref());
+        let found_images = body(APP2, MPF)
+            .and_then(|b| Mpf::declared(&bytes[b]))
+            .map_or(0, |n| n.saturating_sub(1));
         Ok(Self {
             mpf: None,
             previews: Vec::new(),
             primary_length: Vec::new(),
             placement: None,
             writable: false,
-            memory: why == StegoError::TrailingData && tail == Tail::AsFound,
+            // Data not followed after the image, or kept data of a camera known to leave memory.
+            memory: tail == Tail::AsFound
+                && (why == StegoError::TrailingData || placement::leaves_memory(camera)),
             tail,
             restarts: restart_table(bytes, plan, segments),
             as_found: true,
+            found_images,
+            fixed: fixed(bytes, plan, segments, false),
+            after_scans: after_last_scan(segments),
+            aligned: false,
+            authenticated: false,
         })
     }
 
@@ -432,11 +401,10 @@ impl Container {
         let ranges = physical_ranges(bytes, images, &previews)?;
         // A preview or an extra image larger than half the photo is a near-duplicate of the scene.
         let size = (plan.frame.width, plan.frame.height);
-        if ranges
-            .iter()
-            .any(|r| r.start >= plan.end && holds_picture(&bytes[r.clone()], size))
-        {
-            return Err(StegoError::SecondPicture);
+        for range in ranges.iter().filter(|r| r.start >= plan.end) {
+            if holds_picture(&bytes[range.clone()], size)? {
+                return Err(StegoError::SecondPicture);
+            }
         }
         let end = items.end(&ranges, bytes.len())?;
         let camera = (camera.0.as_deref(), camera.1.as_deref());
@@ -451,6 +419,16 @@ impl Container {
         if placement.is_some() && (items.primary_padding != 0 || !items.auxiliary.is_empty()) {
             return Err(StegoError::Metadata);
         }
+        // A block whose place does not show the camera's rule keeps the length (DEVIATIONS.md C4,
+        // C8): right at the image's end for a maker that aligns on its measured models, or after
+        // a gap of zeros too short to be alignment that no XMP padding counts.
+        let ambiguous = placement.is_none()
+            && ranges
+                .get(1)
+                .is_some_and(|block| match block.start - plan.end {
+                    0 => placement::aligns(camera.0),
+                    gap => gap != items.primary_padding,
+                });
         let tail = if end == bytes.len() {
             Tail::None
         } else if placement.as_ref().is_some_and(Placement::sectors) && !rest.is_empty() {
@@ -460,22 +438,37 @@ impl Container {
         } else {
             Tail::Trailer(trailer::read(bytes, end, camera.0, qualcomm)?)
         };
+        // A record of a kind not known may hold anything, as older Galaxy phones put a Motion
+        // Photo's video in one: its bytes are searched for a video and a second picture.
+        if tail == Tail::Trailer(Trailer::SamsungSuspect) {
+            if let Some(error) = media_box(&bytes[end..]) {
+                return Err(error);
+            }
+            if holds_picture(&bytes[end..], size)? {
+                return Err(StegoError::SecondPicture);
+            }
+        }
         // Gaps between the later blocks move with them: only blank ones may.
         let gaps_blank = ranges.get(1..).unwrap_or_default().windows(2).all(|pair| {
             let gap = &bytes[pair[0].end..pair[1].start];
             gap.is_empty() || placement::blank([gap, &[]], 1).is_some()
         });
-        // OnePlus's buffer rest is its memory too, and moves with every new length.
+        // OnePlus's buffer rest is its memory too, and moves with every new length. A suspect
+        // record, which may check the image, stays at its place.
         let oneplus = tail == Tail::Trailer(Trailer::OnePlusBuffer);
         let writable = placement.as_ref().is_none_or(Placement::writable)
+            && !ambiguous
             && gaps_blank
             && !oneplus
+            && tail != Tail::Trailer(Trailer::SamsungSuspect)
             && !holds_length(bytes, segments);
+        let aligned = placement.is_some() || ambiguous;
         let memory = placement
             .as_ref()
             .is_some_and(|p| !p.clears_all() || !p.rest_blank())
             || oneplus
             || !gaps_blank;
+        let fixed = fixed(bytes, plan, segments, !items.primary_length.is_empty());
         Ok(Self {
             mpf,
             previews,
@@ -486,6 +479,11 @@ impl Container {
             tail,
             restarts: restart_table(bytes, plan, segments),
             as_found: false,
+            found_images: 0,
+            fixed,
+            after_scans: after_last_scan(segments),
+            aligned,
+            authenticated: false,
         })
     }
 
@@ -494,11 +492,14 @@ impl Container {
         self.tail
     }
 
-    /// Whether a rewritten scan keeps the file as the camera writes it: `Metadata` when Apple's
-    /// table of restart places has a form not known, `Layout` when the layout after the image
-    /// cannot follow a new length or is kept as found.
+    /// Whether a rewritten scan keeps the file as the camera writes it: `Signed` when the camera's
+    /// own image authentication is on, `Metadata` when Apple's table of restart places has a form
+    /// not known, `Layout` when the layout after the image cannot follow a new length or is kept
+    /// as found.
     pub(crate) const fn writable(&self) -> Result<(), StegoError> {
-        if matches!(self.restarts, Some(RestartTable::Unknown)) {
+        if self.authenticated {
+            Err(StegoError::Signed)
+        } else if matches!(self.restarts, Some(RestartTable::Unknown)) {
             Err(StegoError::Metadata)
         } else if self.writable {
             Ok(())
@@ -524,6 +525,26 @@ impl Container {
             && !self.as_found
             && self.tail == Tail::None
             && self.writable
+            && !self.after_scans
+    }
+
+    /// Whether some region or field must keep its place or size: anything after the main image,
+    /// a field that holds the file's or the main image's length, or a segment between the last
+    /// scan and the end marker.
+    pub(crate) const fn must_keep_place(&self) -> bool {
+        self.fixed
+    }
+
+    /// Whether a record after the image may check it: Samsung's SEF trailer with a record of a
+    /// kind not known to hold scalars (DEVIATIONS.md T3).
+    pub(crate) fn suspect_record(&self) -> bool {
+        self.tail == Tail::Trailer(Trailer::SamsungSuspect)
+    }
+
+    /// Whether a block follows the image where an aligning camera put it, or where it does not
+    /// show whether one did (DEVIATIONS.md C1 to C8).
+    pub(crate) const fn aligned(&self) -> bool {
+        self.aligned
     }
 
     /// Whether the camera leaves bytes of its memory in the file.
@@ -546,9 +567,12 @@ impl Container {
         matches!(self.restarts, Some(RestartTable::Stale))
     }
 
-    /// Images and blocks besides the main one: MPF entries and what the EXIF block points at.
+    /// Images and blocks besides the main one: MPF entries and what the EXIF block points at; for
+    /// a photo kept as found, what its MPF index declares.
     pub(crate) fn extra_images(&self) -> usize {
-        self.mpf.as_ref().map_or(0, |m| m.images.len() - 1) + self.previews.len()
+        self.mpf.as_ref().map_or(0, |m| m.images.len() - 1)
+            + self.previews.len()
+            + self.found_images
     }
 
     /// The file with the `patches` of its scans applied, every field that points at moved data
@@ -699,7 +723,7 @@ fn physical_ranges(
             return Err(StegoError::Metadata);
         }
         if reference.jpeg {
-            let image = Plan::read(&bytes[reference.range.clone()])?;
+            let image = Plan::read(&bytes[reference.range.clone()]).map_err(embedded)?;
             if image.end != reference.range.len() {
                 return Err(StegoError::Metadata);
             }
@@ -724,7 +748,7 @@ fn physical_ranges(
         if previews.iter().any(|p| !p.jpeg && p.range == pair[1]) {
             continue;
         }
-        let auxiliary = Plan::read(&bytes[pair[1].clone()])?;
+        let auxiliary = Plan::read(&bytes[pair[1].clone()]).map_err(embedded)?;
         if auxiliary.end != pair[1].len() {
             return Err(StegoError::Metadata);
         }
@@ -742,6 +766,24 @@ fn physical_ranges(
 }
 
 impl Mpf {
+    /// The number of images the MPF index `data` declares, the rest of it unchecked.
+    fn declared(data: &[u8]) -> Option<usize> {
+        let little = match data.get(..2)? {
+            b"II" => true,
+            b"MM" => false,
+            _ => return None,
+        };
+        let ifd = number32(data, 4, little).ok()? as usize;
+        let count = usize::from(number16(data, ifd, little).ok()?).min(MAX_TAGS);
+        (0..count).find_map(|i| {
+            let at = ifd + 2 + i * 12;
+            (number16(data, at, little).ok()? == NUMBER_IMAGES)
+                .then(|| number32(data, at + 8, little).ok())
+                .flatten()
+                .map(|n| (n as usize).min(MAX_IMAGES))
+        })
+    }
+
     /// The MPF index at `bytes[base..end]` (CIPA DC-007): offsets count from `base`, the first
     /// image is the main one and ends at `primary_end`; every other image is one whole JPEG.
     fn read(bytes: &[u8], base: usize, end: usize, primary_end: usize) -> Result<Self, StegoError> {
@@ -998,6 +1040,11 @@ mod tests {
             tail: Tail::Trailer(Trailer::OnePlusBuffer),
             restarts: None,
             as_found: false,
+            found_images: 0,
+            fixed: true,
+            after_scans: false,
+            aligned: false,
+            authenticated: false,
         };
         let bytes: Vec<u8> = (0..100).collect();
         let scan = |length: usize| {

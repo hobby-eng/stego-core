@@ -49,6 +49,10 @@ pub enum Notice {
     /// image would show the change. A host asks the person to send a photo of the same camera,
     /// taken only for that, and to name the camera, so that a later version can follow it.
     KeptAsFound,
+    /// A camera record after the image, of a kind not known to hold plain values (a Samsung SEF
+    /// record), is kept at its place with the length: it may check the image, and whoever checks
+    /// it would see the change. A host shows it in either mode.
+    SuspectRecord,
 }
 
 impl Notice {
@@ -57,16 +61,23 @@ impl Notice {
     pub const fn essential(self) -> bool {
         matches!(
             self,
-            Self::KeepOriginalPrivate | Self::KeepNeighboursPrivate | Self::KeptAsFound
+            Self::KeepOriginalPrivate
+                | Self::KeepNeighboursPrivate
+                | Self::KeptAsFound
+                | Self::SuspectRecord
         )
     }
 }
 
 impl Cover {
     /// What writing into this photo under `settings` will tell the person: the notices its
-    /// report will carry, except that a length free to change may stay the same.
+    /// report will carry, except that a length free to change may stay the same. None for a photo
+    /// that `settings` refuse: its error is what the person sees.
     #[must_use]
     pub fn notices(&self, settings: &Settings) -> Vec<Notice> {
+        if self.writable_with(settings).is_err() {
+            return Vec::new();
+        }
         list(self, settings.keeps_length(self))
     }
 }
@@ -94,6 +105,9 @@ fn list(original: &Cover, same_length: bool) -> Vec<Notice> {
     }
     if original.as_found() {
         out.push(Notice::KeptAsFound);
+    }
+    if original.suspect_record() {
+        out.push(Notice::SuspectRecord);
     }
     out
 }

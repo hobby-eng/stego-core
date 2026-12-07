@@ -128,7 +128,7 @@ pub struct Measurement {
     pub nonzero_ac: usize,
     /// Full blocks of the luminance: rows, columns.
     pub full_blocks: (usize, usize),
-    /// Whether the file kept its exact length ([`crate::Length`]).
+    /// Whether the new file came out at the exact length of the photo, asked for or not.
     pub length_kept: bool,
     /// Chroma coefficients moved by one to keep it.
     pub chroma_changes: usize,
@@ -348,7 +348,7 @@ fn measure(
         sites: sites.positions.len(),
         nonzero_ac: sites.nonzero_ac,
         full_blocks: (high, wide),
-        length_kept: plan.settings.keeps_length(cover),
+        length_kept: new.bytes().len() == cover.bytes().len(),
         chroma_changes: cover.chroma_changes(&new),
         secret_bytes: sizes.secret,
         decoy_bytes: sizes.decoy,

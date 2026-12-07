@@ -13,7 +13,7 @@ mod files;
 #[path = "support/photos.rs"]
 mod photos;
 
-use files::{mpf_entries, with_extra, with_segment};
+use files::{mpf_entries, restart_places, restart_table, with_extra, with_segment};
 use jpeg_encoder::{ColorType, Encoder};
 use photos::{TestRandom, password, photo_bytes};
 use stego_core::{
@@ -29,6 +29,26 @@ fn hidden(cover: &Cover, settings: &Settings) -> Result<Vec<u8>, StegoError> {
         password: &key,
     };
     hide(&[cover], settings, secret, None, &mut TestRandom(35)).map(|r| r.files()[0].clone())
+}
+
+#[test]
+fn an_extra_image_the_parser_cannot_read_is_kept_as_found() {
+    // A progressive preview after a baseline photo: before, the photo was refused as if its main
+    // image were progressive.
+    let pixels: Vec<u8> = (0..64 * 48 * 3)
+        .map(|i: u32| (i * 11 % 251) as u8)
+        .collect();
+    let mut progressive = Vec::new();
+    let mut encoder = Encoder::new(&mut progressive, 85);
+    encoder.set_progressive(true);
+    encoder.encode(&pixels, 64, 48, ColorType::Rgb).unwrap();
+    let bytes = with_extra(&photo_bytes(320, 240, 64, 0), &progressive);
+    let cover = Cover::new(bytes).unwrap();
+    assert!(
+        cover
+            .notices(&Settings::default())
+            .contains(&Notice::KeptAsFound)
+    );
 }
 
 #[test]
@@ -64,9 +84,11 @@ fn a_second_large_picture_of_the_scene_is_refused_wherever_it_sits() {
     // An MPF image the size of the photo, fully followed otherwise.
     let full = with_extra(&main, &photo_bytes(320, 240, 64, 0));
     assert_eq!(Cover::new(full).err(), Some(StegoError::SecondPicture));
-    // Half the size each way is a preview or a gain map, and stays.
+    // Half the size each way, rounded up for odd sides, is a preview or a gain map, and stays.
     let half = with_extra(&main, &photo_bytes(160, 120, 65, 0));
     assert!(Cover::new(half).is_ok());
+    let odd = photo_bytes(321, 241, 63, 0);
+    assert!(Cover::new(with_extra(&odd, &photo_bytes(161, 121, 65, 0))).is_ok());
     // The unblurred original of a Lens Blur photo, declared in XMP.
     let blur = with_segment(
         &main,
@@ -98,16 +120,72 @@ fn a_credential_named_in_the_exif_block_is_refused() {
     assert_eq!(Cover::new(signed).err(), Some(StegoError::Signed));
 }
 
+/// The strict setting takes a new length unless something must keep its place: what follows the
+/// image, or a segment between the last scan and the end marker; then the length is kept, or
+/// the photo refused where it cannot be, as a greyscale one. It refuses what it does not follow:
+/// data kept as found and a stale table of restart places.
 #[test]
-fn the_strictest_setting_writes_only_what_it_follows_and_keeps_its_length() {
+fn the_strict_setting_writes_only_what_it_follows_and_keeps_a_length_that_must_stay() {
     let strict = Settings {
         length: Length::Strict,
         ..Settings::default()
     };
     let plain = Cover::new(photo_bytes(320, 240, 67, 0)).unwrap();
     let new = hidden(&plain, &strict).unwrap();
-    assert_eq!(new.len(), plain.bytes().len());
-    assert!(plain.notices(&strict).contains(&Notice::SameLength));
+    assert_ne!(
+        new.len(),
+        plain.bytes().len(),
+        "nothing must keep its place"
+    );
+    assert!(plain.notices(&strict).contains(&Notice::NewLength));
+    let extra = photo_bytes(64, 48, 71, 0);
+    let followed = Cover::new(with_extra(&photo_bytes(320, 240, 72, 0), &extra)).unwrap();
+    let new = hidden(&followed, &strict).unwrap();
+    assert_eq!(
+        new.len(),
+        followed.bytes().len(),
+        "the extra image keeps its place"
+    );
+    assert!(followed.notices(&strict).contains(&Notice::SameLength));
+    // A comment between the last scan and the end marker keeps its place under `strict`, moves
+    // as it is under the default, and is more than a plain file.
+    let main = photo_bytes(320, 240, 73, 0);
+    let end = main.len() - 2;
+    let commented = [&main[..end], b"\xFF\xFE\x00\x06note", &main[end..]].concat();
+    let cover = Cover::new(commented.clone()).unwrap();
+    assert_eq!(hidden(&cover, &strict).unwrap().len(), commented.len());
+    let moved = hidden(&cover, &Settings::default()).unwrap();
+    assert_ne!(moved.len(), commented.len());
+    assert!(moved.ends_with(b"\xFF\xFE\x00\x06note\xFF\xD9"));
+    let plainest = Settings {
+        length: Length::Plain,
+        ..Settings::default()
+    };
+    assert_eq!(hidden(&cover, &plainest).err(), Some(StegoError::NotPlain));
+    // A greyscale photo with nothing to keep takes a new length; with an extra image it is
+    // refused, as only chroma can make up a kept length.
+    let pixels: Vec<u8> = (0..320 * 240).map(|i: u32| (i * 7 % 251) as u8).collect();
+    let mut grey = Vec::new();
+    Encoder::new(&mut grey, 90)
+        .encode(&pixels, 320, 240, ColorType::Luma)
+        .unwrap();
+    let alone = Cover::new(grey.clone()).unwrap();
+    assert_ne!(hidden(&alone, &strict).unwrap().len(), grey.len());
+    let grey_extra = Cover::new(with_extra(&grey, &extra)).unwrap();
+    assert_eq!(
+        hidden(&grey_extra, &strict).err(),
+        Some(StegoError::LengthNotKept)
+    );
+    // A stale table of restart places, which leaves a marker out, is refused.
+    let restarted = photo_bytes(320, 240, 74, 10);
+    let places = restart_places(&restarted);
+    let stale = with_segment(&restarted, 0xEA, &restart_table(&places[1..]));
+    let cover = Cover::new(stale).unwrap();
+    assert!(hidden(&cover, &Settings::default()).is_ok());
+    assert_eq!(
+        hidden(&cover, &strict).err(),
+        Some(StegoError::TrailingData)
+    );
     let mut unknown = photo_bytes(320, 240, 68, 0);
     unknown.extend(b"\x01\x02vendor data of a kind not known");
     let cover = Cover::new(unknown).unwrap();
@@ -120,6 +198,13 @@ fn the_strictest_setting_writes_only_what_it_follows_and_keeps_its_length() {
     assert_eq!(
         hidden(&cover, &strict).err(),
         Some(StegoError::TrailingData)
+    );
+    // A refused photo carries no notices: its error is what the person sees.
+    assert!(cover.notices(&strict).is_empty());
+    assert!(
+        cover
+            .notices(&Settings::default())
+            .contains(&Notice::KeptAsFound)
     );
 }
 

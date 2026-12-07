@@ -47,7 +47,8 @@ jpeg = []
 research = ["jpeg"]
 
 [dev-dependencies]
-# Synthetic test photos only; no photo file is committed.
+# Synthetic test photos; the one photo file committed, tests/data/three-scans.jpg, is synthetic
+# too (cjpeg with a scan script).
 jpeg-encoder = "=0.7.1"
 # Seeded coefficients for the tests of keeping a scan's length.
 chacha20 = { version = "=0.10.2", default-features = false, features = ["rng"] }

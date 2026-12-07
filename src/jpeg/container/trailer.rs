@@ -1,7 +1,8 @@
 //! Known data after the last image of a photo, kept byte for byte: Samsung's SEF trailer of scalar
 //! records, Photo Mechanic's soft edits, the Pixel camera's debug records, Huawei's camera trace and
 //! the rest of OnePlus's camera buffer (its memory, never written into). Nothing in them points at
-//! an absolute place in the file or is pointed at from the header; every other trailer is refused.
+//! an absolute place in the file or is pointed at from the header. A SEF trailer with a record of
+//! another kind is kept as well, as a suspect: it may be a digest of the image (DEVIATIONS.md T3).
 
 use super::number32;
 use crate::StegoError;
@@ -11,6 +12,9 @@ use crate::StegoError;
 pub(crate) enum Trailer {
     /// Samsung's SEF records (ExifTool `Samsung.pm`): offsets count back from their directory.
     Samsung,
+    /// A well-formed SEF trailer with a record of a kind not known to hold scalars, or a known
+    /// kind with a value not of its form: it may be a digest of the image, so it stays in place.
+    SamsungSuspect,
     /// Photo Mechanic's IPTC soft edits (ExifTool `PhotoMechanic.pm`): crop, rotation, rating.
     PhotoMechanic,
     /// The Pixel camera's debug records: opaque payloads named `…Debug`.
@@ -32,8 +36,11 @@ pub(crate) fn read(
 ) -> Result<Trailer, StegoError> {
     let tail = bytes.get(start..).ok_or(StegoError::Metadata)?;
     if tail.ends_with(b"SEFT") {
-        samsung(bytes, start)?;
-        return Ok(Trailer::Samsung);
+        return Ok(if samsung(bytes, start)? {
+            Trailer::SamsungSuspect
+        } else {
+            Trailer::Samsung
+        });
     }
     if tail.ends_with(b"cbipcbbl") {
         photo_mechanic(bytes, start)?;
@@ -83,9 +90,9 @@ fn oneplus_buffer(tail: &[u8], qualcomm: bool) -> Result<(), StegoError> {
     Ok(())
 }
 
-/// SEF records whose kinds are known to hold scalars only, never absolute file offsets, filling
-/// everything from `start` to the directory.
-fn samsung(bytes: &[u8], start: usize) -> Result<(), StegoError> {
+/// SEF records filling everything from `start` to the directory, none of them holding an absolute
+/// file offset. Whether one of them is not known to hold scalars only, a suspect.
+fn samsung(bytes: &[u8], start: usize) -> Result<bool, StegoError> {
     const MAX_RECORDS: usize = 64;
     let end = bytes.len();
     let at = end.checked_sub(8).ok_or(StegoError::TrailingData)?;
@@ -99,6 +106,7 @@ fn samsung(bytes: &[u8], start: usize) -> Result<(), StegoError> {
         return Err(StegoError::TrailingData);
     }
     let mut ranges = Vec::with_capacity(count);
+    let mut unknown = false;
     for i in 0..count {
         let at = directory + 12 + i * 12;
         let kind = number32(bytes, at, true)?;
@@ -112,41 +120,12 @@ fn samsung(bytes: &[u8], start: usize) -> Result<(), StegoError> {
         {
             return Err(StegoError::TrailingData);
         }
-        let name = match kind {
-            0x0a01_0000 => b"Image_UTC_Data".as_slice(),
-            0x0aa1_0000 => b"MCC_Data",
-            0x0cc1_0000 => b"Color_Display_P3",
-            0x0cd2_0000 => b"Photo_HDR_Info",
-            0x0c61_0000 => b"Camera_Capture_Mode_Info",
-            // A decimal camera scene number.
-            0x0d21_0000 => b"Camera_Scene_Info",
-            // Ten decimal fields and two fixed-point values.
-            0x0ce1_0000 => b"Gallery_DC_Data",
-            // Flags of the front camera and of the Pro mode, whose value is their own name.
-            0x0910_0000 => b"Front_Cam_Selfie_Info",
-            0x09f0_0000 => b"Pro_Mode_Info",
-            _ => return Err(StegoError::TrailingData),
-        };
         let name_length = number32(bytes, block + 4, true)? as usize;
-        if name_length != name.len()
-            || size < 8 + name_length
-            || bytes.get(block + 8..block + 8 + name_length) != Some(name)
-        {
+        if name_length.checked_add(8).is_none_or(|n| n > size) {
             return Err(StegoError::TrailingData);
         }
-        let value = &bytes[block + 8 + name_length..finish];
-        if kind == 0x0d21_0000
-            && (value.is_empty() || value.len() > 10 || !value.iter().all(u8::is_ascii_digit))
-        {
-            return Err(StegoError::TrailingData);
-        }
-        if kind == 0x0ce1_0000 && !gallery_scalars(value) {
-            return Err(StegoError::TrailingData);
-        }
-        // Any other value might be a digest of the image, which a change would break.
-        if matches!(kind, 0x0910_0000 | 0x09f0_0000) && value != name {
-            return Err(StegoError::TrailingData);
-        }
+        let (name, value) = bytes[block + 8..finish].split_at(name_length);
+        unknown |= !scalars(kind, name, value);
         ranges.push(block..finish);
     }
     // The records fill the space before the directory without a gap or an overlap.
@@ -161,7 +140,38 @@ fn samsung(bytes: &[u8], start: usize) -> Result<(), StegoError> {
     if cursor != directory {
         return Err(StegoError::TrailingData);
     }
-    Ok(())
+    // A well-formed trailer with a record not known to be scalars may hold a digest of the image,
+    // which any change would break: kept in place, and refused by the strict setting.
+    Ok(unknown)
+}
+
+/// Whether a SEF record of `kind`, named `name`, is of a kind known to hold scalars only and
+/// holds the value that kind has.
+fn scalars(kind: u32, name: &[u8], value: &[u8]) -> bool {
+    let expected = match kind {
+        0x0a01_0000 => b"Image_UTC_Data".as_slice(),
+        0x0aa1_0000 => b"MCC_Data",
+        0x0cc1_0000 => b"Color_Display_P3",
+        0x0cd2_0000 => b"Photo_HDR_Info",
+        0x0c61_0000 => b"Camera_Capture_Mode_Info",
+        0x0d21_0000 => b"Camera_Scene_Info",
+        0x0ce1_0000 => b"Gallery_DC_Data",
+        0x0910_0000 => b"Front_Cam_Selfie_Info",
+        0x09f0_0000 => b"Pro_Mode_Info",
+        _ => return false,
+    };
+    name == expected
+        && match kind {
+            // A decimal camera scene number.
+            0x0d21_0000 => {
+                !value.is_empty() && value.len() <= 10 && value.iter().all(u8::is_ascii_digit)
+            }
+            // Ten decimal fields and two fixed-point values.
+            0x0ce1_0000 => gallery_scalars(value),
+            // Flags of the front camera and of the Pro mode, whose value is their own name.
+            0x0910_0000 | 0x09f0_0000 => value == name,
+            _ => true,
+        }
 }
 
 /// The Gallery record's text: ten unsigned decimal fields, then two fixed-point values.
@@ -378,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn samsung_records_of_known_scalar_kinds_are_kept_and_others_refused() {
+    fn samsung_records_of_known_scalar_kinds_are_kept_and_others_kept_as_suspects() {
         let good = sef(&[
             (0x0a01_0000, b"Image_UTC_Data", b"1660424921000"),
             (0x0d21_0000, b"Camera_Scene_Info", b"12"),
@@ -391,11 +401,11 @@ mod tests {
         )]);
         assert_eq!(read_any(&selfie, 0), Ok(Trailer::Samsung));
         let binary = sef(&[(0x0910_0000, b"Front_Cam_Selfie_Info", b"\x00\x01")]);
-        assert_eq!(read_any(&binary, 0), Err(StegoError::TrailingData));
+        assert_eq!(read_any(&binary, 0), Ok(Trailer::SamsungSuspect));
         // The Pro mode of a Galaxy S25 Ultra writes the same kind of flag.
         let pro = sef(&[(0x09f0_0000, b"Pro_Mode_Info", b"Pro_Mode_Info")]);
         assert_eq!(read_any(&pro, 0), Ok(Trailer::Samsung));
-        // Any other value is refused: none, binary, the name with more, or other text.
+        // Any other value may be a digest: none, binary, the name with more, or other text.
         let digest = [b'a'; 64];
         for value in [
             &b""[..],
@@ -405,13 +415,13 @@ mod tests {
             &digest,
         ] {
             let other = sef(&[(0x09f0_0000, b"Pro_Mode_Info", value)]);
-            assert_eq!(read_any(&other, 0), Err(StegoError::TrailingData));
+            assert_eq!(read_any(&other, 0), Ok(Trailer::SamsungSuspect));
         }
         let unknown = sef(&[(0x0b40_0000, b"Some_Other_Data", b"\x01\x02")]);
-        assert_eq!(read_any(&unknown, 0), Err(StegoError::TrailingData));
+        assert_eq!(read_any(&unknown, 0), Ok(Trailer::SamsungSuspect));
         let scene = sef(&[(0x0d21_0000, b"Camera_Scene_Info", b"1x")]);
-        assert_eq!(read_any(&scene, 0), Err(StegoError::TrailingData));
-        // A gap before the first record is not accounted for.
+        assert_eq!(read_any(&scene, 0), Ok(Trailer::SamsungSuspect));
+        // A gap before the first record is not accounted for: a broken trailer, kept as found.
         let mut gap = vec![0];
         gap.extend_from_slice(&good);
         assert_eq!(read_any(&gap, 0), Err(StegoError::TrailingData));

@@ -1,7 +1,8 @@
 //! Apple's table of where each restart interval of the main scan starts (APP10 `AROT`, found in
 //! iPhone and iPad JPEGs). A rewritten scan moves its markers, so the table is written again from
 //! the new scan. A table of the known form whose entries miss the markers, as an editor leaves
-//! it, is kept as found; one of another form is never guessed at, and writing is refused.
+//! it, is kept as found; one of another form, or counted from another base, is never guessed at,
+//! and writing is refused.
 
 use super::super::bits::{MARKER, RESTART_CYCLE, RST0};
 use super::super::edit::Patch;
@@ -46,11 +47,30 @@ impl RestartTable {
         if !data[end..].iter().all(|&b| b == 0) {
             return Self::Unknown;
         }
-        if places(&bytes[scan.clone()]) == Some(data[HEADER..end].to_vec()) {
-            Self::True(body.start + HEADER..body.start + end)
-        } else {
-            Self::Stale
+        let Some(found) = places(&bytes[scan.clone()]) else {
+            return Self::Stale;
+        };
+        let table = &data[HEADER..end];
+        if found == table {
+            return Self::True(body.start + HEADER..body.start + end);
         }
+        // Every entry off by one amount is a table counted from another base, not a stale one.
+        let offsets = |entries: &[u8]| {
+            entries
+                .as_chunks::<ENTRY>()
+                .0
+                .iter()
+                .map(|e| i64::from(u32::from_le_bytes(*e)))
+                .collect::<Vec<_>>()
+        };
+        let (found, table) = (offsets(&found), offsets(table));
+        let shifted = found.len() == table.len()
+            && found.len() >= 2
+            && found
+                .first()
+                .zip(table.first())
+                .is_some_and(|(f, t)| found.iter().zip(&table).all(|(a, b)| b - a == t - f));
+        if shifted { Self::Unknown } else { Self::Stale }
     }
 
     /// The table's new entries for the rewritten scans `scans`, or nothing when they are the same
@@ -157,6 +177,13 @@ mod tests {
             "a wrong place"
         );
         assert_eq!(check(body(1, &[1], &[])), Err("stale"), "a marker left out");
+        // Every entry off by one amount: a table counted from another base, not guessed at.
+        assert_eq!(
+            check(body(2, &[11, 14], &[])),
+            Err("unknown"),
+            "another base"
+        );
+        assert_eq!(check(body(2, &[0, 3], &[])), Err("unknown"), "another base");
         // Any other form is not guessed at, even when its entries are right.
         assert_eq!(
             check(body(2, &[1, 4], &[0, 1])),

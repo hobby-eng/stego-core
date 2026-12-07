@@ -377,6 +377,27 @@ impl Jpeg {
     pub(crate) fn plain(&self) -> bool {
         self.container.plain()
     }
+
+    /// Whether some region or field must keep its place or size; whole bytes of padding after a
+    /// scan's last block keep the length as well (see [`Self::writable`]).
+    pub(crate) fn must_keep_place(&self) -> bool {
+        self.container.must_keep_place() || self.padding.iter().any(|padding| padding.bytes > 0)
+    }
+
+    /// Whether a record after the image may check it (DEVIATIONS.md T3).
+    pub(crate) fn suspect_record(&self) -> bool {
+        self.container.suspect_record()
+    }
+
+    /// Whether a block follows the image at an aligning camera's place, or an ambiguous one.
+    pub(crate) const fn aligned(&self) -> bool {
+        self.container.aligned()
+    }
+
+    /// Whether the image is coded in more than one scan.
+    pub(crate) const fn several_scans(&self) -> bool {
+        self.plan.scans.len() > 1
+    }
 }
 
 const fn symbol(run: usize, size: u8) -> u8 {
