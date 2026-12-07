@@ -92,9 +92,9 @@ pub(crate) fn write_nested(
         &sealed,
     )?;
     let outer_report = record(Layer::Standard, rule, body, outer_part.len() - header);
-    run.meter(Step::Save, 0)?;
+    let save = run.meter(Step::Save, 0)?;
     Ok(Written {
-        bytes: cover.encode_record(&coded.luma, (run.settings, run.monitor))?,
+        bytes: cover.encode_record(&coded.luma, (run.settings, &save), random)?,
         sites: sites.positions.len(),
         nonzero_ac: sites.nonzero_ac,
         changes: coded.changes,

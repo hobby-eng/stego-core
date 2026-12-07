@@ -109,7 +109,7 @@ pub(crate) fn write_decoy(
             record(Layer::Decoy, rule, body, pair.decoy_part.len() - header)
         }
     };
-    run.meter(Step::Save, 0)?;
+    let save = run.meter(Step::Save, 0)?;
     let mut out = luma.to_vec();
     let changes = prepared.lane.apply(&write.stego, &mut out)?;
     let kept = run.measure.then_some(Kept {
@@ -121,7 +121,7 @@ pub(crate) fn write_decoy(
         free: Some(free),
     });
     Ok(Written {
-        bytes: cover.encode_record(&out, (run.settings, run.monitor))?,
+        bytes: cover.encode_record(&out, (run.settings, &save), random)?,
         sites: sites.positions.len(),
         nonzero_ac: sites.nonzero_ac,
         changes,

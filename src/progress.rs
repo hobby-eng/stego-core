@@ -13,7 +13,9 @@ pub enum Step {
     Price,
     /// The trellis placing the records into a photo, in trellis columns, both passes counted.
     Code,
-    /// Coding the changed photo into its new file; it runs to its end.
+    /// Coding the changed photo into its new file. Where the photo keeps its length, the fix of
+    /// that length counts its work in coded units, its whole not known (0), and stops at a
+    /// request; a plain coding runs to its end.
     Save,
     /// Reading the new files back with each password, in rules tried; opening each new file
     /// first runs to its end.

@@ -125,9 +125,9 @@ pub(crate) fn write_standard(
     let sealed = seal(plain, body, lane_keys.cipher(), &aad, random)?;
     let request = ternary_request(cover, luma, run, rule, bits);
     let coded = ternary_record(&request, &sites, &lane_keys, sites.positions.len(), &sealed)?;
-    run.meter(Step::Save, 0)?;
+    let save = run.meter(Step::Save, 0)?;
     Ok(Written {
-        bytes: cover.encode_record(&coded.luma, (run.settings, run.monitor))?,
+        bytes: cover.encode_record(&coded.luma, (run.settings, &save), random)?,
         sites: sites.positions.len(),
         nonzero_ac: sites.nonzero_ac,
         changes: coded.changes,

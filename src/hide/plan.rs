@@ -159,7 +159,7 @@ pub(crate) fn prepare(
         .measure
         .then(|| order.iter().map(|&i| base[i as usize]).collect());
     drop(base);
-    let lane = Lane::new(sites, luma, order, meter)?;
+    let lane = Lane::new(&sites.positions, luma, order, meter)?;
     if let Some(wet) = request.wet {
         // Read in keyed order over the whole photo: a long pass, checked for a stop.
         for (j, &position) in lane.positions.iter().enumerate() {

@@ -57,7 +57,7 @@ pub enum Permitted {
 
 /// Costs of changing each selected coefficient by `+1` and by `-1`.
 ///
-/// Indexes match the `positions` passed to [`CostModel::costs`]. `f64::INFINITY` marks a
+/// Indexes match the positions a cost model was asked to price. `f64::INFINITY` marks a
 /// forbidden change; every other value is finite. Costs are only compared within one image
 /// and one payload. Where both changes cost the same, one price is kept for the two.
 #[derive(Debug, Default)]

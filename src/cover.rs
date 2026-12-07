@@ -314,14 +314,16 @@ impl Cover {
     }
 
     /// The file with `luma` in place of its luminance, keeping its exact length where `settings`
-    /// ask for it ([`Settings::keeps_length`]).
+    /// ask for it ([`Settings::keeps_length`]); that fix reports its work to `meter` and draws
+    /// its order from `random`.
     pub(crate) fn encode_record(
         &self,
         luma: &[i16],
-        (settings, monitor): (&Settings, &dyn crate::progress::Monitor),
+        (settings, meter): (&Settings, &crate::progress::Meter<'_>),
+        random: &mut dyn crate::Random,
     ) -> Result<Vec<u8>, StegoError> {
         if settings.keeps_length(self) {
-            self.jpeg.encode_kept(luma, monitor)
+            self.jpeg.encode_kept(luma, meter, random)
         } else {
             self.jpeg.encode(luma)
         }

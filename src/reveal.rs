@@ -524,7 +524,12 @@ fn hidden(cover: &Cover, keys: &Keys, meter: &Meter<'_>) -> Result<Option<Found>
         return Ok(None);
     };
     // One syndrome of the largest size serves every smaller one as its prefix.
-    let words = hidden_syndrome(&sites, luma, (lane_keys.coder, record_bits(largest)), meter)?;
+    let words = hidden_syndrome(
+        &sites.positions,
+        luma,
+        (lane_keys.coder, record_bits(largest)),
+        meter,
+    )?;
     for body in candidates {
         let bits = syndrome_bits(&words, record_bits(body));
         let aad = associated(cover.context(), Layer::Hidden.id(), rule.id(), body);

@@ -100,9 +100,9 @@ pub(crate) fn write_separate(
     // The ones the secret's record opened are the photo's share; the decoy opens no others.
     request.opened = Some(&first.opened);
     let second = ternary_record(&request, &sites, &decoy_lane, n, &sealed)?;
-    run.meter(Step::Save, 0)?;
+    let save = run.meter(Step::Save, 0)?;
     Ok(Written {
-        bytes: cover.encode_record(&second.luma, (run.settings, run.monitor))?,
+        bytes: cover.encode_record(&second.luma, (run.settings, &save), random)?,
         sites: n,
         nonzero_ac: sites.nonzero_ac,
         changes: first.changes + second.changes,

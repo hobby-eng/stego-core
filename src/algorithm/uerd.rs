@@ -37,43 +37,21 @@ pub(crate) fn distortions_by(
     positions: &[u32],
     meter: &Meter<'_>,
 ) -> Result<Vec<f64>, Stopped> {
-    let (wide, high) = (plane.blocks_wide, plane.blocks_high);
-    let q: Vec<f64> = plane.quant.iter().map(|&s| f64::from(s)).collect();
+    let size = (plane.blocks_wide, plane.blocks_high);
+    let q: [f64; BLOCK] = plane.quant.map(f64::from);
     let energy: Vec<f64> = plane
         .coefficients
         .as_chunks::<BLOCK>()
         .0
         .iter()
-        .map(|block| {
-            block
-                .iter()
-                .zip(&q)
-                .skip(1)
-                .map(|(&c, &step)| f64::from(c).abs() * step)
-                .sum()
-        })
+        .map(|block| energy(block, &q))
         .collect();
-    let complexity = |b: usize| -> f64 {
-        let (by, bx) = (b / wide, b % wide);
-        let mut neighbours = 0.0;
-        for dy in -1_isize..=1 {
-            for dx in -1_isize..=1 {
-                if dy == 0 && dx == 0 {
-                    continue;
-                }
-                let y = (by as isize + dy).clamp(0, high as isize - 1) as usize;
-                let x = (bx as isize + dx).clamp(0, wide as isize - 1) as usize;
-                neighbours += energy[y * wide + x];
-            }
-        }
-        energy[b] + 0.25 * neighbours
-    };
     let dc_step = (q[1] + q[8]) / 2.0;
     let cost = |p: u32| {
         let p = p as usize;
         let (block, mode) = (p / BLOCK, p % BLOCK);
         let step = if mode == 0 { dc_step } else { q[mode] };
-        let d = complexity(block);
+        let d = complexity(&energy, size, block);
         if d > 0.0 { step / d } else { f64::INFINITY }
     };
     let mut out = Vec::with_capacity(positions.len());
@@ -82,6 +60,34 @@ pub(crate) fn distortions_by(
         meter.add(part.len() as u64)?;
     }
     Ok(out)
+}
+
+/// A block's energy: its AC coefficients' magnitudes times their quantization steps `q`.
+pub(crate) fn energy(block: &[i16; BLOCK], q: &[f64; BLOCK]) -> f64 {
+    block
+        .iter()
+        .zip(q)
+        .skip(1)
+        .map(|(&c, &step)| f64::from(c).abs() * step)
+        .sum()
+}
+
+/// Block `b`'s complexity in a plane of `wide` × `high` blocks whose energies are `energy`: its
+/// own energy plus a quarter of its eight neighbours', the edge blocks repeated.
+pub(crate) fn complexity(energy: &[f64], (wide, high): (usize, usize), b: usize) -> f64 {
+    let (by, bx) = (b / wide, b % wide);
+    let mut neighbours = 0.0;
+    for dy in -1_isize..=1 {
+        for dx in -1_isize..=1 {
+            if dy == 0 && dx == 0 {
+                continue;
+            }
+            let y = (by as isize + dy).clamp(0, high as isize - 1) as usize;
+            let x = (bx as isize + dx).clamp(0, wide as isize - 1) as usize;
+            neighbours += energy[y * wide + x];
+        }
+    }
+    energy[b] + 0.25 * neighbours
 }
 
 #[cfg(test)]

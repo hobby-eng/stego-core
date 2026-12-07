@@ -1,23 +1,43 @@
 //! Writing without shift, its last step: chroma coefficients, which no record reads, move by one
 //! until the scans code to their old length. Byte stuffing makes any bit shift change the bytes
 //! after it unpredictably, so each move is counted exactly, over its window and from a table of
-//! what the rest of its interval codes to. No coefficient becomes or stops being zero, and no sign
-//! changes. Details: docs/TECHNICAL.md, "Writing without shift".
+//! what the rest of its interval codes to. The cheapest moves by UERD's price go first, flat
+//! blocks never; no coefficient becomes or stops being zero. Details: docs/TECHNICAL.md.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
+use chacha20::ChaCha20;
+use chacha20::cipher::{KeyIvInit, StreamCipher};
+
 use super::bits::Writer;
-use super::syntax::{COEFFICIENTS, Frame, Scan, ZIGZAG};
+use super::length::{ac_bits, change_bits};
+use super::syntax::{COEFFICIENTS, Frame, Scan};
 use super::{Jpeg, blocks_of, encode_block, scan_bytes, tables, units};
 use crate::StegoError;
-use crate::progress::{self, Monitor};
+use crate::algorithm::uerd;
+use crate::progress::Meter;
+use crate::random::Random;
 
 /// Coding units in one window.
 const WINDOW: usize = 64;
 /// Moves tried in one window.
 const TRIES: usize = 64;
-/// The most chroma coefficients one photo may have moved.
-const MOST_MOVES: usize = 256;
+/// Moves a window offers when sets of them are sought.
+const WIDE_TRIES: usize = 96;
+/// Sets of moves tried in one window, the cheapest first.
+const SETS: usize = 64;
+/// The most chroma coefficients one photo may have moved: one in this many of its non-zero chroma
+/// AC coefficients, so that a small photo gets no step in its histogram of magnitudes 1 and 2,
+/// and never fewer than [`FEWEST_MOVES`].
+const MOVE_SHARE: usize = 100;
+const FEWEST_MOVES: usize = 16;
+/// Measurements again after moves, in codings of every interval, before the fix gives up: without
+/// restart markers each move measures the whole scan again.
+const MOST_REMEASURES: usize = 16;
+/// Searches for sets of moves, each over every window, before the fix gives up: the single moves
+/// between them are bounded by the difference, which each one shrinks.
+const MOST_WIDE_SEARCHES: usize = 32;
 /// Windows looked through for a move that closes the difference at once; the best one seen is
 /// then taken.
 const LOOK: usize = 32;
@@ -25,9 +45,42 @@ const LOOK: usize = 32;
 const SETTLE: u64 = 8;
 /// A count of the rest not known.
 const UNKNOWN: usize = usize::MAX;
+/// Non-zero AC coefficients a block needs for a move: fewer make a flat block, where a change
+/// shows most.
+const FEWEST_NONZERO: usize = 2;
 
 /// One chroma move: (chroma plane, position, new value).
 type Move = (usize, usize, i16);
+
+/// A move offered in a window: its price, the move and the bits it adds to its block's code (or
+/// takes away, below zero), counted with the photo's own Huffman table.
+type Offer = (f64, Move, i32);
+
+/// What each chroma move costs, after UERD: the coefficient's quantization step over its block's
+/// complexity, the block's energy plus a quarter of its neighbours'.
+struct Prices {
+    planes: Vec<Priced>,
+}
+
+/// One chroma plane's quantization steps, its blocks each way and each block's energy.
+struct Priced {
+    q: [f64; COEFFICIENTS],
+    size: (usize, usize),
+    energy: Vec<f64>,
+}
+
+impl Prices {
+    /// Keeps the energy right after the coefficient at `position` of `plane` went from `old` to
+    /// `new`.
+    fn moved(&mut self, plane: usize, position: usize, (old, new): (i16, i16)) {
+        if let Some(priced) = self.planes.get_mut(plane)
+            && let Some(energy) = priced.energy.get_mut(position / COEFFICIENTS)
+        {
+            let step = priced.q[position % COEFFICIENTS];
+            *energy += step * (f64::from(new.unsigned_abs()) - f64::from(old.unsigned_abs()));
+        }
+    }
+}
 
 /// A restart interval of a scan that codes chroma, cut into windows.
 struct Interval {
@@ -50,12 +103,15 @@ struct Window {
 
 impl Jpeg {
     /// The file with `luma` in place of the luminance coefficients and the photo's exact byte
-    /// length. Fails with [`StegoError::LengthNotKept`] when chroma moves cannot close the
-    /// difference: a greyscale photo, or a difference beyond [`MOST_MOVES`] moves.
+    /// length. The fix's work goes to `meter`, in coded units; the order it tries windows in is
+    /// drawn from `random`. Fails with [`StegoError::LengthNotKept`] when chroma moves cannot
+    /// close the difference: a greyscale photo, or a difference beyond the moves [`most_moves`]
+    /// allows or [`MOST_REMEASURES`] measurements.
     pub(crate) fn encode_kept(
         &self,
         luma: &[i16],
-        monitor: &dyn Monitor,
+        meter: &Meter<'_>,
+        random: &mut dyn Random,
     ) -> Result<Vec<u8>, StegoError> {
         let mut chroma: Vec<Vec<i16>> = Vec::new();
         for plane in &self.planes[1..] {
@@ -69,7 +125,7 @@ impl Jpeg {
         let target: usize = self.plan.scans.iter().map(|s| s.entropy.len()).sum();
         let difference = self.scans_bytes(luma, &chroma)? as i64 - target as i64;
         if difference != 0 {
-            self.close((luma, &mut chroma), difference, monitor)?;
+            self.close((luma, &mut chroma), difference, (meter, random))?;
         }
         let bytes = self.encode_with(luma, &chroma)?;
         if bytes.len() == self.bytes.len() {
@@ -99,43 +155,94 @@ impl Jpeg {
         &self,
         (luma, chroma): (&[i16], &mut [Vec<i16>]),
         mut difference: i64,
-        monitor: &dyn Monitor,
+        (meter, random): (&Meter<'_>, &mut dyn Random),
     ) -> Result<(), StegoError> {
         let mut intervals = self.intervals()?;
+        let mut prices = self.prices(chroma)?;
         let mut order: Vec<(usize, usize)> = Vec::new();
+        let mut units = 0_usize;
         for (index, interval) in intervals.iter_mut().enumerate() {
-            self.measure(interval, (luma, chroma), monitor)?;
+            self.measure(interval, (luma, chroma), meter)?;
+            units += interval.units.len();
             order
                 .try_reserve(interval.windows.len())
                 .map_err(|_| StegoError::Memory)?;
             order.extend((0..interval.windows.len()).map(|window| (index, window)));
         }
-        spread(&mut order, self.bytes.len());
-        let (mut moves, mut since, mut cursor) = (0, 0, 0);
-        let mut best: Option<(i64, usize, Move)> = None;
-        while difference != 0 && moves < MOST_MOVES && !order.is_empty() {
+        shuffle(&mut order, random)?;
+        // Units the fix may measure again; past them the difference is not closing.
+        let mut budget = MOST_REMEASURES.saturating_mul(units);
+        let most = most_moves(chroma);
+        // Every position moves once at most, so that no coefficient ends more than 1 from where it
+        // was.
+        let mut moved: HashSet<(usize, usize)> = HashSet::new();
+        let (mut moves, mut since, mut cursor, mut searches) = (0, 0, 0, 0);
+        let mut best: Option<(i64, f64, usize, Move)> = None;
+        while difference != 0 && moves < most && !order.is_empty() {
             if since >= order.len() && best.is_none() {
-                break;
+                // No single move of any window brings the difference nearer: sets of moves that
+                // keep the phase of the bits waiting for their byte, or the fix gives up.
+                searches += 1;
+                if searches > MOST_WIDE_SEARCHES {
+                    break;
+                }
+                let Some((index, remaining, set)) = self.widen(
+                    (&intervals, &order),
+                    (luma, chroma),
+                    (&prices, &moved),
+                    (difference, meter),
+                )?
+                else {
+                    break;
+                };
+                for (plane, position, value) in set {
+                    prices.moved(plane, position, (chroma[plane][position], value));
+                    chroma[plane][position] = value;
+                    moved.insert((plane, position));
+                    moves += 1;
+                }
+                difference = remaining;
+                since = 0;
+                if difference != 0 {
+                    budget = budget
+                        .checked_sub(intervals[index].units.len())
+                        .ok_or(StegoError::LengthNotKept)?;
+                    self.measure(&mut intervals[index], (luma, chroma), meter)?;
+                }
+                continue;
             }
-            progress::check(monitor)?;
+            meter.check()?;
             let (index, window) = order[cursor];
             cursor = (cursor + 1) % order.len();
             since += 1;
-            if let Some((remaining, chosen)) =
-                self.best_in(&intervals[index], window, luma, chroma, difference)?
-                && best.is_none_or(|(left, ..)| remaining.abs() < left.abs())
+            let found = self.best_in(
+                (&intervals[index], window),
+                (luma, chroma),
+                (&prices, &moved),
+                (difference, meter),
+            )?;
+            // Nearest the goal first; of two as near, the cheaper.
+            if let Some((remaining, price, chosen)) = found
+                && best.is_none_or(|(left, cost, ..)| (remaining.abs(), price) < (left.abs(), cost))
             {
-                best = Some((remaining, index, chosen));
+                best = Some((remaining, price, index, chosen));
             }
             let ready = best.is_some_and(|(left, ..)| left == 0)
                 || since % LOOK == 0
                 || since >= order.len();
-            if let Some((remaining, index, (plane, position, value))) = best.take_if(|_| ready) {
+            if let Some((remaining, _, index, (plane, position, value))) = best.take_if(|_| ready) {
+                prices.moved(plane, position, (chroma[plane][position], value));
                 chroma[plane][position] = value;
+                moved.insert((plane, position));
                 moves += 1;
                 difference = remaining;
                 since = 0;
-                self.measure(&mut intervals[index], (luma, chroma), monitor)?;
+                if difference != 0 {
+                    budget = budget
+                        .checked_sub(intervals[index].units.len())
+                        .ok_or(StegoError::LengthNotKept)?;
+                    self.measure(&mut intervals[index], (luma, chroma), meter)?;
+                }
             }
         }
         if difference == 0 {
@@ -143,6 +250,38 @@ impl Jpeg {
         } else {
             Err(StegoError::LengthNotKept)
         }
+    }
+
+    /// The prices of moves in `chroma`.
+    fn prices(&self, chroma: &[Vec<i16>]) -> Result<Prices, StegoError> {
+        let mut planes = Vec::new();
+        planes
+            .try_reserve_exact(chroma.len())
+            .map_err(|_| StegoError::Memory)?;
+        for (index, plane) in chroma.iter().enumerate() {
+            let c = self
+                .plan
+                .frame
+                .components
+                .get(index + 1)
+                .ok_or(StegoError::Coding)?;
+            let q = self.quant(index + 1)?.map(f64::from);
+            let blocks = plane.as_chunks::<COEFFICIENTS>().0;
+            if blocks.len() < c.stride * c.padded_rows {
+                return Err(StegoError::Coding);
+            }
+            let mut energy = Vec::new();
+            energy
+                .try_reserve_exact(blocks.len())
+                .map_err(|_| StegoError::Memory)?;
+            energy.extend(blocks.iter().map(|block| uerd::energy(block, &q)));
+            planes.push(Priced {
+                q,
+                size: (c.stride, c.padded_rows),
+                energy,
+            });
+        }
+        Ok(Prices { planes })
     }
 
     /// Every restart interval of every scan that codes chroma, cut into windows not yet measured.
@@ -190,9 +329,10 @@ impl Jpeg {
         &self,
         interval: &mut Interval,
         (luma, chroma): (&[i16], &[Vec<i16>]),
-        monitor: &dyn Monitor,
+        meter: &Meter<'_>,
     ) -> Result<(), StegoError> {
-        progress::check(monitor)?;
+        meter.check()?;
+        let pass = interval.units.len() as u64;
         let (frame, scan) = (&self.plan.frame, &self.plan.scans[interval.scan]);
         let (padding, planes) = (self.padding[interval.scan], planes(luma, chroma));
         let (first, end) = (interval.units.start, interval.units.end);
@@ -221,6 +361,7 @@ impl Jpeg {
                 settling.push((index, bits));
             }
         }
+        meter.add(pass)?;
         for (window, &reach) in interval.windows.iter_mut().zip(&reach) {
             window.reach = reach;
             window.rest = [UNKNOWN; 8];
@@ -230,7 +371,6 @@ impl Jpeg {
         }
         // A pass begun with `shift` filler bits leaves `shift` more bits waiting everywhere.
         for shift in 0..8 {
-            progress::check(monitor)?;
             let mut writer = Writer::counter().padding(padding);
             writer.put(0, shift);
             predictions.fill(0);
@@ -249,6 +389,7 @@ impl Jpeg {
             for (window, written, waiting) in marks {
                 interval.windows[window].rest[usize::from(waiting)] = total - written;
             }
+            meter.add(pass)?;
         }
         Ok(())
     }
@@ -275,40 +416,193 @@ impl Jpeg {
     }
 
     /// The move of window `window` that brings `difference` nearest zero, with what is left of
-    /// it; `None` when none brings it nearer.
+    /// it and its price; `None` when none brings it nearer. Of two as near, the cheaper.
     fn best_in(
         &self,
-        interval: &Interval,
-        window: usize,
-        luma: &[i16],
-        chroma: &mut [Vec<i16>],
-        difference: i64,
-    ) -> Result<Option<(i64, Move)>, StegoError> {
+        (interval, window): (&Interval, usize),
+        (luma, chroma): (&[i16], &mut [Vec<i16>]),
+        (prices, moved): (&Prices, &HashSet<(usize, usize)>),
+        (difference, meter): (i64, &Meter<'_>),
+    ) -> Result<Option<(i64, f64, Move)>, StegoError> {
         let window = &interval.windows[window];
+        let scan = &self.plan.scans[interval.scan];
+        let candidates = moves_in(
+            (&self.plan.frame, scan, window.units.clone()),
+            chroma,
+            (prices, moved),
+            TRIES,
+        );
+        if candidates.is_empty() {
+            return Ok(None);
+        }
         let Some(before) = self.count(interval, window, (luma, chroma))? else {
             return Ok(None);
         };
-        let scan = &self.plan.scans[interval.scan];
-        let mut best: Option<(i64, Move)> = None;
-        for candidate in moves_in(&self.plan.frame, scan, window.units.clone(), chroma) {
+        let mut best: Option<(i64, f64, Move)> = None;
+        let mut counted = 1;
+        for &(price, candidate, _) in &candidates {
             let (plane, position, value) = candidate;
             let old = chroma[plane][position];
             chroma[plane][position] = value;
             let after = self.count(interval, window, (luma, chroma));
             chroma[plane][position] = old;
+            counted += 1;
             // A value the tables cannot code is no candidate.
             let Ok(Some(after)) = after else {
                 continue;
             };
             let remaining = difference + after as i64 - before as i64;
-            if remaining.abs() < best.map_or(difference.abs(), |(left, _)| left.abs()) {
-                best = Some((remaining, candidate));
+            if remaining.abs() < best.map_or(difference.abs(), |(left, ..)| left.abs()) {
+                best = Some((remaining, price, candidate));
                 if remaining == 0 {
                     break;
                 }
             }
         }
+        meter.add(((window.reach - window.units.start) * counted) as u64)?;
         Ok(best)
+    }
+
+    /// The first set of moves, through the windows in `order`, that brings `difference` nearer
+    /// zero ([`Jpeg::set_in`]), with its interval and what is left; `None` when no window has one.
+    fn widen(
+        &self,
+        (intervals, order): (&[Interval], &[(usize, usize)]),
+        (luma, chroma): (&[i16], &mut [Vec<i16>]),
+        (prices, moved): (&Prices, &HashSet<(usize, usize)>),
+        (difference, meter): (i64, &Meter<'_>),
+    ) -> Result<Option<(usize, i64, Vec<Move>)>, StegoError> {
+        for &(index, window) in order {
+            meter.check()?;
+            let found = self.set_in(
+                (&intervals[index], window),
+                (luma, chroma),
+                (prices, moved),
+                (difference, meter),
+            )?;
+            if let Some((remaining, set)) = found {
+                return Ok(Some((index, remaining, set)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Sets of two to four moves of window `window`, each in a block of its own, whose bits add up
+    /// to one byte the way `difference` asks: they keep the phase of the bits waiting for their
+    /// byte, which a single move rarely does. Each set is counted by coding it whole, as a byte
+    /// 0xFF made or unmade inside it adds or takes away a stuffed one. The set that brings
+    /// `difference` nearest zero, the cheaper of two as near, with what is left; `None` when none
+    /// brings it nearer.
+    fn set_in(
+        &self,
+        (interval, window): (&Interval, usize),
+        (luma, chroma): (&[i16], &mut [Vec<i16>]),
+        (prices, moved): (&Prices, &HashSet<(usize, usize)>),
+        (difference, meter): (i64, &Meter<'_>),
+    ) -> Result<Option<(i64, Vec<Move>)>, StegoError> {
+        let window = &interval.windows[window];
+        let scan = &self.plan.scans[interval.scan];
+        let offers = moves_in(
+            (&self.plan.frame, scan, window.units.clone()),
+            chroma,
+            (prices, moved),
+            WIDE_TRIES,
+        );
+        let goal = if difference > 0 { -8 } else { 8 };
+        let sets = sets_of(&offers, goal);
+        if sets.is_empty() {
+            return Ok(None);
+        }
+        let Some(before) = self.count(interval, window, (luma, chroma))? else {
+            return Ok(None);
+        };
+        let mut best: Option<(i64, f64, Vec<Move>)> = None;
+        let mut counted = 1;
+        for (price, set) in sets {
+            let olds: Vec<i16> = set.iter().map(|&(p, at, _)| chroma[p][at]).collect();
+            for &(plane, position, value) in &set {
+                chroma[plane][position] = value;
+            }
+            let after = self.count(interval, window, (luma, chroma));
+            for (&(plane, position, _), &old) in set.iter().zip(&olds) {
+                chroma[plane][position] = old;
+            }
+            counted += 1;
+            let Ok(Some(after)) = after else {
+                continue;
+            };
+            let remaining = difference + after as i64 - before as i64;
+            let nearer = remaining.abs() < difference.abs()
+                && best
+                    .as_ref()
+                    .is_none_or(|(left, cost, _)| (remaining.abs(), price) < (left.abs(), *cost));
+            if nearer {
+                best = Some((remaining, price, set));
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        meter.add(((window.reach - window.units.start) * counted) as u64)?;
+        Ok(best.map(|(remaining, _, set)| (remaining, set)))
+    }
+}
+
+/// The most chroma coefficients the fix may move in a photo of `chroma`: one in [`MOVE_SHARE`] of
+/// its non-zero AC coefficients, at least [`FEWEST_MOVES`].
+fn most_moves(chroma: &[Vec<i16>]) -> usize {
+    let nonzero: usize = chroma
+        .iter()
+        .flat_map(|plane| plane.as_chunks::<COEFFICIENTS>().0)
+        .map(|block| block[1..].iter().filter(|&&v| v != 0).count())
+        .sum();
+    (nonzero / MOVE_SHARE).max(FEWEST_MOVES)
+}
+
+/// Up to [`SETS`] of the cheapest sets of two to four of `offers`, each move in a block of its
+/// own, whose bits add up to `goal`, with the sum of their prices. Within one block the moves'
+/// bits would not add, as one changes the runs of zeros the other is coded with.
+fn sets_of(offers: &[Offer], goal: i32) -> Vec<(f64, Vec<Move>)> {
+    let block = |&(_, (plane, position, _), _): &Offer| (plane, position / COEFFICIENTS);
+    let mut sets: Vec<(f64, Vec<Move>)> = Vec::new();
+    // Every pair; triples and fours of the cheapest only, which keeps the search small.
+    for (size, among) in [(2, offers.len()), (3, 40), (4, 20)] {
+        let among = &offers[..among.min(offers.len())];
+        let mut picked: Vec<usize> = Vec::with_capacity(size);
+        choose(among, size, 0, &mut picked, &mut |chosen| {
+            let bits: i32 = chosen.iter().map(|&i| among[i].2).sum();
+            let apart = chosen.iter().enumerate().all(|(n, &i)| {
+                chosen[..n]
+                    .iter()
+                    .all(|&j| block(&among[i]) != block(&among[j]))
+            });
+            if bits == goal && apart {
+                let price = chosen.iter().map(|&i| among[i].0).sum();
+                sets.push((price, chosen.iter().map(|&i| among[i].1).collect()));
+            }
+        });
+    }
+    sets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    sets.truncate(SETS);
+    sets
+}
+
+/// Calls `found` with every choice of `size` places of `among`, in rising order from `from`.
+fn choose(
+    among: &[Offer],
+    size: usize,
+    from: usize,
+    picked: &mut Vec<usize>,
+    found: &mut dyn FnMut(&[usize]),
+) {
+    if picked.len() == size {
+        found(picked);
+        return;
+    }
+    for place in from..among.len() {
+        picked.push(place);
+        choose(among, size, place + 1, picked, found);
+        picked.pop();
     }
 }
 
@@ -342,57 +636,101 @@ fn code_unit(
     Ok(())
 }
 
-/// Puts `items` in an order spread over them: a fixed permutation from `seed`, so that the same
-/// photo and record give one file.
-fn spread<T>(items: &mut [T], seed: usize) {
-    // Fisher–Yates with a xorshift generator: spread, not secret.
-    let mut state = (seed as u64) | 1;
+/// Puts `items` in an order drawn from `random`. No reader needs it, so it comes from the
+/// writing's own randomness: someone holding the photo and this code cannot repeat it.
+fn shuffle<T>(items: &mut [T], random: &mut dyn Random) -> Result<(), StegoError> {
+    let mut seed = [0; 32];
+    random.fill(&mut seed)?;
+    let mut stream = ChaCha20::new(&seed.into(), &[0; 12].into());
     for i in (1..items.len()).rev() {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        items.swap(i, (state % (i as u64 + 1)) as usize);
+        let mut word = [0; 8];
+        stream.apply_keystream(&mut word);
+        // A bias of at most i / 2^64: none that matters.
+        items.swap(i, (u64::from_le_bytes(word) % (i as u64 + 1)) as usize);
     }
+    Ok(())
 }
 
-/// Up to [`TRIES`] chroma moves in `units` of `scan`. In each block two AC coefficients: the
-/// highest-frequency non-zero one, and the highest-frequency one of magnitude two or more, which
-/// can also shorten the code; each one step away from zero and, when that keeps it non-zero, one
-/// step toward it.
-fn moves_in(frame: &Frame, scan: &Scan, units: Range<usize>, chroma: &[Vec<i16>]) -> Vec<Move> {
-    let mut out = Vec::new();
+/// Up to `tries` chroma moves in `units` of `scan`, a third of each kind and each the cheapest of
+/// its kind by `prices`: moves that shorten the code, moves that lengthen it, and moves that keep
+/// its bits, which change a byte only where they make or unmake a stuffed one and so close the
+/// last bytes. The kind is the move's real change in its block's coded bits under the photo's own
+/// table, the Huffman code of the run and size with the amplitude bits: a change of size may
+/// lengthen a code by several bits or shorten it. A move takes a non-zero AC coefficient one step
+/// and never to zero, at a position not yet `moved`. Flat blocks, with fewer than
+/// [`FEWEST_NONZERO`] non-zero AC coefficients, are left alone.
+fn moves_in(
+    (frame, scan, units): (&Frame, &Scan, Range<usize>),
+    chroma: &[Vec<i16>],
+    (prices, moved): (&Prices, &HashSet<(usize, usize)>),
+    tries: usize,
+) -> Vec<Offer> {
+    // Shorter, longer, the same bits.
+    let mut kinds: [Vec<Offer>; 3] = Default::default();
     let mut blocks = Vec::new();
     for unit in units {
         blocks_of(frame, scan, unit, &mut blocks);
         for &(slot, block) in &blocks {
-            let component = scan.selectors[slot].component;
-            let Some(plane) = component.checked_sub(1).and_then(|c| chroma.get(c)) else {
+            let Some(index) = scan.selectors[slot].component.checked_sub(1) else {
                 continue;
             };
             let start = block * COEFFICIENTS;
-            let highest = |least: i16| {
-                ZIGZAG[1..].iter().rev().find_map(|&k| {
-                    let value = *plane.get(start + k)?;
-                    (value.abs() >= least).then_some((start + k, value))
-                })
+            let (Some(values), Some(priced), Ok((_, ac))) = (
+                chroma
+                    .get(index)
+                    .and_then(|p| p.get(start..start + COEFFICIENTS)),
+                prices.planes.get(index),
+                tables(scan, slot),
+            ) else {
+                continue;
             };
-            let (last, large) = (highest(1), highest(2));
-            for (position, value) in [last, large.filter(|&found| Some(found) != last)]
-                .into_iter()
-                .flatten()
-            {
-                let away = value.signum();
-                out.push((component - 1, position, value + away));
-                if value.abs() >= 2 {
-                    out.push((component - 1, position, value - away));
-                }
+            if values[1..].iter().filter(|&&v| v != 0).count() < FEWEST_NONZERO {
+                continue;
             }
-            if out.len() >= TRIES {
-                out.truncate(TRIES);
-                return out;
+            let Ok(mut coded) = <[i16; COEFFICIENTS]>::try_from(values) else {
+                continue;
+            };
+            let Some(before) = ac_bits(&coded, ac) else {
+                continue;
+            };
+            let complexity = uerd::complexity(&priced.energy, priced.size, block);
+            for (k, &value) in values.iter().enumerate().skip(1) {
+                if value == 0 || moved.contains(&(index, start + k)) {
+                    continue;
+                }
+                for step in [value.signum(), -value.signum()] {
+                    let Some(new) = value.checked_add(step).filter(|&new| new != 0) else {
+                        continue;
+                    };
+                    // A value the table cannot code is no move.
+                    let Some(change) = change_bits(&mut coded, k, step, before, ac) else {
+                        continue;
+                    };
+                    let kind = match change.cmp(&0) {
+                        std::cmp::Ordering::Less => 0,
+                        std::cmp::Ordering::Greater => 1,
+                        std::cmp::Ordering::Equal => 2,
+                    };
+                    let price = priced.q[k] / complexity;
+                    kinds[kind].push((price, (index, start + k, new), change));
+                }
             }
         }
     }
+    let cheaper = |a: &Offer, b: &Offer| a.0.total_cmp(&b.0);
+    // The kinds with fewest candidates first, so that what one cannot fill goes to the others.
+    kinds.sort_by_key(Vec::len);
+    let (mut out, mut left) = (Vec::new(), tries);
+    for (taken, list) in kinds.iter_mut().enumerate() {
+        let count = left / (3 - taken);
+        if list.len() > count {
+            list.select_nth_unstable_by(count, cheaper);
+            list.truncate(count);
+        }
+        left -= list.len();
+        out.append(list);
+    }
+    out.sort_unstable_by(cheaper);
     out
 }
 
@@ -400,7 +738,9 @@ fn moves_in(frame: &Frame, scan: &Scan, units: Range<usize>, chroma: &[Vec<i16>]
 mod tests {
     use super::*;
     use crate::Cover;
-    use crate::progress::Unmonitored;
+    use crate::progress::Step;
+    use crate::progress::tests::Recorder;
+    use crate::record::tests::Counter;
 
     /// A textured colour photo, with restart markers every `restart` MCUs (0 for none).
     fn photo(restart: u16) -> Vec<u8> {
@@ -425,15 +765,15 @@ mod tests {
         out
     }
 
-    /// The luminance with every 300th non-zero AC coefficient one step further from zero: a few
-    /// dozen bytes longer, about as a steered record leaves a large photo.
-    fn longer(jpeg: &Jpeg) -> Vec<i16> {
+    /// The luminance with every `nth` non-zero AC coefficient one step further from zero; every
+    /// 300th makes it a few dozen bytes longer, about as a steered record leaves a large photo.
+    fn longer(jpeg: &Jpeg, nth: usize) -> Vec<i16> {
         let mut luma = jpeg.luma().to_vec();
         let mut seen = 0;
         for (i, value) in luma.iter_mut().enumerate() {
             if i % COEFFICIENTS != 0 && *value != 0 {
                 seen += 1;
-                if seen % 300 == 0 {
+                if seen % nth == 0 {
                     *value += value.signum();
                 }
             }
@@ -446,10 +786,12 @@ mod tests {
         for restart in [0, 4] {
             let bytes = photo(restart);
             let jpeg = Jpeg::read(bytes.clone()).unwrap();
-            let luma = longer(&jpeg);
+            let luma = longer(&jpeg, 300);
             let longer = jpeg.encode(&luma).unwrap().len() as i64 - bytes.len() as i64;
             assert!((1..=40).contains(&longer), "restart {restart}: {longer}");
-            let kept = jpeg.encode_kept(&luma, &Unmonitored).unwrap();
+            let kept = jpeg
+                .encode_kept(&luma, &Meter::idle(), &mut Counter(7))
+                .unwrap();
             assert_eq!(kept.len(), bytes.len(), "restart {restart}");
             let again = Jpeg::read(kept.clone()).unwrap();
             assert_eq!(again.luma(), &luma[..]);
@@ -459,25 +801,141 @@ mod tests {
         }
     }
 
-    /// A host that has asked every job to stop.
-    struct Stopping;
-
-    impl Monitor for Stopping {
-        fn progress(&self, _: crate::Progress) {}
-
-        fn stopped(&self) -> bool {
-            true
-        }
+    #[test]
+    fn the_fitting_stops_when_the_host_asks_and_reports_its_work() {
+        let jpeg = Jpeg::read(photo(0)).unwrap();
+        let luma = longer(&jpeg, 300);
+        // The meter's start is the first check; the fitting's first is the second.
+        let stopping = Recorder::new(Some(1));
+        let meter = Meter::start(&stopping, Step::Save, (0, 1), 0).unwrap();
+        let result = jpeg.encode_kept(&luma, &meter, &mut Counter(7));
+        assert_eq!(result.err(), Some(StegoError::Stopped));
+        let watching = Recorder::new(None);
+        let meter = Meter::start(&watching, Step::Save, (0, 1), 0).unwrap();
+        jpeg.encode_kept(&luma, &meter, &mut Counter(7)).unwrap();
+        let seen = watching.seen.lock().unwrap();
+        assert!(seen.len() > 2 && seen.iter().all(|p| p.step == Step::Save));
+        assert!(seen.windows(2).all(|w| w[0].done <= w[1].done));
+        assert!(
+            seen.last().unwrap().done > 9 * units(&jpeg.plan.frame, &jpeg.plan.scans[0]) as u64
+        );
     }
 
     #[test]
-    fn the_fitting_stops_when_the_host_asks() {
+    fn the_windows_go_in_an_order_drawn_for_each_writing() {
+        let mut first: Vec<usize> = (0..100).collect();
+        let mut again = first.clone();
+        let mut other = first.clone();
+        shuffle(&mut first, &mut Counter(1)).unwrap();
+        shuffle(&mut again, &mut Counter(1)).unwrap();
+        shuffle(&mut other, &mut Counter(2)).unwrap();
+        assert_eq!(first, again);
+        assert_ne!(first, other);
+        first.sort_unstable();
+        assert_eq!(first, (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn moves_are_cheap_ones_of_every_kind_and_spare_flat_blocks() {
         let jpeg = Jpeg::read(photo(0)).unwrap();
-        let luma = longer(&jpeg);
-        assert_eq!(
-            jpeg.encode_kept(&luma, &Stopping).err(),
-            Some(StegoError::Stopped)
+        let mut chroma: Vec<Vec<i16>> = jpeg.planes[1..].to_vec();
+        // The first block of the first chroma plane made flat: one non-zero AC coefficient.
+        chroma[0][1..COEFFICIENTS].fill(0);
+        chroma[0][5] = 3;
+        let prices = jpeg.prices(&chroma).unwrap();
+        let (frame, scan) = (&jpeg.plan.frame, &jpeg.plan.scans[0]);
+        let none = HashSet::new();
+        let moves = moves_in((frame, scan, 0..WINDOW), &chroma, (&prices, &none), TRIES);
+        assert_eq!(moves.len(), TRIES);
+        assert!(moves.windows(2).all(|w| w[0].0 <= w[1].0));
+        let ac = tables(scan, 1).unwrap().1;
+        for &(price, (plane, position, new), change) in &moves {
+            let old = chroma[plane][position];
+            assert!(position % COEFFICIENTS != 0 && !(plane == 0 && position < COEFFICIENTS));
+            assert!(old != 0 && new != 0 && old.signum() == new.signum());
+            assert_eq!((new - old).abs(), 1);
+            assert!(price.is_finite() && price > 0.0);
+            // The bits it adds are those of the block coded again.
+            let start = position - position % COEFFICIENTS;
+            let mut block: [i16; COEFFICIENTS] = chroma[plane][start..start + COEFFICIENTS]
+                .try_into()
+                .unwrap();
+            let before = ac_bits(&block, ac).unwrap();
+            block[position - start] = new;
+            let after = ac_bits(&block, ac).unwrap();
+            assert_eq!(change, after as i32 - before as i32);
+        }
+        // A third shorten the code, a third lengthen it and a third keep its bits.
+        for kind in [
+            std::cmp::Ordering::Less,
+            std::cmp::Ordering::Greater,
+            std::cmp::Ordering::Equal,
+        ] {
+            let count = moves.iter().filter(|&&(.., c)| c.cmp(&0) == kind).count();
+            assert!(
+                (TRIES / 3..=TRIES / 3 + 1).contains(&count),
+                "{kind:?}: {count}"
+            );
+        }
+        // A position moved once is offered no more.
+        let moved: HashSet<(usize, usize)> =
+            moves.iter().map(|&(_, (p, at, _), _)| (p, at)).collect();
+        let again = moves_in((frame, scan, 0..WINDOW), &chroma, (&prices, &moved), TRIES);
+        assert!(
+            again
+                .iter()
+                .all(|&(_, (p, at, _), _)| !moved.contains(&(p, at)))
         );
+    }
+
+    /// Sets of moves add up to the byte asked, each move in a block of its own, the cheapest
+    /// first; a photo may move one in a hundred of its non-zero chroma AC coefficients.
+    #[test]
+    fn sets_add_up_to_one_byte_in_blocks_apart() {
+        // Price, block, place in the block and bits.
+        let offer = |price: f64, block: usize, place: usize, bits: i32| {
+            (price, (0, block * COEFFICIENTS + place, 1), bits)
+        };
+        let offers = [
+            offer(1.0, 0, 1, -3),
+            offer(2.0, 0, 2, -5),
+            offer(3.0, 1, 1, -5),
+            offer(4.0, 2, 1, -4),
+            offer(5.0, 3, 1, -4),
+            offer(6.0, 4, 1, 2),
+            offer(7.0, 5, 1, -2),
+        ];
+        let sets = sets_of(&offers, -8);
+        assert!(!sets.is_empty() && sets.len() <= SETS);
+        assert!(sets.windows(2).all(|w| w[0].0 <= w[1].0));
+        let bits = |set: &[Move]| -> i32 {
+            set.iter()
+                .map(|m| offers.iter().find(|o| o.1 == *m).unwrap().2)
+                .sum()
+        };
+        for (_, set) in &sets {
+            assert!((2..=4).contains(&set.len()));
+            assert_eq!(bits(set), -8);
+            let mut blocks: Vec<usize> = set.iter().map(|m| m.1 / COEFFICIENTS).collect();
+            blocks.sort_unstable();
+            blocks.dedup();
+            assert_eq!(blocks.len(), set.len());
+        }
+        // The cheapest: 1.0 and 3.0, blocks 0 and 1; never 1.0 with 2.0, both in block 0.
+        assert_eq!(sets[0].0, 4.0);
+        assert!(sets_of(&offers[..2], -8).is_empty());
+        let chroma = vec![vec![1_i16; 64 * COEFFICIENTS]];
+        assert_eq!(most_moves(&chroma), 64 * 63 / MOVE_SHARE);
+        assert_eq!(most_moves(&[vec![0; COEFFICIENTS]]), FEWEST_MOVES);
+    }
+
+    #[test]
+    fn a_difference_that_does_not_close_is_given_up() {
+        let jpeg = Jpeg::read(photo(0)).unwrap();
+        // Every second non-zero coefficient longer: far more than the moves can make up.
+        let luma = longer(&jpeg, 2);
+        let result = jpeg.encode_kept(&luma, &Meter::idle(), &mut Counter(7));
+        assert_eq!(result.err(), Some(StegoError::LengthNotKept));
     }
 
     #[test]
@@ -488,7 +946,7 @@ mod tests {
         let mut intervals = jpeg.intervals().unwrap();
         assert_eq!(intervals.len(), 1);
         for interval in &mut intervals {
-            jpeg.measure(interval, (jpeg.luma(), &chroma), &Unmonitored)
+            jpeg.measure(interval, (jpeg.luma(), &chroma), &Meter::idle())
                 .unwrap();
             assert!(interval.windows.len() > 1);
             for window in &interval.windows {

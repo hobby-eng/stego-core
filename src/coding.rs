@@ -10,7 +10,6 @@ use crate::algorithm::stc::{
 use crate::algorithm::wetpaper;
 use crate::progress::{Meter, Stopped};
 use crate::random::{Random, next_u64};
-use crate::sites::Sites;
 
 /// Free sites the hidden record leaves to coins beyond its bits, so that its system of
 /// equations has a solution except with probability below 2^-64.
@@ -38,7 +37,7 @@ impl Lane {
     /// The sites of `order` with their values: two gathers over the whole photo in keyed order,
     /// which ask `meter` every so many sites whether to stop.
     pub(crate) fn new(
-        sites: &Sites,
+        sites: &[u32],
         luma: &[i16],
         order: &[u32],
         meter: &Meter<'_>,
@@ -46,7 +45,7 @@ impl Lane {
         let mut positions = Vec::with_capacity(order.len());
         for part in order.chunks(STOP_CHECK) {
             meter.check()?;
-            positions.extend(part.iter().map(|&i| sites.positions[i as usize]));
+            positions.extend(part.iter().map(|&i| sites[i as usize]));
         }
         let mut values = Vec::with_capacity(positions.len());
         for part in positions.chunks(STOP_CHECK) {
@@ -316,13 +315,13 @@ pub(crate) fn write_hidden(
 /// The hidden layer's syndrome of `bits` bits over every site, in any order; a shorter record's
 /// syndrome is a prefix of a longer one's.
 pub(crate) fn hidden_syndrome(
-    sites: &Sites,
+    sites: &[u32],
     luma: &[i16],
     (key, bits): (u64, usize),
     meter: &Meter<'_>,
 ) -> Result<Vec<u64>, Stopped> {
     wetpaper::syndrome_by(
-        sites.positions.iter().map(|&p| {
+        sites.iter().map(|&p| {
             (
                 u64::from(p),
                 wetpaper::magnitude_bit(i32::from(luma[p as usize])),
