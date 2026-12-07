@@ -28,7 +28,7 @@ roxmltree = "=0.21.2"
 unicode-normalization = "=0.1.26"
 zeroize = { version = "=1.9.2", features = ["zeroize_derive"] }
 # Pages for secrets, strict work, a password's NFKD and the isolation of the process.
-secret-protection-core = { version = "=0.4.0", features = ["nfkd"] }
+secret-protection-core = { version = "=0.4.1", features = ["nfkd"] }
 # The Reed–Solomon shards of a k-of-n set and the Shamir shares of its key, in protected pages of
 # the same secret-protection-core, held to its strict work: the crate's default feature `protect`.
 reed-solomon-core = "=0.4.0"
