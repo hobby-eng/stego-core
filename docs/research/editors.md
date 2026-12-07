@@ -4,7 +4,7 @@ This file records the "handwriting" of the editors whose output stego-core meets
 choices each writes into a JPEG it saves. It serves two things: knowing what an edited photo holds
 ([edited-photos.md](edited-photos.md)), and choosing which encoder a later output mode may follow
 when it saves the record into a fresh file (see "Saving a fresh file" in
-[ROADMAP.md](../docs/ROADMAP.md#formats)).
+[ROADMAP.md](../ROADMAP.md#formats)).
 
 The files are 900 public photos whose EXIF `Software` or XMP `CreatorTool` names an editor,
 downloaded as their authors uploaded them ([sources.md](sources.md)). Only the headers were read:

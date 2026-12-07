@@ -3,7 +3,7 @@
 This folder keeps the working records behind stego-core's handling of photo files: what real
 phones, tablets, cameras and editors put into a JPEG besides the image, and what stego-core does
 with each kind. They are notes, not documentation of the code; the code's behaviour is described
-in [TECHNICAL.md](../docs/TECHNICAL.md).
+in [TECHNICAL.md](../TECHNICAL.md).
 
 Before and while the file handling was built, 8,985 original photos of 2,142 phone, tablet and
 camera models (as their files name them) from 120 makers, and 900 files saved by 30 editors, were

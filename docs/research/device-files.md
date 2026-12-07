@@ -3,7 +3,7 @@
 This file lists, maker by maker, what original JPEG files carry besides the compressed image: header
 segments, tables that point into the image, and data after it. For each it says what stego-core
 does with it today and what is still to be done. It is the working record behind the container
-code (`src/jpeg/container*`) and behind [TECHNICAL.md](../docs/TECHNICAL.md#data-after-the-image);
+code (`src/jpeg/container*`) and behind [TECHNICAL.md](../TECHNICAL.md#data-after-the-image);
 where TECHNICAL.md already describes a kind in full, this file only points there.
 
 How the files were read and where they came from: [sources.md](sources.md). "Kept" means kept byte

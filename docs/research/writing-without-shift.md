@@ -2,7 +2,7 @@
 
 This file records why stego-core keeps a written file's exact length and how the method was
 found, with the measurements along the way. The method as it now stands is described in
-[TECHNICAL.md](../docs/TECHNICAL.md#writing-without-shift); this is the working record behind it.
+[TECHNICAL.md](../TECHNICAL.md#writing-without-shift); this is the working record behind it.
 
 ## Why the length moves at all
 
@@ -14,7 +14,7 @@ every 0xFF added between −25 and +96 bytes more. The codes' part is a steady b
 zero shorten them); the stuffing part is noise.
 
 Everything after the image then moves: previews, gain maps, vendor data, and the memory some
-cameras leave in the file ([camera memory](../docs/TECHNICAL.md#camera-memory-after-the-image)).
+cameras leave in the file ([camera memory](../TECHNICAL.md#camera-memory-after-the-image)).
 Fields that point there can be written again when their meaning is known; memory cannot be moved
 without showing it, and data of an unknown kind cannot be followed at all.
 
