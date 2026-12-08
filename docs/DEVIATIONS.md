@@ -647,7 +647,7 @@ writes is in [research/editors.md](research/editors.md).
   length. Every move is counted exactly: windows of 64 coding units, each with a table of what the
   rest of its restart interval codes to for each of the eight numbers of bits that may then wait
   for their byte. A move never makes or unmakes a zero, so every sign stays. At most one in a
-  hundred of the photo's non-zero chroma AC coefficients move (at least 16).
+  hundred of the photo's non-zero chroma AC coefficients move, or 16 when that is fewer.
   - In 3dea566: windows in an order drawn from the file's length (public, so anyone with the code
     could find where the moves are); in each block the highest-frequency non-zero AC coefficient
     and the highest-frequency one of magnitude two or more; no cost model; the first blocks of each
@@ -682,8 +682,9 @@ writes is in [research/editors.md](research/editors.md).
     alone: with a photo's own tables a change of size may lengthen a code by several bits or
     shorten it. Flat blocks stay closed; every position moves at most once, so that no coefficient
     ends more than 1 from the original; and at most one in a hundred of the photo's non-zero chroma
-    AC coefficients moves (at least 16), not a fixed 256, so that a small photo gets no step in its
-    histogram of magnitudes 1 and 2. Left of Q1: a search that may step back (such as a beam
+    AC coefficients moves, or 16 when that is fewer, not a fixed 256, so that a small photo gets no
+    step in its histogram of magnitudes 1 and 2; a set is tried only when it fits in the moves
+    left, as it is taken whole. Left of Q1: a search that may step back (such as a beam
     search) and, in the last window, a tie broken by the exact number of bits, should a photo show
     the sets falling short.
   - For the lab, compared before any is chosen: a chroma price that counts the energy of the

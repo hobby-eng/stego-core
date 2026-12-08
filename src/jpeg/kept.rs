@@ -186,11 +186,18 @@ impl Jpeg {
                 if searches > MOST_WIDE_SEARCHES {
                     break;
                 }
+                // A set is taken whole, so none larger than the moves left, and with fewer than two
+                // left there is none; a stop asked for here is still a stop.
+                let room = most - moves;
+                if room < 2 {
+                    meter.check()?;
+                    break;
+                }
                 let Some((index, remaining, set)) = self.widen(
                     (&intervals, &order),
                     (luma, chroma),
                     (&prices, &moved),
-                    (difference, meter),
+                    (difference, room, meter),
                 )?
                 else {
                     break;
@@ -245,6 +252,10 @@ impl Jpeg {
                 }
             }
         }
+        debug_assert!(
+            moves <= most,
+            "{moves} chroma moves past the {most} allowed"
+        );
         if difference == 0 {
             Ok(())
         } else {
@@ -486,14 +497,15 @@ impl Jpeg {
         Ok(best)
     }
 
-    /// The first set of moves, through the windows in `order`, that brings `difference` nearer
-    /// zero ([`Jpeg::set_in`]), with its interval and what is left; `None` when no window has one.
+    /// The first set of at most `room` moves, through the windows in `order`, that brings
+    /// `difference` nearer zero ([`Jpeg::set_in`]), with its interval and what is left; `None`
+    /// when no window has one.
     fn widen(
         &self,
         (intervals, order): (&[Interval], &[(usize, usize)]),
         (luma, chroma): (&[i16], &mut [Vec<i16>]),
         (prices, moved): (&Prices, &HashSet<(usize, usize)>),
-        (difference, meter): (i64, &Meter<'_>),
+        (difference, room, meter): (i64, usize, &Meter<'_>),
     ) -> Result<Option<(usize, i64, Vec<Move>)>, StegoError> {
         for &(index, window) in order {
             meter.check()?;
@@ -501,7 +513,7 @@ impl Jpeg {
                 (&intervals[index], window),
                 (luma, chroma),
                 (prices, moved),
-                (difference, meter),
+                (difference, room, meter),
             )?;
             if let Some((remaining, set)) = found {
                 return Ok(Some((index, remaining, set)));
@@ -510,18 +522,18 @@ impl Jpeg {
         Ok(None)
     }
 
-    /// Sets of two to four moves of window `window`, each in a block of its own, whose bits add up
-    /// to one byte the way `difference` asks: they keep the phase of the bits waiting for their
-    /// byte, which a single move rarely does. Each set is counted by coding it whole, as a byte
-    /// 0xFF made or unmade inside it adds or takes away a stuffed one. The set that brings
-    /// `difference` nearest zero, the cheaper of two as near, with what is left; `None` when none
-    /// brings it nearer.
+    /// Sets of two to four moves, none larger than `room`, of window `window`, each in a block of its
+    /// own, whose bits add up to one byte the way `difference` asks: they keep the phase of the
+    /// bits waiting for their byte, which a single move rarely does. Each set is counted by coding
+    /// it whole, as a byte 0xFF made or unmade inside it adds or takes away a stuffed one. The set
+    /// that brings `difference` nearest zero, the cheaper of two as near, with what is left;
+    /// `None` when none brings it nearer.
     fn set_in(
         &self,
         (interval, window): (&Interval, usize),
         (luma, chroma): (&[i16], &mut [Vec<i16>]),
         (prices, moved): (&Prices, &HashSet<(usize, usize)>),
-        (difference, meter): (i64, &Meter<'_>),
+        (difference, room, meter): (i64, usize, &Meter<'_>),
     ) -> Result<Option<(i64, Vec<Move>)>, StegoError> {
         let window = &interval.windows[window];
         let scan = &self.plan.scans[interval.scan];
@@ -532,7 +544,7 @@ impl Jpeg {
             WIDE_TRIES,
         );
         let goal = if difference > 0 { -8 } else { 8 };
-        let sets = sets_of(&offers, goal);
+        let sets = sets_of(&offers, goal, room);
         if sets.is_empty() {
             return Ok(None);
         }
@@ -582,14 +594,17 @@ fn most_moves(chroma: &[Vec<i16>]) -> usize {
     (nonzero / MOVE_SHARE).max(FEWEST_MOVES)
 }
 
-/// Up to [`SETS`] of the cheapest sets of two to four of `offers`, each move in a block of its
-/// own, whose bits add up to `goal`, with the sum of their prices. Within one block the moves'
-/// bits would not add, as one changes the runs of zeros the other is coded with.
-fn sets_of(offers: &[Offer], goal: i32) -> Vec<(f64, Vec<Move>)> {
+/// Up to [`SETS`] of the cheapest sets of two to four of `offers`, none larger than `room`, each move
+/// in a block of its own, whose bits add up to `goal`, with the sum of their prices. Within one
+/// block the moves' bits would not add, as one changes the runs of zeros the other is coded with.
+fn sets_of(offers: &[Offer], goal: i32, room: usize) -> Vec<(f64, Vec<Move>)> {
     let block = |&(_, (plane, position, _), _): &Offer| (plane, position / COEFFICIENTS);
     let mut sets: Vec<(f64, Vec<Move>)> = Vec::new();
     // Every pair; triples and fours of the cheapest only, which keeps the search small.
     for (size, among) in [(2, offers.len()), (3, 40), (4, 20)] {
+        if size > room {
+            break;
+        }
         let among = &offers[..among.min(offers.len())];
         let mut picked: Vec<usize> = Vec::with_capacity(size);
         choose(among, size, 0, &mut picked, &mut |chosen| {
@@ -1012,7 +1027,8 @@ mod tests {
     }
 
     /// Sets of moves add up to the byte asked, each move in a block of its own, the cheapest
-    /// first; a photo may move one in a hundred of its non-zero chroma AC coefficients.
+    /// first, none larger than the moves left; a photo may move one in a hundred of its non-zero
+    /// chroma AC coefficients, or 16 when that is fewer.
     #[test]
     fn sets_add_up_to_one_byte_in_blocks_apart() {
         // Price, block, place in the block and bits.
@@ -1028,7 +1044,7 @@ mod tests {
             offer(6.0, 4, 1, 2),
             offer(7.0, 5, 1, -2),
         ];
-        let sets = sets_of(&offers, -8);
+        let sets = sets_of(&offers, -8, 4);
         assert!(!sets.is_empty() && sets.len() <= SETS);
         assert!(sets.windows(2).all(|w| w[0].0 <= w[1].0));
         let bits = |set: &[Move]| -> i32 {
@@ -1046,10 +1062,101 @@ mod tests {
         }
         // The cheapest: 1.0 and 3.0, blocks 0 and 1; never 1.0 with 2.0, both in block 0.
         assert_eq!(sets[0].0, 4.0);
-        assert!(sets_of(&offers[..2], -8).is_empty());
+        assert!(sets_of(&offers[..2], -8, 4).is_empty());
+        // A set is taken whole, so none is larger than the moves the photo has left.
+        let sizes = |room| -> Vec<usize> {
+            let mut sizes: Vec<usize> = sets_of(&offers, -8, room)
+                .iter()
+                .map(|(_, set)| set.len())
+                .collect();
+            sizes.sort_unstable();
+            sizes.dedup();
+            sizes
+        };
+        assert_eq!(sizes(4), [2, 3, 4]);
+        assert_eq!(sizes(3), [2, 3]);
+        assert_eq!(sizes(2), [2]);
+        assert!(sizes(1).is_empty());
         let chroma = vec![vec![1_i16; 64 * COEFFICIENTS]];
         assert_eq!(most_moves(&chroma), 64 * 63 / MOVE_SHARE);
         assert_eq!(most_moves(&[vec![0; COEFFICIENTS]]), FEWEST_MOVES);
+    }
+
+    /// The chroma moves of a kept length, counted from the planes written, stay within the
+    /// photo's most, and a difference past them is given up.
+    #[test]
+    fn the_chroma_moves_stay_within_the_photo_s_most() {
+        let mut moved = 0;
+        for restart in [0, 4] {
+            let bytes = photo(restart);
+            let jpeg = Jpeg::read(bytes.clone()).unwrap();
+            let most = most_moves(&jpeg.planes[1..]);
+            for nth in [400, 200, 100, 50] {
+                let luma = longer(&jpeg, nth);
+                match jpeg.encode_kept(&luma, &Meter::idle(), &mut Counter(7)) {
+                    Ok(kept) => {
+                        assert_eq!(kept.len(), bytes.len(), "restart {restart}, every {nth}th");
+                        let again = Jpeg::read(kept).unwrap();
+                        assert_eq!(again.luma(), &luma[..]);
+                        let changes: usize = (1..3)
+                            .map(|i| {
+                                let pairs = again.plane(i).iter().zip(jpeg.plane(i));
+                                pairs.filter(|(a, b)| a != b).count()
+                            })
+                            .sum();
+                        assert!(
+                            changes <= most,
+                            "restart {restart}, every {nth}th: {changes}"
+                        );
+                        moved = moved.max(changes);
+                    }
+                    Err(error) => assert_eq!(error, StegoError::LengthNotKept),
+                }
+            }
+        }
+        assert!(moved > 0, "no case moved chroma");
+    }
+
+    /// Where a window's best set has three or four moves, the same window with one move fewer
+    /// left gives a smaller set or none: a set is taken whole, so none larger than the moves left.
+    #[test]
+    fn a_set_is_no_larger_than_the_moves_left() {
+        let jpeg = Jpeg::read(photo(0)).unwrap();
+        let mut chroma: Vec<Vec<i16>> = jpeg.planes[1..].to_vec();
+        let meter = Meter::idle();
+        let mut intervals = jpeg.intervals().unwrap();
+        for interval in &mut intervals {
+            jpeg.measure(interval, (jpeg.luma(), &chroma), &meter)
+                .unwrap();
+        }
+        let prices = jpeg.prices(&chroma).unwrap();
+        let moved = HashSet::new();
+        let mut set_in = |interval: &Interval, window, difference, room| {
+            let found = jpeg.set_in(
+                (interval, window),
+                (jpeg.luma(), &mut chroma),
+                (&prices, &moved),
+                (difference, room, &meter),
+            );
+            found.unwrap().map(|(_, set)| set.len())
+        };
+        let mut tried = 0;
+        for interval in &intervals {
+            for window in 0..interval.windows.len() {
+                for difference in [-2, -1, 1, 2] {
+                    let Some(all @ 3..=4) = set_in(interval, window, difference, usize::MAX) else {
+                        continue;
+                    };
+                    let fewer = set_in(interval, window, difference, all - 1);
+                    assert!(
+                        fewer.is_none_or(|size| size < all),
+                        "window {window}: {fewer:?}"
+                    );
+                    tried += 1;
+                }
+            }
+        }
+        assert!(tried > 0, "no window's best set had three or four moves");
     }
 
     #[test]
