@@ -57,6 +57,32 @@ fn every_mode_writes_a_file_that_reads_back_at_no_less_than_its_rate() {
 }
 
 #[test]
+fn a_decoy_changes_the_same_coefficients_with_a_secret_behind_it_or_without() {
+    // A measurement compares these two files to check that the secret leaves no trace of its own:
+    // the program writes the decoy alike in both, so only the free changes' directions may differ.
+    let cover = photo(480, 352, 26);
+    let alone = write(&cover, &plan(Mode::Decoy, SiteRule::Grow1, 0.1, 0.0)).unwrap();
+    let behind = write(&cover, &plan(Mode::Decoy, SiteRule::Grow1, 0.1, 0.1)).unwrap();
+    assert!(alone.read_back && behind.read_back);
+    assert_eq!(
+        (alone.secret_bytes, alone.decoy_bytes),
+        (0, behind.decoy_bytes)
+    );
+    assert!(behind.secret_bytes > 0);
+    let sites = |m: &stego_core::research::Measurement| {
+        m.changes
+            .iter()
+            .map(|&(r, c, p, _)| (r, c, p))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sites(&alone), sites(&behind));
+    assert_ne!(
+        alone.changes, behind.changes,
+        "the secret sets no direction"
+    );
+}
+
+#[test]
 fn the_same_plan_makes_the_same_file() {
     let cover = photo(320, 240, 22);
     let plan = plan(Mode::Standard, SiteRule::Shrink1, 0.05, 0.0);

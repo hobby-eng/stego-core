@@ -75,7 +75,8 @@ pub struct Plan {
     /// In a mode with two messages, the secret's share of the bits. In the separate mode it is a
     /// share of the whole, and the secret takes the smallest size class at or above it. In the
     /// decoy and nested modes it is a share of the decoy's record, and the secret takes the
-    /// largest class at or below it that the decoy can carry. 0 writes one message alone.
+    /// largest class at or below it that the decoy can carry. 0 writes one message: in the decoy
+    /// and nested modes the decoy alone, with the keys and framing it has beside a secret.
     pub share: f64,
     /// The seed of the keys, the contents and every random byte.
     pub seed: u64,
@@ -132,7 +133,7 @@ pub struct Measurement {
     pub length_kept: bool,
     /// Chroma coefficients moved by one to keep it.
     pub chroma_changes: usize,
-    /// Bytes of the secret's synthetic file.
+    /// Bytes of the secret's synthetic file; 0 when the file holds a decoy alone.
     pub secret_bytes: usize,
     /// Bytes of the decoy's synthetic file, when the plan has one.
     pub decoy_bytes: Option<usize>,
@@ -226,12 +227,11 @@ fn sizes(plan: &Plan, nonzero_ac: usize) -> Result<Sizes, StegoError> {
             // The decoy is padded to the plan's rate; half a bit keeps the conversion exact.
             out.decoy_rate = (record_bits(body) as f64 + 0.5) / nonzero_ac.max(1) as f64;
             let decoy = data_for(body);
+            out.decoy = Some(decoy);
             if two {
                 let hidden = ((record_bits(body) as f64 * plan.share) as usize).min(HIDDEN_CAP);
                 let hidden_body = largest_body_bits(hidden).ok_or(StegoError::HiddenLong)?;
-                (out.secret, out.decoy) = (data_for(hidden_body), Some(decoy));
-            } else {
-                out.secret = decoy;
+                out.secret = data_for(hidden_body);
             }
         }
         Mode::Nested => {
@@ -242,6 +242,7 @@ fn sizes(plan: &Plan, nonzero_ac: usize) -> Result<Sizes, StegoError> {
                 return Err(StegoError::MessageLong);
             }
             let decoy = part.checked_sub(OVERHEAD).ok_or(StegoError::MessageLong)?;
+            out.decoy = Some(decoy);
             if two {
                 // The secret's share of the decoy's bits, within the padding.
                 let slot = slot_of(part);
@@ -250,9 +251,7 @@ fn sizes(plan: &Plan, nonzero_ac: usize) -> Result<Sizes, StegoError> {
                     .zip(largest_body_bytes(slot))
                     .map(|(by_share, by_slot)| by_share.min(by_slot))
                     .ok_or(StegoError::HiddenLong)?;
-                (out.secret, out.decoy) = (data_for(inner), Some(decoy));
-            } else {
-                out.secret = decoy;
+                out.secret = data_for(inner);
             }
         }
         Mode::Separate => {
@@ -276,18 +275,34 @@ fn write_sized(
     plan: &Plan,
     sizes: &Sizes,
 ) -> Result<(crate::hide::Written, Vec<Kept>), StegoError> {
+    // Each message is framed from a stream of its own, and the writer's stream starts unused, as the
+    // program's generator knows nothing of a secret behind a decoy. In the decoy mode the decoy then
+    // seals alike with a secret or without one and changes the same luminance sites.
     let mut random = Seeded::new(plan.seed, b"random");
     // One photo takes the whole message whatever its weight.
     let weights = [1];
-    let secret = content(plan.seed, SECRET, sizes.secret)?;
-    let secret_parts = spread(&secret, &weights, None, &mut random)?;
-    let decoy = sizes
+    let mut secret_random = Seeded::new(plan.seed, b"random secret");
+    let secret_parts = if sizes.secret > 0 {
+        Some(spread(
+            &content(plan.seed, SECRET, sizes.secret)?,
+            &weights,
+            None,
+            &mut secret_random,
+        )?)
+    } else {
+        None
+    };
+    let mut decoy_random = Seeded::new(plan.seed, b"random decoy");
+    let decoy_parts = sizes
         .decoy
-        .map(|bytes| content(plan.seed, DECOY, bytes))
-        .transpose()?;
-    let decoy_parts = decoy
-        .as_ref()
-        .map(|d| spread(d, &weights, None, &mut random))
+        .map(|bytes| {
+            spread(
+                &content(plan.seed, DECOY, bytes)?,
+                &weights,
+                None,
+                &mut decoy_random,
+            )
+        })
         .transpose()?;
     let (secret_keys, decoy_keys) = (
         Keys::from_seed(plan.seed, SECRET),
@@ -298,15 +313,22 @@ fn write_sized(
         measure: true,
         ..Run::of(&plan.settings, &Unmonitored)
     };
-    let mut written = write_one(
-        cover,
-        &run,
-        (&secret_keys, &secret_parts[0]),
-        decoy_parts
-            .as_ref()
-            .map(|parts| (&decoy_keys, parts[0].as_slice())),
-        &mut random,
-    )?;
+    let decoy = decoy_parts
+        .as_ref()
+        .map(|parts| (&decoy_keys, parts[0].as_slice()));
+    let mut written = match (&secret_parts, decoy) {
+        (Some(parts), decoy) => write_one(
+            cover,
+            &run,
+            (&secret_keys, parts[0].as_slice()),
+            decoy,
+            &mut random,
+        )?,
+        // A decoy alone, with its own keys and framing, as the program writes the decoy and nested
+        // modes without a secret.
+        (None, Some(lone)) => write_one(cover, &run, lone, None, &mut random)?,
+        (None, None) => return Err(StegoError::Coding),
+    };
     let kept = std::mem::take(&mut written.kept);
     Ok((written, kept))
 }
@@ -510,22 +532,28 @@ pub fn read_back(
     };
     let work = WorkFactor::default();
     let decoy_keys = Keys::from_seed(plan.seed, DECOY);
-    let secret = if plan.settings.mode == Mode::Nested && sizes.decoy.is_some() {
-        read(&covers, work, false, |cover, _| {
-            open_inner(
-                cover,
-                &decoy_keys,
-                || Ok(Keys::from_seed(plan.seed, SECRET)),
-                Watching::NONE,
-            )
-        })?
-    } else {
-        let keys = Keys::from_seed(plan.seed, SECRET);
-        read(&covers, work, false, |cover, _| {
-            open_keys(cover, &keys, Watching::NONE)
-        })?
-    };
-    let mut all = opened(secret, SECRET, sizes.secret)?;
+    // A plan with no message has nothing that could read back, and one with a secret share must
+    // name the secret's size: a secret left unchecked never counts as read.
+    let mut all =
+        (sizes.secret > 0 || sizes.decoy.is_some()) && !(plan.share > 0.0 && sizes.secret == 0);
+    if sizes.secret > 0 {
+        let secret = if plan.settings.mode == Mode::Nested && sizes.decoy.is_some() {
+            read(&covers, work, false, |cover, _| {
+                open_inner(
+                    cover,
+                    &decoy_keys,
+                    || Ok(Keys::from_seed(plan.seed, SECRET)),
+                    Watching::NONE,
+                )
+            })?
+        } else {
+            let keys = Keys::from_seed(plan.seed, SECRET);
+            read(&covers, work, false, |cover, _| {
+                open_keys(cover, &keys, Watching::NONE)
+            })?
+        };
+        all &= opened(secret, SECRET, sizes.secret)?;
+    }
     if let Some(bytes) = sizes.decoy {
         let decoy = read(&covers, work, false, |cover, _| {
             open_keys(cover, &decoy_keys, Watching::NONE)
