@@ -25,14 +25,15 @@ What came of it: stego-core follows every kind it knows, keeps everything else b
 the file's exact length ([writing-without-shift.md](writing-without-shift.md)), and refuses only
 what it cannot keep right.
 
-| File                                                 | What it holds                                                          |
-| ---------------------------------------------------- | ---------------------------------------------------------------------- |
-| [device-files.md](device-files.md)                   | maker by maker, what the files carry and what stego-core does          |
-| [editors.md](editors.md)                             | what each of the editors leaves in a JPEG it saves                     |
-| [edited-photos.md](edited-photos.md)                 | how an edited photo is treated, case by case                           |
-| [writing-without-shift.md](writing-without-shift.md) | why the file's length is kept, and how the method was found            |
-| [sources.md](sources.md)                             | where the photos came from and how each was read                       |
-| [mp3-methods.md](mp3-methods.md)                     | the published MP3 cost models and detectors, and which fits stego-core |
+| File                                                 | What it holds                                                                       |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| [device-files.md](device-files.md)                   | maker by maker, what the files carry and what stego-core does                       |
+| [window-toolkit.md](window-toolkit.md)               | how the toolkit for StegoCode's window was chosen, and what its prototypes measured |
+| [editors.md](editors.md)                             | what each of the editors leaves in a JPEG it saves                                  |
+| [edited-photos.md](edited-photos.md)                 | how an edited photo is treated, case by case                                        |
+| [writing-without-shift.md](writing-without-shift.md) | why the file's length is kept, and how the method was found                         |
+| [sources.md](sources.md)                             | where the photos came from and how each was read                                    |
+| [mp3-methods.md](mp3-methods.md)                     | the published MP3 cost models and detectors, and which fits stego-core              |
 
 If a photo from your device is not taken, or is taken only in part, please
 [open an issue](https://github.com/hobby-eng/stego-core/issues) naming the device and what
