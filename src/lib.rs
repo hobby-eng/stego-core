@@ -83,7 +83,7 @@ pub use keys::{KDF_LANES, WorkFactor};
 #[cfg(feature = "jpeg")]
 pub use mode::{CostModel, Length, Mode, Settings};
 #[cfg(feature = "jpeg")]
-pub use notice::{Handling, Notice};
+pub use notice::{Handling, Notice, RawReason};
 pub use parts::CARRIERS_MAX;
 pub use password::{PASSWORD_MAX, PASSWORD_MIN, Password};
 #[cfg(feature = "jpeg")]

@@ -574,6 +574,7 @@ image](TECHNICAL.md#camera-memory-after-the-image)).
 | T16 | An MP4 or QuickTime video                                                              | edited motion photos                           | `duplicate`             | ✗ `Video`                                               | ✗ `Video`                             | ✗ `Video`                             | ✗ `Video`         | ✗ `Video`                       | ✗        | offered | 3dea566                    |
 | T17 | A second picture in another form (PNG, raw YUV)                                        | notes on Honor and Xiaomi                      | `opaque`                | ✗ `NotPlain`                                            | ✗ `TrailingData`                      | ✓ same, as found                      | ✓ same, as found  | ✗ `Layout`                      | ✗        | offered | 3dea566                    |
 | T18 | Any other data                                                                         | —                                              | `opaque`                | ✗ `NotPlain`                                            | ✗ `TrailingData`                      | ✓ same, as found                      | ✓ same, as found  | ✗ `Layout`                      | ✗        | offered | 3dea566                    |
+| T19 | Samsung's Expert RAW capture mode in SEF: a DNG saved, maybe with a copy of the JPEG   | Galaxy S25 Ultra (11 photos), S24 Ultra (1)    | `followed`              | ✗ `NotPlain`                                            | ✓ same, warned                        | ✓ same, warned                        | ✓ new, warned     | ✓ new, warned                   | ✓ warned | drop    | tree                       |
 
 - **T2 to T7.** Known kinds, checked to their last byte; nothing in them points at an absolute place
   or is pointed at from the header, so they move with the image under a new length.
@@ -598,6 +599,19 @@ image](TECHNICAL.md#camera-memory-after-the-image)).
   the simple mode too, with a request for a sample photo of the same camera (planned in the
   program). Kept as found means the layout is kept, not that the data's meaning was checked. A
   non-zero tail kept as found also sets `camera_memory` (C10).
+- **T19 (tree).** Expert RAW saves a DNG with each JPEG, and the DNG may hold a full-size preview
+  of it: in each of the 11 pairs examined the preview was the JPEG's bytes but for the SEF records.
+  Whoever has such a DNG can compare it with a written photo; only the pair itself shows whether a
+  DNG exists and matches.
+  The JPEG alone cannot show that the DNG exists, only that the mode was on, so the photo is
+  written as any T2 photo and carries the notice `RawFile(SamsungExpertRaw)` under every setting
+  that writes it, shown in the simple mode too; the record and its value are kept as found. The
+  mode is told by the checked values only: the text `HIGHRES_EXPERT_RAW` (Galaxy S24 Ultra), or
+  `101` when the EXIF model is `Galaxy S25 Ultra`, whose other modes write small numbers; other
+  values join once photos show them. Every written photo's `KeepOriginalPrivate` also asks to keep
+  a RAW file private, whatever the camera, since one may exist without any record of it. Canon's
+  RAW+JPEG modes (MakerNote CameraSettings) and Adobe's XMP name of the RAW source are later
+  changes, each checked on public files first.
 - **T9.** The bytes were compared with hashes of the file, the image, the scan and the header and
   matched none; that does not prove they bind nothing, so they stay `opaque`, not `suspect`.
 - **T11, T17.** A second picture in a form the search does not know stays `opaque`: refused under
@@ -731,8 +745,9 @@ its own plan: what it drops and what it writes anew.
 
 | Notice                  | When                                                                                                             | Simple mode | Advanced mode |
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------- | ----------- | ------------- |
-| `KeepOriginalPrivate`   | every written photo                                                                                              | shown       | shown         |
+| `KeepOriginalPrivate`   | every written photo; a RAW file the camera may have saved with it is kept private too (tree)                     | shown       | shown         |
 | `KeepNeighboursPrivate` | a camera that leaves, or may leave, its memory (C2, C3, C5 to C7, C9 to C11; C4 when its gap is no known fill)   | shown       | shown         |
+| `RawFile` (tree)        | the camera's records name a mode that saves a RAW file with the photo, with the reason (T19)                     | shown       | shown         |
 | `KeptAsFound`           | data or a field kept as found (H16, X5, X6, X10, C5, C10, C11, T4, T8 to T18), with a request for a sample photo | shown       | shown         |
 | `SuspectRecord` (tree)  | a suspect record kept (T3): it may check the image, and whoever checks it would see the change                   | shown       | shown         |
 | `SameLength`            | the file kept its length                                                                                         | —           | shown         |

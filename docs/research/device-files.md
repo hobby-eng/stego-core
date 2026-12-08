@@ -61,12 +61,33 @@ encoder writes it is not known (see TECHNICAL.md).
 | What                                                                  | Seen in                                       | stego-core                                                                                                                                                                                          |
 | --------------------------------------------------------------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | SEF records after the image                                           | Samsung phones (TECHNICAL.md)                 | kept; a well-formed trailer with a record of another kind or value kept in place with the length and a notice, as a possible digest, and refused under `strict` (`SuspectRecord`, DEVIATIONS.md T3) |
+| SEF capture mode of Expert RAW: `101` or `HIGHRES_EXPERT_RAW`         | Galaxy S25 Ultra, S24 Ultra (below)           | kept, with the notice `RawFile` (DEVIATIONS.md T19)                                                                                                                                                 |
 | A baseline scan whose header says Se = 0 instead of 63                | Galaxy S21 FE photo edited in Samsung Gallery | kept as it is (decoders ignore Se in baseline; DEVIATIONS.md J8)                                                                                                                                    |
 | Debug records after the image                                         | Pixel 3a, 5, 7 (TECHNICAL.md)                 | kept                                                                                                                                                                                                |
 | Empty APP3, APP4, APP5 segments                                       | Sony Xperia H8416, XQ-DQ62                    | kept                                                                                                                                                                                                |
 | A text trailer `<camera>appversion=…,modeid=…,frame count=…</camera>` | ASUS Zenfone 9 (AI2202)                       | kept as found, the length kept                                                                                                                                                                      |
 | Progressive JPEG                                                      | Kyocera WX04K                                 | refused (`JpegProfile`); progressive writing is planned                                                                                                                                             |
 | A memory-like tail of about 171 KB                                    | nubia Z11                                     | kept as found, the length kept; camera-memory candidate                                                                                                                                             |
+
+Samsung's Expert RAW mode, checked on 11 pairs from a Galaxy S25 Ultra (firmware S938BXXSEDZK4) and
+one JPEG of a Galaxy S24 Ultra (S928BXXS3AXFC) from Wikimedia Commons:
+
+- The JPEG's SEF record `Camera_Capture_Mode_Info` holds `101` on the S25 Ultra, whose other modes
+  write 1, 2 or 3, and `HIGHRES_EXPERT_RAW` on the S24 Ultra. The EXIF
+  model is `Galaxy S25 Ultra` or `Galaxy S24 Ultra`; the model number shows only in the firmware
+  name of the Software tag (`S938B…`, `S928B…`). The JPEG has no MPF gain map and no `Photo_HDR_Info` record, and its APP4 segment
+  is about half as long as a normal shot's; it is admitted as any Samsung photo.
+- The DNG (version 1.7, linear 16-bit data compressed with JPEG XL) holds a full-size JPEG preview in
+  a SubIFD, Samsung names it `fullSizeJpeg` in DNGPrivateData, and in each of the 11 pairs
+  examined that preview was the separate JPEG byte for byte, but for the 184-byte SEF trailer. Whoever has the DNG can thus compare it with a
+  written photo. The DNG holds no digest of its raw data (no `RawImageDigest` or
+  `NewRawImageDigest`).
+- Of 4,184 Samsung JPEGs surveyed, 796 hold the record: only the 11 Expert RAW shots hold `101`,
+  none holds `HIGHRES_EXPERT_RAW`, and the rest hold numbers from 1 to 9. A search
+  of 46,579 JPEGs for the word "raw" in their metadata found it mostly inside unrelated words and
+  editors' tags, so it is no sign of a RAW file; Canon writes its RAW+JPEG modes in MakerNote
+  CameraSettings (7 CR2+JPEG, 13 CR3+JPEG, 15 CR3+HEIF), and Adobe's XMP may name the RAW source
+  (`crs:RawFileName`), both left for later changes.
 
 ## Cameras
 

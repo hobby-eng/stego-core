@@ -163,3 +163,46 @@ pub fn with_extra(main: &[u8], extra: &[u8]) -> Vec<u8> {
     bytes.extend(extra);
     bytes
 }
+
+/// An EXIF block naming the camera's maker and model, and nothing else.
+pub fn exif_body(make: &str, model: &str) -> Vec<u8> {
+    let mut tiff = b"II\x2a\0\x08\0\0\0".to_vec();
+    tiff.extend(2_u16.to_le_bytes());
+    let data = 8 + 2 + 2 * 12 + 4;
+    let (make, model) = (format!("{make}\0"), format!("{model}\0"));
+    for (tag, text, at) in [
+        (0x010f_u16, &make, data),
+        (0x0110, &model, data + make.len()),
+    ] {
+        tiff.extend(tag.to_le_bytes());
+        tiff.extend(2_u16.to_le_bytes());
+        tiff.extend((text.len() as u32).to_le_bytes());
+        tiff.extend((at as u32).to_le_bytes());
+    }
+    tiff.extend(0_u32.to_le_bytes());
+    tiff.extend(make.as_bytes());
+    tiff.extend(model.as_bytes());
+    let mut body = b"Exif\0\0".to_vec();
+    body.extend(tiff);
+    body
+}
+
+/// A Samsung SEF trailer of one record.
+pub fn sef_trailer(kind: u32, name: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut sef = Vec::new();
+    sef.extend(kind.to_le_bytes());
+    sef.extend((name.len() as u32).to_le_bytes());
+    sef.extend(name);
+    sef.extend(value);
+    let size = sef.len() as u32;
+    let directory = sef.len();
+    sef.extend(b"SEFH");
+    sef.extend(106_u32.to_le_bytes());
+    sef.extend(1_u32.to_le_bytes());
+    sef.extend(kind.to_le_bytes());
+    sef.extend((directory as u32).to_le_bytes());
+    sef.extend(size.to_le_bytes());
+    sef.extend(24_u32.to_le_bytes());
+    sef.extend(b"SEFT");
+    sef
+}

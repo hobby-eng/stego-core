@@ -5,7 +5,7 @@
 //! another kind is kept as well, as a suspect: it may be a digest of the image (DEVIATIONS.md T3).
 
 use super::number32;
-use crate::StegoError;
+use crate::{RawReason, StegoError};
 
 /// The kinds of trailer that can follow the last image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,38 +25,56 @@ pub(crate) enum Trailer {
     OnePlusBuffer,
 }
 
-/// Which known trailer `bytes[start..]` is, checked to its last byte. `make` is the camera's maker
-/// from the EXIF block and `qualcomm` whether the header holds Qualcomm's camera debug records,
-/// by which a vendor's buffer is recognized.
+/// A trailer that was read: its kind, and the RAW file its records say the camera saved too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Found {
+    pub(crate) kind: Trailer,
+    pub(crate) raw: Option<RawReason>,
+}
+
+impl From<Trailer> for Found {
+    fn from(kind: Trailer) -> Self {
+        Self { kind, raw: None }
+    }
+}
+
+/// Which known trailer `bytes[start..]` is, checked to its last byte. `camera` is the maker and
+/// model from the EXIF block and `qualcomm` whether the header holds Qualcomm's camera debug
+/// records, by which a vendor's buffer is recognized.
 pub(crate) fn read(
     bytes: &[u8],
     start: usize,
-    make: Option<&[u8]>,
+    camera: (Option<&[u8]>, Option<&[u8]>),
     qualcomm: bool,
-) -> Result<Trailer, StegoError> {
+) -> Result<Found, StegoError> {
     let tail = bytes.get(start..).ok_or(StegoError::Metadata)?;
     if tail.ends_with(b"SEFT") {
-        return Ok(if samsung(bytes, start)? {
+        let sef = samsung(bytes, start, camera.1)?;
+        let kind = if sef.suspect {
             Trailer::SamsungSuspect
         } else {
             Trailer::Samsung
+        };
+        return Ok(Found {
+            kind,
+            raw: sef.expert_raw.then_some(RawReason::SamsungExpertRaw),
         });
     }
     if tail.ends_with(b"cbipcbbl") {
         photo_mechanic(bytes, start)?;
-        return Ok(Trailer::PhotoMechanic);
+        return Ok(Trailer::PhotoMechanic.into());
     }
     if tail.starts_with(b"aecDebug") {
         pixel_debug(tail)?;
-        return Ok(Trailer::PixelDebug);
+        return Ok(Trailer::PixelDebug.into());
     }
     if tail.ends_with(b"ctrace\0\0") {
         huawei_trace(tail)?;
-        return Ok(Trailer::HuaweiTrace);
+        return Ok(Trailer::HuaweiTrace.into());
     }
-    if make.is_some_and(|m| m.eq_ignore_ascii_case(b"OnePlus")) {
+    if camera.0.is_some_and(|m| m.eq_ignore_ascii_case(b"OnePlus")) {
         oneplus_buffer(tail, qualcomm)?;
-        return Ok(Trailer::OnePlusBuffer);
+        return Ok(Trailer::OnePlusBuffer.into());
     }
     Err(StegoError::TrailingData)
 }
@@ -90,9 +108,17 @@ fn oneplus_buffer(tail: &[u8], qualcomm: bool) -> Result<(), StegoError> {
     Ok(())
 }
 
+/// What a well-formed SEF trailer tells.
+struct Sef {
+    /// A record is not known to hold scalars only.
+    suspect: bool,
+    /// The capture mode record names Expert RAW ([`expert_raw`]).
+    expert_raw: bool,
+}
+
 /// SEF records filling everything from `start` to the directory, none of them holding an absolute
-/// file offset. Whether one of them is not known to hold scalars only, a suspect.
-fn samsung(bytes: &[u8], start: usize) -> Result<bool, StegoError> {
+/// file offset; `model` is the camera's model from the EXIF block.
+fn samsung(bytes: &[u8], start: usize, model: Option<&[u8]>) -> Result<Sef, StegoError> {
     const MAX_RECORDS: usize = 64;
     let end = bytes.len();
     let at = end.checked_sub(8).ok_or(StegoError::TrailingData)?;
@@ -107,6 +133,7 @@ fn samsung(bytes: &[u8], start: usize) -> Result<bool, StegoError> {
     }
     let mut ranges = Vec::with_capacity(count);
     let mut unknown = false;
+    let mut raw = false;
     for i in 0..count {
         let at = directory + 12 + i * 12;
         let kind = number32(bytes, at, true)?;
@@ -126,6 +153,7 @@ fn samsung(bytes: &[u8], start: usize) -> Result<bool, StegoError> {
         }
         let (name, value) = bytes[block + 8..finish].split_at(name_length);
         unknown |= !scalars(kind, name, value);
+        raw |= kind == CAPTURE_MODE && name == CAPTURE_MODE_NAME && expert_raw(value, model);
         ranges.push(block..finish);
     }
     // The records fill the space before the directory without a gap or an overlap.
@@ -142,7 +170,22 @@ fn samsung(bytes: &[u8], start: usize) -> Result<bool, StegoError> {
     }
     // A well-formed trailer with a record not known to be scalars may hold a digest of the image,
     // which any change would break: kept in place, and refused by the strict setting.
-    Ok(unknown)
+    Ok(Sef {
+        suspect: unknown,
+        expert_raw: raw,
+    })
+}
+
+/// The kind and name of the SEF record of the capture mode.
+const CAPTURE_MODE: u32 = 0x0c61_0000;
+const CAPTURE_MODE_NAME: &[u8] = b"Camera_Capture_Mode_Info";
+
+/// Whether the capture mode `value` is Expert RAW, as checked photos write it: the text
+/// `HIGHRES_EXPERT_RAW` (Galaxy S24 Ultra), or `101` on the model that writes it there (Galaxy
+/// S25 Ultra, whose other modes write small numbers). Other values join once photos show them
+/// (docs/research/device-files.md).
+fn expert_raw(value: &[u8], model: Option<&[u8]>) -> bool {
+    value == b"HIGHRES_EXPERT_RAW" || (value == b"101" && model == Some(b"Galaxy S25 Ultra"))
 }
 
 /// Whether a SEF record of `kind`, named `name`, is of a kind known to hold scalars only and
@@ -153,7 +196,7 @@ fn scalars(kind: u32, name: &[u8], value: &[u8]) -> bool {
         0x0aa1_0000 => b"MCC_Data",
         0x0cc1_0000 => b"Color_Display_P3",
         0x0cd2_0000 => b"Photo_HDR_Info",
-        0x0c61_0000 => b"Camera_Capture_Mode_Info",
+        CAPTURE_MODE => CAPTURE_MODE_NAME,
         0x0d21_0000 => b"Camera_Scene_Info",
         0x0ce1_0000 => b"Gallery_DC_Data",
         0x0910_0000 => b"Front_Cam_Selfie_Info",
@@ -332,7 +375,7 @@ mod tests {
     use super::*;
 
     fn read_any(bytes: &[u8], start: usize) -> Result<Trailer, StegoError> {
-        read(bytes, start, None, false)
+        read(bytes, start, (None, None), false).map(|found| found.kind)
     }
 
     fn debug_records() -> Vec<u8> {
@@ -430,6 +473,53 @@ mod tests {
     }
 
     #[test]
+    fn the_expert_raw_mode_is_told_only_by_its_checked_values() {
+        let s25: &[u8] = b"Galaxy S25 Ultra";
+        let read_mode = |value: &[u8], model: Option<&[u8]>| {
+            let bytes = sef(&[
+                (0x0a01_0000, b"Image_UTC_Data", b"1761757475754"),
+                (CAPTURE_MODE, CAPTURE_MODE_NAME, value),
+            ]);
+            read(&bytes, 0, (Some(b"samsung"), model), false)
+        };
+        let raw = Ok(Found {
+            kind: Trailer::Samsung,
+            raw: Some(RawReason::SamsungExpertRaw),
+        });
+        assert_eq!(read_mode(b"101", Some(s25)), raw);
+        assert_eq!(
+            read_mode(b"HIGHRES_EXPERT_RAW", Some(b"Galaxy S24 Ultra")),
+            raw
+        );
+        assert_eq!(read_mode(b"HIGHRES_EXPERT_RAW", None), raw);
+        let plain = Ok(Trailer::Samsung.into());
+        let others: [(&[u8], Option<&[u8]>); 7] = [
+            (b"1", Some(s25)),
+            (b"2", Some(s25)),
+            (b"101", Some(b"SM-S928B")),
+            (b"101", None),
+            (b"101\0", Some(s25)),
+            (b"HIGHRES_EXPERT_RAW\0", Some(s25)),
+            (b"EXPERT_RAW", Some(s25)),
+        ];
+        for (value, model) in others {
+            assert_eq!(read_mode(value, model), plain, "{value:?} {model:?}");
+        }
+        // The value under another record's name or kind, or with a record cut short, is not it.
+        let named = sef(&[(CAPTURE_MODE, b"Camera_Scene_Info", b"HIGHRES_EXPERT_RAW")]);
+        let found = read(&named, 0, (None, Some(s25)), false).unwrap();
+        assert_eq!((found.kind, found.raw), (Trailer::SamsungSuspect, None));
+        let kind = sef(&[(0x0d21_0000, CAPTURE_MODE_NAME, b"101")]);
+        assert_eq!(read(&kind, 0, (None, Some(s25)), false).unwrap().raw, None);
+        let mut cut = sef(&[(CAPTURE_MODE, CAPTURE_MODE_NAME, b"101")]);
+        cut.remove(10);
+        assert_eq!(
+            read(&cut, 0, (None, Some(s25)), false),
+            Err(StegoError::TrailingData)
+        );
+    }
+
+    #[test]
     fn photo_mechanic_soft_edits_are_scalars_padded_with_zeros() {
         let mut bytes = vec![0x1c, 2, 209, 0, 4, 0, 0, 0, 90, 0, 0, 0];
         let length = bytes.len() as u32;
@@ -459,26 +549,26 @@ mod tests {
         buffer.extend_from_slice(&[0; 64]);
         buffer.extend_from_slice(&[0xFF, 0xD9]);
         assert_eq!(
-            read(&buffer, 0, Some(b"OnePlus"), true),
-            Ok(Trailer::OnePlusBuffer)
+            read(&buffer, 0, (Some(b"OnePlus"), None), true),
+            Ok(Trailer::OnePlusBuffer.into())
         );
         // Without Qualcomm's records, only the 8T's 256 KiB rest.
         assert_eq!(
-            read(&buffer, 0, Some(b"OnePlus"), false),
+            read(&buffer, 0, (Some(b"OnePlus"), None), false),
             Err(StegoError::TrailingData)
         );
         let mut rest = vec![0; 256 * 1024 - 2];
         rest.extend_from_slice(&[0xFF, 0xD9]);
         assert_eq!(
-            read(&rest, 0, Some(b"OnePlus"), false),
-            Ok(Trailer::OnePlusBuffer)
+            read(&rest, 0, (Some(b"OnePlus"), None), false),
+            Ok(Trailer::OnePlusBuffer.into())
         );
         // Another maker, or a whole image inside, is not a leftover buffer.
         assert_eq!(read_any(&buffer, 0), Err(StegoError::TrailingData));
         let mut image = buffer.clone();
         image.splice(4..4, [0xFF, 0xD8, 0xFF, 0xE0]);
         assert_eq!(
-            read(&image, 0, Some(b"OnePlus"), true),
+            read(&image, 0, (Some(b"OnePlus"), None), true),
             Err(StegoError::TrailingData)
         );
     }

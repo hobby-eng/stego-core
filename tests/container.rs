@@ -14,8 +14,8 @@ mod files;
 mod photos;
 
 use files::{
-    EOI, mpf_body, mpf_entries, primary_end, restart_places, restart_table, table_in, with_extra,
-    with_segment, written, written_free, written_with,
+    EOI, exif_body, mpf_body, mpf_entries, primary_end, restart_places, restart_table, sef_trailer,
+    table_in, with_extra, with_segment, written, written_free, written_with,
 };
 use jpeg_encoder::{ColorType, Encoder};
 use photos::{TestRandom, password, photo_bytes};
@@ -193,26 +193,6 @@ fn strictly_written(cover: &Cover) -> Vec<u8> {
     };
     let result = hide(&[cover], &strict(), secret, None, &mut TestRandom(36)).unwrap();
     result.files()[0].clone()
-}
-
-/// A Samsung SEF trailer of one record.
-fn sef_trailer(kind: u32, name: &[u8], value: &[u8]) -> Vec<u8> {
-    let mut sef = Vec::new();
-    sef.extend(kind.to_le_bytes());
-    sef.extend((name.len() as u32).to_le_bytes());
-    sef.extend(name);
-    sef.extend(value);
-    let size = sef.len() as u32;
-    let directory = sef.len();
-    sef.extend(b"SEFH");
-    sef.extend(106_u32.to_le_bytes());
-    sef.extend(1_u32.to_le_bytes());
-    sef.extend(kind.to_le_bytes());
-    sef.extend((directory as u32).to_le_bytes());
-    sef.extend(size.to_le_bytes());
-    sef.extend(24_u32.to_le_bytes());
-    sef.extend(b"SEFT");
-    sef
 }
 
 #[test]
@@ -539,29 +519,6 @@ fn an_iphone_s_layout_keeps_its_tables_true() {
     );
     let (base, mpf) = mpf_entries(&new);
     assert_eq!(mpf[1], (extra.len() as u32, (end - base) as u32));
-}
-
-/// An EXIF block naming the camera's maker and model, and nothing else.
-fn exif_body(make: &str, model: &str) -> Vec<u8> {
-    let mut tiff = b"II\x2a\0\x08\0\0\0".to_vec();
-    tiff.extend(2_u16.to_le_bytes());
-    let data = 8 + 2 + 2 * 12 + 4;
-    let (make, model) = (format!("{make}\0"), format!("{model}\0"));
-    for (tag, text, at) in [
-        (0x010f_u16, &make, data),
-        (0x0110, &model, data + make.len()),
-    ] {
-        tiff.extend(tag.to_le_bytes());
-        tiff.extend(2_u16.to_le_bytes());
-        tiff.extend((text.len() as u32).to_le_bytes());
-        tiff.extend((at as u32).to_le_bytes());
-    }
-    tiff.extend(0_u32.to_le_bytes());
-    tiff.extend(make.as_bytes());
-    tiff.extend(model.as_bytes());
-    let mut body = b"Exif\0\0".to_vec();
-    body.extend(tiff);
-    body
 }
 
 /// `main` as Panasonic's S9 lays it out: one-bytes to 8 bytes after the image, zeros to the next

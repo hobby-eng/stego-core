@@ -411,6 +411,11 @@ impl Jpeg {
         self.container.suspect_record()
     }
 
+    /// Why the camera's records say it saved a RAW file with the photo.
+    pub(crate) const fn raw_reason(&self) -> Option<crate::RawReason> {
+        self.container.raw_reason()
+    }
+
     /// Whether a block follows the image at an aligning camera's place, or an ambiguous one.
     pub(crate) const fn aligned(&self) -> bool {
         self.container.aligned()

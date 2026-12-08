@@ -28,11 +28,20 @@ impl Handling {
 #[non_exhaustive]
 pub enum Notice {
     /// The original shows that the written photo was changed: delete it, or keep it where no one
-    /// else sees it. Every written photo carries this notice.
+    /// else sees it. A RAW file the camera may have saved with it shows the same scene, and whoever
+    /// has it may compare it with the written photo; whether there is one cannot be told from the
+    /// JPEG alone. A host says: "Keep the original
+    /// photo private. If the camera also saved a RAW file, keep that file private too." Every
+    /// written photo carries this notice.
     KeepOriginalPrivate,
     /// The camera leaves, or may leave, pieces of each photo in the next ones: the photos it took
     /// just before and just after this one may show the change too, and need the same care.
     KeepNeighboursPrivate,
+    /// The camera's own records name a mode that saves a RAW file with the photo, for the reason
+    /// given: whoever has that file can compare it with the written photo. A host asks the
+    /// person to keep the RAW file private too, or to choose another photo; writing is not
+    /// refused for it.
+    RawFile(RawReason),
     /// The file keeps its exact length, so nothing after the image moves; chroma coefficients
     /// move by one where the record alone would not keep it ([`crate::FileReport::chroma_changes`]).
     SameLength,
@@ -55,6 +64,17 @@ pub enum Notice {
     SuspectRecord,
 }
 
+/// Why a photo is taken to have a RAW file beside it; each reason has its own text in a host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RawReason {
+    /// Samsung's SEF record of the capture mode names Expert RAW, which saves a DNG with the
+    /// JPEG. The DNG may hold a full-size preview of this JPEG: in each of the 11 pairs examined
+    /// it was this JPEG's bytes but for the SEF records. A host says: "This photo was taken in Samsung Expert RAW mode. If you
+    /// have a companion DNG, keep it private too. It may contain a copy of this JPEG."
+    SamsungExpertRaw,
+}
+
 impl Notice {
     /// Whether it asks something of the person, so that the simple mode shows it too.
     #[must_use]
@@ -63,6 +83,7 @@ impl Notice {
             self,
             Self::KeepOriginalPrivate
                 | Self::KeepNeighboursPrivate
+                | Self::RawFile(_)
                 | Self::KeptAsFound
                 | Self::SuspectRecord
         )
@@ -91,6 +112,9 @@ fn list(original: &Cover, same_length: bool) -> Vec<Notice> {
     let mut out = vec![Notice::KeepOriginalPrivate];
     if original.camera_memory() {
         out.push(Notice::KeepNeighboursPrivate);
+    }
+    if let Some(reason) = original.raw_reason() {
+        out.push(Notice::RawFile(reason));
     }
     out.push(if same_length {
         Notice::SameLength

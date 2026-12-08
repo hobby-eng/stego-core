@@ -261,6 +261,14 @@ impl Cover {
         self.jpeg.writable()
     }
 
+    /// Why the camera's own records say it saved a RAW file with this photo, whatever the
+    /// settings allow; the same reason comes as [`crate::Notice::RawFile`] with a photo they
+    /// write. None says only that no such record was recognized: a RAW file may exist anyway.
+    #[must_use]
+    pub fn raw_reason(&self) -> Option<crate::RawReason> {
+        self.jpeg.raw_reason()
+    }
+
     /// Whether Apple's table of restart places, if the photo has one, describes its scan: a new
     /// file written from a true one is checked for it, since reading alone takes an untrue one.
     pub(crate) const fn restarts_true(&self) -> bool {

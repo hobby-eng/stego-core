@@ -12,7 +12,7 @@ mod trailer;
 
 use super::edit::{Patch, apply, moved};
 use super::syntax::{Plan, past_zeros};
-use crate::StegoError;
+use crate::{RawReason, StegoError};
 use placement::Placement;
 use preview::Preview;
 use refusals::{declares_picture, holds_picture, media_box, signed};
@@ -195,6 +195,8 @@ pub(crate) struct Container {
     /// Whether the camera's own image authentication is on (DEVIATIONS.md H18): the photo opens
     /// and reads, and every setting refuses to write into it (`Signed`).
     authenticated: bool,
+    /// Why the camera's records say it saved a RAW file with the photo.
+    raw: Option<RawReason>,
 }
 
 /// An image of an MPF index: where its size and offset fields are, and its bytes.
@@ -319,6 +321,7 @@ impl Container {
             after_scans: after_last_scan(segments),
             aligned: false,
             authenticated: false,
+            raw: None,
         })
     }
 
@@ -429,6 +432,7 @@ impl Container {
                     0 => placement::aligns(camera.0),
                     gap => gap != items.primary_padding,
                 });
+        let mut raw = None;
         let tail = if end == bytes.len() {
             Tail::None
         } else if placement.as_ref().is_some_and(Placement::sectors) && !rest.is_empty() {
@@ -436,7 +440,9 @@ impl Container {
         } else if bytes[end..].iter().all(|&b| b == 0) {
             Tail::Zeros
         } else {
-            Tail::Trailer(trailer::read(bytes, end, camera.0, qualcomm)?)
+            let found = trailer::read(bytes, end, camera, qualcomm)?;
+            raw = found.raw;
+            Tail::Trailer(found.kind)
         };
         // A record of a kind not known may hold anything, as older Galaxy phones put a Motion
         // Photo's video in one: its bytes are searched for a video and a second picture.
@@ -484,6 +490,7 @@ impl Container {
             after_scans: after_last_scan(segments),
             aligned,
             authenticated: false,
+            raw,
         })
     }
 
@@ -539,6 +546,12 @@ impl Container {
     /// kind not known to hold scalars (DEVIATIONS.md T3).
     pub(crate) fn suspect_record(&self) -> bool {
         self.tail == Tail::Trailer(Trailer::SamsungSuspect)
+    }
+
+    /// Why the camera's records say it saved a RAW file with the photo: Samsung's SEF record of
+    /// the capture mode. Data kept as found is not read for it.
+    pub(crate) const fn raw_reason(&self) -> Option<RawReason> {
+        self.raw
     }
 
     /// Whether a block follows the image where an aligning camera put it, or where it does not
@@ -1045,6 +1058,7 @@ mod tests {
             after_scans: false,
             aligned: false,
             authenticated: false,
+            raw: None,
         };
         let bytes: Vec<u8> = (0..100).collect();
         let scan = |length: usize| {

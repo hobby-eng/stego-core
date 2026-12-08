@@ -238,6 +238,13 @@ fn command_admit(files: &[String]) -> Result<ExitCode, Failure> {
                             "camera_memory",
                             if info.camera_memory { "yes" } else { "no" },
                         )
+                        // From the photo itself: a refusal shows no notices.
+                        .text(
+                            "raw_reason",
+                            &cover
+                                .raw_reason()
+                                .map_or_else(|| "none".to_owned(), |r| format!("{r:?}")),
+                        )
                 }
             },
         };
