@@ -16,4 +16,7 @@ Runtime dependencies, pinned exactly in `Cargo.toml`:
 
 Development dependency: jpeg-encoder (synthetic test photos), (MIT OR Apache-2.0) AND IJG.
 
+Repository tool `xtask`, no part of the library: serde_json reads the rustdoc JSON that
+docs/API.md is built from, MIT OR Apache-2.0.
+
 Published algorithms implemented from their papers: J-UNIWARD (Holub, Fridrich, Denemark 2014), J-MiPOD (Cogranne, Giboulot, Bas 2021), J-CRFW (Pan et al. 2024), UERD (Guo et al. 2015), syndrome-trellis codes (Filler, Judas, Fridrich 2011), wet-paper codes (Fridrich, Goljan, Soukal 2004).

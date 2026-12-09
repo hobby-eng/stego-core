@@ -31,6 +31,8 @@ impl Rate {
     }
 
     /// A rate from its decimal text, such as `0.05`, with at most three digits after the point.
+    /// Fails with [`StegoError::Rate`] for text that is no such number or a rate outside
+    /// [`Rate::MIN`]..=[`Rate::MAX`].
     pub fn parse(text: &str) -> Result<Self, StegoError> {
         let value = factor(text, false).map_err(|_| StegoError::Rate)?;
         Self::from_thousandths(u16::try_from(value).map_err(|_| StegoError::Rate)?)

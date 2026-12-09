@@ -55,7 +55,11 @@ fn bit_end(k: usize, n: usize, m: usize) -> usize {
 /// Embeds `message` into the parities `cover` (0 or 1 each) at minimum total `costs`.
 ///
 /// `f64::INFINITY` marks an element that must keep its parity; negative costs are allowed.
-/// Returns the stego parities.
+/// Returns the stego parities. Fails with [`StcError::Input`] for costs of another length than
+/// `cover`, fewer columns than cover elements, a NaN cost, a zero segment or a height outside 1
+/// to 16, [`StcError::Capacity`] when the message has more bits than the cover elements, and
+/// [`StcError::Infeasible`] when the elements that must keep their parity leave no way to carry
+/// it.
 pub fn binary_embed(
     cover: &[u8],
     costs: &[f64],
@@ -68,7 +72,8 @@ pub fn binary_embed(
 }
 
 /// [`binary_embed`] with the segments solved on up to `workers` threads, a number the host
-/// chooses (1 runs everything in the calling thread). The output does not depend on it.
+/// chooses (1 runs everything in the calling thread). The output does not depend on it. Fails
+/// as [`binary_embed`] does.
 pub fn binary_embed_with(
     cover: &[u8],
     costs: &[f64],
@@ -577,7 +582,10 @@ fn invalid(costs: &Costs) -> bool {
 /// Embeds `message` (one bit per byte) with ±1 changes of `cover` values at minimum cost.
 ///
 /// `costs.plus(i)` and `costs.minus(i)` are the costs of `cover[i] + 1` and `cover[i] − 1`;
-/// `f64::INFINITY` forbids a direction. Columns are generated from `seed`.
+/// `f64::INFINITY` forbids a direction. Columns are generated from `seed`. Fails with
+/// [`StcError::Input`] for costs of another length than `cover`, a zero segment or invalid
+/// costs, [`StcError::Capacity`] when the message needs more bits than the cover carries, and
+/// [`StcError::Infeasible`] when the forbidden directions leave no way to carry it.
 pub fn ternary_embed(
     cover: &[i32],
     costs: &Costs,
@@ -637,7 +645,7 @@ pub fn ternary_embed_split(
 }
 
 /// [`ternary_embed_split`] on up to `workers` threads the host allows; `(segment, first)` as
-/// there. The output does not depend on the number of threads.
+/// there. The output does not depend on the number of threads. Fails as [`ternary_embed`] does.
 pub fn ternary_embed_split_with(
     cover: &[i32],
     costs: &Costs,
@@ -812,7 +820,9 @@ fn entropy2(p: f64) -> f64 {
 }
 
 /// Finds λ near `guess` to relative precision `tolerance` (a cheaper search for repeated solves
-/// over slowly changing costs); falls back to [`solve_lambda`] when `guess` is not usable.
+/// over slowly changing costs); falls back to [`solve_lambda`] when `guess` is not usable. Fails
+/// with [`StcError::Capacity`] when no λ carries `bits` bits: more than the changeable elements
+/// can carry.
 pub fn solve_lambda_near(
     costs: &Costs,
     bits: f64,
@@ -852,12 +862,15 @@ pub fn solve_lambda_near(
     Ok(high)
 }
 
-/// Finds λ so that the optimal change distribution carries `bits` bits.
+/// Finds λ so that the optimal change distribution carries `bits` bits. Fails with
+/// [`StcError::Capacity`] when no λ carries them: more bits than the changeable elements can
+/// carry.
 pub fn solve_lambda(costs: &Costs, bits: f64) -> Result<f64, StcError> {
     solve_lambda_with(costs, bits, 1)
 }
 
 /// [`solve_lambda`] with the sums on up to `workers` threads; the result does not depend on it.
+/// Fails as [`solve_lambda`] does.
 pub fn solve_lambda_with(costs: &Costs, bits: f64, workers: usize) -> Result<f64, StcError> {
     solve_lambda_by(
         costs.len(),

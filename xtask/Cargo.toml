@@ -1,0 +1,27 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+description = "The repository's own tasks: docs/API.md built from the code and checked against it"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Exact versions (CORE-25); the reasons are in THIRD_PARTY_NOTICES.md.
+[dependencies]
+# Reads the rustdoc JSON the reference is built from.
+serde_json = "=1.0.157"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+too_many_lines = "deny"
+mod_module_files = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"

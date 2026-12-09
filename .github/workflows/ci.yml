@@ -60,6 +60,13 @@ jobs:
           for target in aarch64-linux-android aarch64-apple-ios; do
             cargo clippy --locked --lib --target "$target" -- -D warnings
           done
+      # docs/API.md is built from the code: rustdoc's JSON of the pinned nightly that xtask names
+      # and the tool's own help. It fails when the file differs, or when a function that returns
+      # a Result does not say how it fails.
+      - name: Check the API reference against the code
+        run: |
+          rustup toolchain install nightly-2026-12-06 --profile minimal
+          cargo xtask api --check
       - name: Check and lint the fuzz targets
         run: |
           cargo fmt --check --manifest-path fuzz/Cargo.toml

@@ -11,6 +11,7 @@
     "tests/spec/",
     "vendor/",
     "docs/audits/",
+    "docs/API.md",
     "target/"
   ],
   "plugins": [

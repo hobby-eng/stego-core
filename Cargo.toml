@@ -13,7 +13,7 @@ publish = false
 # The measurements' tool, the one member that turns on the `research` feature (the fuzz crate,
 # a workspace of its own, does too). A plain build of
 # the library (`cargo build`, `cargo test` here) leaves it out; `--workspace` takes it in.
-members = ["lab"]
+members = ["lab", "xtask"]
 
 # Exact versions (CORE-25); the reasons are in THIRD_PARTY_NOTICES.md.
 [dependencies]

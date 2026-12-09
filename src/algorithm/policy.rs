@@ -23,7 +23,8 @@ pub enum ZeroRule {
 }
 
 /// Permitted directions for each position: luminance AC only, DC unchanged, the format limits
-/// respected, and zeros treated by `rule`.
+/// respected, and zeros treated by `rule`. Fails as `DctPlane::validate` does, and with
+/// `CostError::Permission` for a position outside the plane.
 pub fn permitted(
     plane: &DctPlane,
     positions: &[u32],

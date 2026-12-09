@@ -52,6 +52,8 @@ impl CostModel for JUniward {
 }
 
 /// Validates the plane, that positions are in range and distinct, and the permission count.
+/// Fails as [`DctPlane::validate`] does, and with [`CostError::Permission`] when `permitted` has
+/// not one entry per position or a position is out of range or repeated.
 pub fn check_positions(
     plane: &DctPlane,
     positions: &[u32],

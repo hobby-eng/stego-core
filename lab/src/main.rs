@@ -1,9 +1,10 @@
 //! stego-lab writes and checks the files of the detectability measurements through stego-core
 //! itself, so that what is measured is what the program writes. Its commands (`write`, `read`,
-//! `selection`, `admit`) are described in the crate's docs/TECHNICAL.md, "The stego-lab tool". No
+//! `selection`, `admit`) are described by `stego-lab help` (help.rs) and the crate's docs/API.md. No
 //! secret passes through it (synthetic messages, keys from seeds), so it isolates nothing; it reads
 //! and writes only the files named on its command line and opens no network connection.
 
+mod help;
 mod json;
 
 use json::{Object, number, numbers, string};
@@ -56,13 +57,16 @@ fn run(args: &[String]) -> Result<ExitCode, Failure> {
         Some("read") => command_read(&args[1..]),
         Some("selection") => command_selection(&args[1..]),
         Some("admit") => command_admit(&args[1..]),
+        Some("help" | "--help") => {
+            print!("{}", help::text());
+            Ok(ExitCode::SUCCESS)
+        }
         Some("--version") => {
             println!("stego-lab {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
         _ => Err(Failure::Usage(
-            "usage: stego-lab write|read|selection|admit … (see the crate's documentation)"
-                .to_owned(),
+            "usage: stego-lab write|read|selection|admit|help …".to_owned(),
         )),
     }
 }
@@ -122,10 +126,7 @@ fn command_write(args: &[String]) -> Result<ExitCode, Failure> {
         out_pmap,
     ] = args
     else {
-        return Err(Failure::Usage(
-            "usage: stego-lab write COVER PROFILE RATE SHARE SEED OUT_JPEG OUT_CHANGES OUT_PMAP"
-                .to_owned(),
-        ));
+        return Err(Failure::Usage(help::usage("write")));
     };
     let plan = plan(profile_text, rate, share, seed)?;
     let cover = read_cover(cover)?;
@@ -150,10 +151,7 @@ fn command_read(args: &[String]) -> Result<ExitCode, Failure> {
         decoy_bytes,
     ] = args
     else {
-        return Err(Failure::Usage(
-            "usage: stego-lab read STEGO PROFILE RATE SHARE SEED SECRET_BYTES DECOY_BYTES|-"
-                .to_owned(),
-        ));
+        return Err(Failure::Usage(help::usage("read")));
     };
     let plan = plan(profile_text, rate, share, seed)?;
     let decoy = match decoy_bytes.as_str() {
@@ -181,9 +179,7 @@ fn command_read(args: &[String]) -> Result<ExitCode, Failure> {
 
 fn command_selection(args: &[String]) -> Result<ExitCode, Failure> {
     let [cover, profile_text, rate, out_beta] = args else {
-        return Err(Failure::Usage(
-            "usage: stego-lab selection COVER PROFILE RATE OUT_BETA".to_owned(),
-        ));
+        return Err(Failure::Usage(help::usage("selection")));
     };
     let settings = profile(profile_text)?;
     let rate: f64 = number_arg("RATE", rate)?;
@@ -205,7 +201,7 @@ fn command_selection(args: &[String]) -> Result<ExitCode, Failure> {
 /// One line per file: taken or refused, and what it holds besides the main image.
 fn command_admit(files: &[String]) -> Result<ExitCode, Failure> {
     if files.is_empty() {
-        return Err(Failure::Usage("usage: stego-lab admit FILE…".to_owned()));
+        return Err(Failure::Usage(help::usage("admit")));
     }
     for file in files {
         let line = Object::default().text("file", file);

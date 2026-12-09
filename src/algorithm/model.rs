@@ -28,7 +28,9 @@ pub struct DctPlane<'a> {
 
 #[cfg(feature = "jpeg")]
 impl DctPlane<'_> {
-    /// Checks the layout invariants every cost model relies on.
+    /// Checks the layout invariants every cost model relies on. Fails with [`CostError::Shape`]
+    /// when the coefficients do not fill a non-empty block grid, and with
+    /// [`CostError::Quantization`] for a zero quantization step.
     pub fn validate(&self) -> Result<(), CostError> {
         let blocks = self
             .blocks_wide
@@ -196,7 +198,10 @@ impl Costs {
 pub trait CostModel {
     /// Costs for the coefficients the coder will use. `positions` index the plane's coefficients and
     /// `permitted` has one entry each; a forbidden direction must cost infinity. `payload_bits` (framing
-    /// included) matters only to model-based costs such as J-MiPOD and J-CRFW.
+    /// included) matters only to model-based costs such as J-MiPOD and J-CRFW. Fails with a
+    /// [`CostError`] naming what in the input it refused: the plane's shape or quantization, the
+    /// positions and permissions, a payload too large, a coefficient the model does not support,
+    /// costs it could not compute, or a stop the host asked for.
     fn costs(
         &self,
         plane: &DctPlane,

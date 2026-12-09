@@ -511,7 +511,9 @@ fn reads_back(new: &Cover, plan: &Plan, sizes: &Sizes) -> Result<bool, StegoErro
 
 /// Whether the synthetic messages of `plan`, of `secret_bytes` and `decoy_bytes` as a
 /// [`Measurement`] reports them, open from `stego` with the real reader: the check of a file
-/// saved earlier.
+/// saved earlier. `Ok(false)` when they do not; fails only as the reader does: with
+/// [`StegoError::Memory`] where the system gives no pages for a message, or
+/// [`StegoError::Crypto`] when deriving a key fails.
 pub fn read_back(
     stego: &Cover,
     plan: &Plan,
@@ -582,7 +584,9 @@ pub fn coefficients(cover: &Cover) -> Vec<i16> {
 /// The steganalyst's selection channel: for a photo as observed and a declared `rate`, the
 /// probability that the plan's main record changes each coefficient, by the writer's own costs,
 /// rule, tuning and balancing, in a fixed order (the analyst knows no key). Full blocks only, row
-/// by row, 64 per block in natural order.
+/// by row, 64 per block in natural order. Fails with [`StegoError::Tuning`] for a rate that is
+/// not a positive number, [`StegoError::MessageLong`] for a rate the writer would refuse in this
+/// photo, and otherwise as writing the plan's main record does.
 pub fn selection_channel(
     cover: &Cover,
     settings: &Settings,
