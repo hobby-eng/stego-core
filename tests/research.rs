@@ -11,8 +11,8 @@
 mod photos;
 
 use photos::photo;
-use stego_core::research::{Plan, selection_channel, write};
-use stego_core::{Cover, Mode, Settings, SiteRule, Tuning};
+use stego_core::research::{CodeBench, Plan, WHOLE_LAYER, selection_channel, write};
+use stego_core::{Cover, Mode, Settings, SiteRule, StegoError, Tuning};
 
 fn plan(mode: Mode, rule: SiteRule, rate: f64, share: f64) -> Plan {
     Plan {
@@ -166,4 +166,67 @@ fn no_selection_map_is_given_for_a_rate_the_writer_refuses() {
         selection_channel(&cover, &Settings::default(), 0.5).err(),
         Some(stego_core::StegoError::MessageLong)
     );
+}
+
+#[test]
+fn a_record_coded_again_by_the_product_s_code_is_the_written_one_and_by_another_is_not() {
+    let cover = photo(480, 352, 27);
+    for mode in [Mode::Standard, Mode::Decoy] {
+        let mut plan = plan(mode, SiteRule::Grow1, 0.1, 0.0);
+        plan.settings.tuning = Tuning::default();
+        let bench = CodeBench::new(&cover, &plan).unwrap();
+        let (changes, bound) = bench.expected();
+        let product = bench.run(10, 1024, 1).unwrap();
+        assert!(product.read_back && product.as_written, "{mode:?}");
+        // The writer's own report of the same record: without tuning the coder's prices are the
+        // model's, so every figure agrees.
+        let record = write(&cover, &plan).unwrap().records.remove(0);
+        assert_eq!(product.changes, record.changes, "{mode:?}");
+        for (ours, reported) in [
+            (product.distortion, record.distortion),
+            (bench.lambda(), record.lambda),
+            (changes, record.expected_changes),
+            (bound, record.expected_distortion),
+        ] {
+            assert!(
+                (ours / reported - 1.0).abs() < 1e-9,
+                "{mode:?} {ours} {reported}"
+            );
+        }
+        // Each layer is longer than one segment, so a code that cuts it elsewhere writes another
+        // file, which its own reader reads.
+        assert!(bench.bits() > 2 * 1024, "{mode:?}");
+        for (height, segment) in [(10, 128), (10, WHOLE_LAYER), (11, 1024)] {
+            let other = bench.run(height, segment, 1).unwrap();
+            assert!(
+                other.read_back && !other.as_written,
+                "{mode:?} {height}/{segment}"
+            );
+            let loss = other.distortion / bound - 1.0;
+            assert!(
+                (0.0..0.35).contains(&loss),
+                "{mode:?} {height}/{segment}: {loss}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_record_is_coded_again_only_alone_and_by_a_code_in_range() {
+    let cover = photo(480, 352, 28);
+    for (mode, share) in [
+        (Mode::Nested, 0.0),
+        (Mode::Separate, 0.0),
+        (Mode::Decoy, 0.1),
+    ] {
+        let refused = CodeBench::new(&cover, &plan(mode, SiteRule::Grow1, 0.1, share));
+        assert!(matches!(refused, Err(StegoError::Profile)), "{mode:?}");
+    }
+    let bench = CodeBench::new(&cover, &plan(Mode::Standard, SiteRule::Grow1, 0.1, 0.0)).unwrap();
+    for (height, segment) in [(0, 1024), (17, 1024), (10, 0)] {
+        assert!(matches!(
+            bench.run(height, segment, 1),
+            Err(StegoError::Tuning)
+        ));
+    }
 }

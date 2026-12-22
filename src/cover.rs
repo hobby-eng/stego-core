@@ -19,7 +19,8 @@ use std::borrow::Cow;
 pub(crate) const MAX_BITS_PER_SITE: f64 = 0.5;
 /// Record bits per site that may move that the room of a photo promises. On a 12-megapixel phone
 /// photo under `frozen1` the trellis, with the record split in half between its two layers, placed
-/// 0.31 bits per such site and failed from 0.35; a quarter keeps a margin.
+/// 0.31 bits per such site and failed from 0.35 with segments of 128 bits; a quarter keeps a
+/// margin.
 pub(crate) const ROOM_BITS_PER_SITE: f64 = 0.25;
 
 /// Most record bits `sites` sites carry at [`MAX_BITS_PER_SITE`].

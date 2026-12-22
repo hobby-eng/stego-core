@@ -2693,7 +2693,7 @@ Constraint height of the trellis.
 ### `stego_core::algorithm::stc::SEGMENT_BITS` (constant)
 
 ```rust
-pub const SEGMENT_BITS: usize = 128
+pub const SEGMENT_BITS: usize = 1024
 ```
 
 Message bits per trellis segment in the current product format.
@@ -3025,6 +3025,108 @@ a seeded stream, so that every file can be made again. Whoever turns it on can o
 record from its seed (CORE-55); the program that hides secrets builds the library without it,
 and the checks build it both ways.
 
+### `stego_core::research::CodeBench` (struct)
+
+```rust
+pub struct CodeBench
+```
+
+One record as the program wrote it, ready to be coded again by other codes.
+
+#### `CodeBench::new`
+
+```rust
+pub fn new(cover: &Cover, plan: &Plan) -> Result<Self, StegoError>
+```
+
+Writes the one record of `plan` into `cover` as the program does and keeps its sites,
+prices and message. Only a lone record of the standard or the decoy mode: another mode or a
+share above 0 fails with `StegoError::Profile`; otherwise fails as
+`write` does.
+
+#### `CodeBench::bits`
+
+```rust
+pub const fn bits(&self) -> usize
+```
+
+The record's bits.
+
+#### `CodeBench::nonzero_ac`
+
+```rust
+pub const fn nonzero_ac(&self) -> usize
+```
+
+Non-zero AC coefficients of the photo's full blocks.
+
+#### `CodeBench::sites`
+
+```rust
+pub fn sites(&self) -> usize
+```
+
+Sites in the record's lane.
+
+#### `CodeBench::lambda`
+
+```rust
+pub const fn lambda(&self) -> f64
+```
+
+The optimal simulator's multiplier for this many bits at these prices, in 1 per price: a
+distortion `d` more buys it `d · λ / ln 2` bits more, to first order.
+
+#### `CodeBench::expected`
+
+```rust
+pub const fn expected(&self) -> (f64, f64)
+```
+
+The changes and the distortion the optimal simulator expects; its distortion is the bound of
+every code, which may still make fewer changes at a higher price.
+
+#### `CodeBench::run`
+
+```rust
+pub fn run(
+    &self,
+    height: usize,
+    segment: usize,
+    workers: usize,
+) -> Result<CodeTrial, StegoError>
+```
+
+Codes the message again with a trellis of `height` (1 to 16) and segments of `segment` bits
+(`WHOLE_LAYER` for none), on up to `workers` threads. Fails with `StegoError::Tuning`
+for a height or segment out of range, and as writing does where the code finds no way.
+
+### `stego_core::research::CodeTrial` (struct)
+
+```rust
+pub struct CodeTrial
+```
+
+What one code did with the record.
+
+Fields:
+
+- `pub changes: usize`: Coefficients it changed.
+- `pub distortion: f64`: Sum of the prices the coder saw over its changes, tuning included.
+- `pub read_back: bool`: Whether the message reads back under the same code.
+- `pub as_written: bool`: Whether it changed exactly what the written file changed, as the product's code must: the
+  same values, or in the decoy mode, whose directions are coins, the same sites.
+
+Implements: `Clone`, `Copy`, `Debug`.
+
+### `stego_core::research::WHOLE_LAYER` (constant)
+
+```rust
+pub const WHOLE_LAYER: usize = usize::MAX
+```
+
+The segment length that makes each layer one trellis, never cut.
+
 ### `stego_core::research::BOUNDS` (constant)
 
 ```rust
@@ -3217,6 +3319,17 @@ stego-lab selection COVER PROFILE RATE OUT_BETA
     the full blocks (block by block, row by row, 64 in natural order in each), and prints
     profile, rate, expected_changes and coefficients.
 
+stego-lab code COVER PROFILE RATE SEED HEIGHT/SEGMENT…
+    Writes the lone record of a standard or decoy profile in memory, codes its message again on
+    the same sites at the same prices with each trellis code named (a height from 1 to 16; a
+    segment in message bits, or whole for one trellis per layer), saves nothing, and prints one
+    JSON line: profile, rate, seed, nonzero_ac, bits, sites, lambda, the optimal simulator's
+    expected_changes and expected_distortion at the coder's prices, and in codes for each code
+    its height, segment, changes, distortion, read_back, as_written (true when it changed what
+    the written file changed, as the product's 10/1024 must) and seconds on one thread, or its
+    error. Exits with 4 when a message does not read back or 10/1024 does not come out as
+    written.
+
 stego-lab admit FILE…
     Prints one JSON line per file: file, then unreadable with the reason, or refused with the
     error's name, or extra_images, after_image, file_bytes, writable (yes; Layout when only a
@@ -3234,6 +3347,6 @@ for one. In the decoy and nested modes a SHARE of 0 writes the decoy alone, with
 framing it has beside a secret. SEED makes every key and coin again. Files are little-endian.
 
 Exit codes: 0 done; 1 a file cannot be read or written; 2 a wrong command line; 3 stego-core
-refused the job or its cost tuning, after printing {"error":…}; 4 read's messages did not read
-back. stego-lab --version prints the version.
+refused the job or its cost tuning, after printing {"error":…}; 4 read's or code's check
+failed. stego-lab --version prints the version.
 ```

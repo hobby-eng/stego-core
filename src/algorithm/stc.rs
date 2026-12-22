@@ -9,7 +9,30 @@ use crate::progress::{Meter, Stopped};
 /// Constraint height of the trellis.
 pub const HEIGHT: usize = 10;
 /// Message bits per trellis segment in the current product format.
-pub const SEGMENT_BITS: usize = 128;
+pub const SEGMENT_BITS: usize = 1024;
+
+/// The two numbers of a trellis code that a writer and its reader must share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Code {
+    /// Constraint height of the trellis, from 1 to 16.
+    pub height: usize,
+    /// Message bits per trellis segment, at least 1.
+    pub segment: usize,
+}
+
+impl Code {
+    /// The product's code, the only one its reader knows.
+    pub(crate) const PRODUCT: Self = Self::of_segment(SEGMENT_BITS);
+
+    /// The product's height with segments of `segment` bits.
+    const fn of_segment(segment: usize) -> Self {
+        Self {
+            height: HEIGHT,
+            segment,
+        }
+    }
+}
+
 /// Relative sizes of the first layer tried in turn when a layer cannot be embedded.
 const SPLITS: [f64; 7] = [1.0, 1.02, 0.98, 1.05, 0.95, 1.1, 0.9];
 
@@ -619,7 +642,7 @@ pub fn ternary_embed(
             costs,
             lambda,
             message,
-            (first, seed, segment),
+            (first, seed, Code::of_segment(segment)),
             (1, &Meter::idle()),
         ) {
             Ok(result) => return Ok(result),
@@ -658,7 +681,7 @@ pub fn ternary_embed_split_with(
         cover,
         costs,
         message,
-        (seed, segment, first),
+        (seed, Code::of_segment(segment), first),
         (workers, &Meter::idle()),
     )
 }
@@ -669,10 +692,10 @@ pub(crate) fn ternary_embed_split_by(
     cover: &[i32],
     costs: &Costs,
     message: &[u8],
-    (seed, segment, first): (u64, usize, usize),
+    (seed, code, first): (u64, Code, usize),
     (workers, meter): (usize, &Meter<'_>),
 ) -> Result<Ternary, StcError> {
-    if costs.len() != cover.len() || segment == 0 || first > message.len() || invalid(costs) {
+    if costs.len() != cover.len() || code.segment == 0 || first > message.len() || invalid(costs) {
         return Err(StcError::Input);
     }
     let bits = message.len() as f64;
@@ -682,7 +705,7 @@ pub(crate) fn ternary_embed_split_by(
         costs,
         lambda,
         message,
-        (first, seed, segment),
+        (first, seed, code),
         (workers, meter),
     )
 }
@@ -694,7 +717,7 @@ fn layered(
     costs: &Costs,
     lambda: f64,
     message: &[u8],
-    (first, seed, segment): (usize, u64, usize),
+    (first, seed, Code { height, segment }): (usize, u64, Code),
     (workers, meter): (usize, &Meter<'_>),
 ) -> Result<Ternary, StcError> {
     let n = cover.len();
@@ -703,8 +726,8 @@ fn layered(
         &seconds,
         &|i| second_cost(cover[i], costs.get(i), lambda),
         &message[..first],
-        &|i| column(seed ^ 2, HEIGHT, i),
-        (HEIGHT, segment, workers),
+        &|i| column(seed ^ 2, height, i),
+        (height, segment, workers),
         meter,
     )?;
     // Where the second bit flipped, the value is x + toward and its LSB is fixed.
@@ -723,8 +746,8 @@ fn layered(
             }
         },
         &message[first..],
-        &|i| column(seed ^ 1, HEIGHT, i),
-        (HEIGHT, segment, workers),
+        &|i| column(seed ^ 1, height, i),
+        (height, segment, workers),
         meter,
     )?;
     let stego: Vec<i32> = (0..n)
@@ -1143,6 +1166,7 @@ mod tests {
         for (n, m, segment) in [
             (1_000, 300, 128),
             (2_345, 300, 128),
+            (6_001, 2_500, SEGMENT_BITS),
             (777, 700, 128),
             (5_000, 300, usize::MAX),
             (300, 300, 7),
@@ -1383,6 +1407,7 @@ mod tests {
             (1, 10, 128),
             (97, 10, 128),
             (5000, 10, 128),
+            (5000, 10, SEGMENT_BITS),
             (4096, 7, 5),
             (777, 16, 3),
         ] {

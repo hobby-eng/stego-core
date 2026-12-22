@@ -22,6 +22,7 @@ This document explains each step from a photo and a password to a written file, 
 - [The separate mode](#the-separate-mode)
 - [Measurements](#measurements)
   - [The stego-lab tool](#the-stego-lab-tool)
+  - [What the trellis code costs](#what-the-trellis-code-costs)
 - [Several photos](#several-photos)
 - [Room](#room)
 - [Protection](#protection)
@@ -174,7 +175,7 @@ The model matters only to the writer; the reader never needs it, so the default 
 
 ## The coders
 
-**Syndrome-trellis codes** (STC; Filler, Judas, Fridrich 2011) embed m message bits into n ≫ m sites so that a fixed sparse matrix H gives `H · x = m` for the sites' values x, and the Viterbi algorithm finds the cheapest changes that make it hold. Here H has height 10 and the message is cut into 128-bit segments. The reader only multiplies H by what it reads; it needs no cost.
+**Syndrome-trellis codes** (STC; Filler, Judas, Fridrich 2011) embed m message bits into n ≫ m sites so that a fixed sparse matrix H gives `H · x = m` for the sites' values x, and the Viterbi algorithm finds the cheapest changes that make it hold. Here H has height 10 and the message is cut into 1,024-bit segments. The reader only multiplies H by what it reads; it needs no cost. The height and the segment are part of the record format; why these two is measured under [What the trellis code costs](#what-the-trellis-code-costs).
 
 - **Ternary STC** (standard mode): ±1 changes carry log2 3 bits of choice per site. Half of the record goes into the second bit of each value, half into the parity.
 - **Binary STC** (decoy mode): the parity of each site carries the decoy. A change of parity may go up or down; that free choice is used next.
@@ -197,7 +198,7 @@ What the code comments leave out, for whoever maintains the cost models and code
 
 ### Memory
 
-A job holds the photo's file and coefficients, 2 bytes each, from start to end, and about two more file sizes that the re-encoding at admission leaves with the allocator. Writing peaks at the end of the trellis, at about 30 bytes per site of the rule; a tuning that prices the two moves apart takes about 38, balancing rounds about 51, J-MiPOD and J-CRFW about 40 while they price, and the separate mode's second record adds 3 bytes per luminance coefficient. Each trellis thread besides the first adds about 1 MiB, and together the segments they hold at once up to 2 bytes per site. The check then decodes the new file and reads it back. A reader holds about 6 bytes per site of the largest rule it tries, after the password stretch's 128 MiB. It tries the rules in order, so a password that opens nothing goes through all of them, the largest with every AC position. So does the check in the decoy and separate modes, where a password's record lies past the first layer, and under a rule that moves zeros; under `grow1` or `keep2` it reads through the rules that keep zeros.
+A job holds the photo's file and coefficients, 2 bytes each, from start to end, and about two more file sizes that the re-encoding at admission leaves with the allocator. Writing peaks at the end of the trellis, at about 30 bytes per site of the rule, and up to 2 more for the segments in flight, reached when they are the whole layer: the only segment of a short record, or as many threads as segments; a tuning that prices the two moves apart takes about 38, balancing rounds about 51, J-MiPOD and J-CRFW about 40 while they price, and the separate mode's second record adds 3 bytes per luminance coefficient. Each trellis thread besides the first adds about 1 MiB. The check then decodes the new file and reads it back. A reader holds about 6 bytes per site of the largest rule it tries, after the password stretch's 128 MiB. It tries the rules in order, so a password that opens nothing goes through all of them, the largest with every AC position. So does the check in the decoy and separate modes, where a password's record lies past the first layer, and under a rule that moves zeros; under `grow1` or `keep2` it reads through the rules that keep zeros.
 
 `Capacity::memory_bytes` adds these up for its settings, with 16 MiB for the job's small lists and a twentieth more, since allocators keep different amounts. `Capacity::photo_bytes` is the part that stays through a set's whole job, the photo's file and coefficients and those of its new file, since the check decodes a whole set at once: a set needs about the sum of its photos' `photo_bytes` and the largest rest of one photo's job. `memory_estimate` gives from the header alone the most any settings take on one thread: every AC position a site, balancing rounds, the separate mode. The WebAssembly build cannot recover from a failed allocation, so it refuses with `Memory` to open a photo whose `memory_estimate` passes 3 GiB, about 50 megapixels, and to start a job on a set that would pass it. The figures come from native runs; a browser's allocator is not measured.
 
@@ -208,9 +209,9 @@ Peaks of `hide` and `reveal` as a program calls them, on Samsung phone photos wi
 | 9 megapixels   | 1.1 MB | 0.21 GB, 9 s    | 0.17 GB, 9 s   | 0.23 GB        |
 | 12 megapixels  | 3.1 MB | 0.23 GB, 24 s   | 0.18 GB, 13 s  | 0.26 GB        |
 | 37 megapixels  | 2.8 MB | 0.38 GB, 25 s   | 0.35 GB, 46 s  | 0.41 GB        |
-| 150 megapixels | 22 MB  | 1.38 GB, 211 s  | 1.31 GB, 291 s | 1.50 GB        |
+| 150 megapixels | 22 MB  | 1.38 GB, 211 s  | 1.31 GB, 291 s | 1.56 GB        |
 
-Other settings, writing with the check: under `full`, a rule over every AC position, 0.31 GB and 57 s at 9 megapixels and 1.19 GB and 234 s at 37, and with four balancing rounds 0.52 GB at 9 and 0.66 GB and 88 s at 12; the decoy mode, whose check reads every rule, 0.46 GB and 68 s at 37 megapixels and 1.79 GB and 457 s at 150; the separate mode 0.48 GB and 62 s at 37. Over the 23 writing runs measured, in every mode, `memory_bytes` lies 5 to 15 % above the peak; reading takes less than it says.
+Other settings, writing with the check: under `full`, a rule over every AC position, 0.31 GB and 57 s at 9 megapixels and 1.19 GB and 234 s at 37, and with four balancing rounds 0.52 GB at 9 and 0.66 GB and 88 s at 12; the decoy mode, whose check reads every rule, 0.46 GB and 68 s at 37 megapixels and 1.79 GB and 457 s at 150; the separate mode 0.48 GB and 62 s at 37. Over the 23 writing runs measured, in every mode, `memory_bytes` lay 5 to 15 % above the peak; counting the segments in flight on one thread too, as a short record needs since they are 1,024 bits long, has since added up to 6 %. Reading takes less than it says.
 
 ### Progress and stopping
 
@@ -267,7 +268,7 @@ Neither number is stored; the reader enters them. Level 0 opens on phones and in
 
 **Reading.** Nothing in a photo names the layer, rule or size. The reader tries each combination; only the right one passes the tag. A photo without a record gives the same answer as a wrong password.
 
-**Format generations.** Every key label and every associated data begins with `stego-core 1`; the number is the generation of the format. A change that readers of this generation could not follow takes the next number, so its records never open under these keys and nothing has to be guessed from a byte of the body; a reader tries each generation it supports. Inside a generation, a record that opens but holds a part or a message this version does not know is reported as a form this version does not read. Drafts before the first release change without a new number and are not kept readable; for the rework of the file handling ([DEVIATIONS.md](DEVIATIONS.md#the-pipeline)), whose record format does not change, files written by 3dea566 are the reference that must keep reading.
+**Format generations.** Every key label and every associated data begins with `stego-core 1`; the number is the generation of the format. A change that readers of this generation could not follow takes the next number, so its records never open under these keys and nothing has to be guessed from a byte of the body; a reader tries each generation it supports. Inside a generation, a record that opens but holds a part or a message this version does not know is reported as a form this version does not read. Drafts before the first release change without a new number and are not kept readable; the last such change made the trellis segments 1,024 bits instead of 128, so a photo written before it answers as one without a record, except that in the decoy mode, whose hidden record uses no trellis, the secret still opens and the decoy in front of it does not. For the rework of the file handling ([DEVIATIONS.md](DEVIATIONS.md#the-pipeline)), which leaves the record format alone, the reference that must keep reading is files written by 3dea566 built with the segments of today and their frozen answer in its self-test.
 
 ## The decoy mode
 
@@ -303,6 +304,35 @@ For a planned rate of X bits per non-zero AC coefficient, the decoy, or the only
 
 In the decoy mode, with the same SEED, a decoy alone and the same decoy with a secret behind it then change the same luminance coefficients and differ only in the directions of the free changes: the pair a measurement compares to check that the secret leaves no trace of its own. Where the length is kept, the chroma coefficients moved for it may differ between the two, since the moves follow the new coded length and the writer's stream. In the nested mode the decoy's padding holds the secret in one file and random bytes in the other, so the two change different coefficients, as the program's do.
 
+### What the trellis code costs
+
+A trellis code costs more distortion than the optimal simulator, the bound that codes come near and do not pass. `stego-lab code` measures how much: it takes a record as the program writes it and codes the same message again on the same sites at the same prices with other heights and segments, in memory only. The writer and the reader know 10/1,024 alone; coded again by it, the record must come out as the written one, which the tool reports and a test checks.
+
+Measured on 11 small originals of as many phone models (0.42 to 0.96 MB, one seed). The rate is the planned one in bits per non-zero coefficient; the size classes make the coded one up to a fifth higher. Distortion and changes are those above the simulator's, at the prices the coder saw. The last column turns the distortion into payload: the bits the simulator would carry more at that distortion, to first order (`d · λ / ln 2`, slightly too high), as a share of the record's.
+
+| Mode, rule, model            | Rate | Height / segment | Photos | Distortion | Changes | Payload lost |
+| ---------------------------- | ---- | ---------------- | ------ | ---------- | ------- | ------------ |
+| standard, frozen1, J-UNIWARD | 0.02 | 10 / 128         | 11     | +18.5 %    | +19.3 % | 14.3 %       |
+|                              |      | 10 / 1,024       | 11     | +15.7 %    | +17.1 % | 12.1 %       |
+|                              |      | 10 / whole layer | 11     | +15.3 %    | +16.9 % | 11.8 %       |
+| standard, frozen1, J-UNIWARD | 0.05 | 10 / 128         | 11     | +18.4 %    | +17.8 % | 13.4 %       |
+|                              |      | 10 / 1,024       | 11     | +14.9 %    | +15.3 % | 10.9 %       |
+|                              |      | 10 / whole layer | 11     | +14.4 %    | +14.9 % | 10.5 %       |
+|                              |      | 12 / 128         | 4      | +15.6 %    | +14.3 % | 11.3 %       |
+|                              |      | 12 / 1,024       | 4      | +11.7 %    | +11.7 % | 8.5 %        |
+|                              |      | 13 / 1,024       | 4      | +10.4 %    | +10.5 % | 7.6 %        |
+| standard, frozen1, J-UNIWARD | 0.1  | 10 / 128         | 9      | +18.2 %    | +16.0 % | 12.5 %       |
+|                              |      | 10 / 1,024       | 11     | +14.3 %    | +13.7 % | 9.8 %        |
+|                              |      | 10 / whole layer | 11     | +13.7 %    | +13.2 % | 9.4 %        |
+| standard, frozen1, J-MiPOD   | 0.05 | 10 / 128         | 6      | +18.4 %    | +19.4 % | 14.4 %       |
+|                              |      | 10 / 1,024       | 6      | +15.5 %    | +16.9 % | 12.1 %       |
+|                              |      | 10 / whole layer | 6      | +15.1 %    | +16.5 % | 11.8 %       |
+| decoy, grow1, J-UNIWARD      | 0.05 | 10 / 128         | 6      | +17.7 %    | +16.4 % | 12.5 %       |
+|                              |      | 10 / 1,024       | 6      | +14.1 %    | +14.2 % | 10.0 %       |
+|                              |      | 10 / whole layer | 6      | +13.6 %    | +13.8 % | 9.6 %        |
+
+The format cut its message into 128 bits until this measurement. Segments of 1,024 bits lose less on every photo, 3.3 points of distortion on average and 2.2 at least, in the same time on one thread, so the format took them. One trellis per layer would gain another 0.5 points on average, but its layers could not be split over threads. With 1,024-bit segments, height 12 takes about 3.6 times as long as height 10 and height 13 about eight times. At 0.1 the 10/128 trellis could not place the record in two of the photos, and longer segments could; over the other nine alone the two longer codes average within a tenth of a point of these figures. No detector was run: less distortion at the model's prices is not by itself proof of less detectable.
+
 ## Several photos
 
 ### All photos needed
@@ -332,7 +362,7 @@ Every photo carries one piece, one key share and the set's identifier, inside it
 
 ## Room
 
-The recommended room is the largest message at the planned rate α (`Settings::rate`), 0.05 bits per non-zero AC coefficient unless the host chooses another from 0.001 to 1, a provisional rate until the detectability measurements set it; the maximum is 0.25 bits per site that the record may change, a margin below where the trellis stops placing records (0.31 to 0.35 on a 12-megapixel phone photo under `frozen1`); writing refuses before any work only above 0.5, and between the two the trellis decides: a site that never changes under the rule, such as a one under `frozen1` or a closed zero, carries nothing. In the separate mode the movable sites of the secret's part are an expectation, since the part is keyed; writing counts the sites of each record before any model runs (under `ones10` it counts a bound, since which ones open depends on prices) and refuses at the writers' limit. `fit` answers, for the photos and messages chosen, how many bytes are left or missing at both limits, by the same rules writing uses.
+The recommended room is the largest message at the planned rate α (`Settings::rate`), 0.05 bits per non-zero AC coefficient unless the host chooses another from 0.001 to 1, a provisional rate until the detectability measurements set it; the maximum is 0.25 bits per site that the record may change, a margin below where the trellis stops placing records (0.31 to 0.35 on a 12-megapixel phone photo under `frozen1`, measured with segments of 128 bits); writing refuses before any work only above 0.5, and between the two the trellis decides: a site that never changes under the rule, such as a one under `frozen1` or a closed zero, carries nothing. In the separate mode the movable sites of the secret's part are an expectation, since the part is keyed; writing counts the sites of each record before any model runs (under `ones10` it counts a bound, since which ones open depends on prices) and refuses at the writers' limit. `fit` answers, for the photos and messages chosen, how many bytes are left or missing at both limits, by the same rules writing uses.
 
 ## Protection
 

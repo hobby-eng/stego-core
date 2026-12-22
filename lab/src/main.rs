@@ -1,6 +1,6 @@
 //! stego-lab writes and checks the files of the detectability measurements through stego-core
 //! itself, so that what is measured is what the program writes. Its commands (`write`, `read`,
-//! `selection`, `admit`) are described by `stego-lab help` (help.rs) and the crate's docs/API.md. No
+//! `selection`, `code`, `admit`) are described by `stego-lab help` (help.rs) and the crate's docs/API.md. No
 //! secret passes through it (synthetic messages, keys from seeds), so it isolates nothing; it reads
 //! and writes only the files named on its command line and opens no network connection.
 
@@ -10,7 +10,10 @@ mod json;
 use json::{Object, number, numbers, string};
 use std::process::ExitCode;
 use std::time::Instant;
-use stego_core::research::{Measurement, Plan, RecordStats, read_back, selection_channel, write};
+use stego_core::algorithm::stc::{HEIGHT, SEGMENT_BITS};
+use stego_core::research::{
+    CodeBench, Measurement, Plan, RecordStats, WHOLE_LAYER, read_back, selection_channel, write,
+};
 use stego_core::{Cover, Notice, Settings, StegoError};
 
 /// Why the tool stopped.
@@ -56,6 +59,7 @@ fn run(args: &[String]) -> Result<ExitCode, Failure> {
         Some("write") => command_write(&args[1..]),
         Some("read") => command_read(&args[1..]),
         Some("selection") => command_selection(&args[1..]),
+        Some("code") => command_code(&args[1..]),
         Some("admit") => command_admit(&args[1..]),
         Some("help" | "--help") => {
             print!("{}", help::text());
@@ -66,7 +70,7 @@ fn run(args: &[String]) -> Result<ExitCode, Failure> {
             Ok(ExitCode::SUCCESS)
         }
         _ => Err(Failure::Usage(
-            "usage: stego-lab write|read|selection|admit|help …".to_owned(),
+            "usage: stego-lab write|read|selection|code|admit|help …".to_owned(),
         )),
     }
 }
@@ -196,6 +200,88 @@ fn command_selection(args: &[String]) -> Result<ExitCode, Failure> {
             .finish()
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// One record coded again by each trellis code named, against the optimal simulator.
+fn command_code(args: &[String]) -> Result<ExitCode, Failure> {
+    let [cover, profile_text, rate, seed, codes @ ..] = args else {
+        return Err(Failure::Usage(help::usage("code")));
+    };
+    let codes = codes
+        .iter()
+        .map(|text| trellis_code(text))
+        .collect::<Result<Vec<_>, _>>()?;
+    if codes.is_empty() {
+        return Err(Failure::Usage(help::usage("code")));
+    }
+    let plan = plan(profile_text, rate, "0", seed)?;
+    let cover = read_cover(cover)?;
+    let bench = CodeBench::new(&cover, &plan)?;
+    // A code whose message does not read back, or the product's code that did not write the file,
+    // is a fault of the measurement, which the exit code tells.
+    let mut faulty = false;
+    let trials: Vec<String> = codes
+        .iter()
+        .map(|&(height, segment)| {
+            let line = Object::default().int("height", height as i128).text(
+                "segment",
+                &if segment == WHOLE_LAYER {
+                    "whole".to_owned()
+                } else {
+                    segment.to_string()
+                },
+            );
+            let started = Instant::now();
+            match bench.run(height, segment, 1) {
+                Err(error) => line.text("error", &error.to_string()),
+                Ok(trial) => {
+                    let seconds = started.elapsed().as_secs_f64();
+                    let product = (height, segment) == (HEIGHT, SEGMENT_BITS);
+                    faulty |= !trial.read_back || (product && !trial.as_written);
+                    line.int("changes", trial.changes as i128)
+                        .num("distortion", trial.distortion)
+                        .raw("read_back", &trial.read_back.to_string())
+                        .raw("as_written", &trial.as_written.to_string())
+                        .num("seconds", seconds)
+                }
+            }
+            .finish()
+        })
+        .collect();
+    let (expected_changes, expected_distortion) = bench.expected();
+    println!(
+        "{}",
+        Object::default()
+            .text("profile", profile_text)
+            .num("rate", plan.rate)
+            .int("seed", plan.seed)
+            .int("nonzero_ac", bench.nonzero_ac() as i128)
+            .int("bits", bench.bits() as i128)
+            .int("sites", bench.sites() as i128)
+            .num("lambda", bench.lambda())
+            .num("expected_changes", expected_changes)
+            .num("expected_distortion", expected_distortion)
+            .raw("codes", &format!("[{}]", trials.join(",")))
+            .finish()
+    );
+    Ok(if faulty {
+        ExitCode::from(4)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// The height and segment of `HEIGHT/SEGMENT`.
+fn trellis_code(text: &str) -> Result<(usize, usize), Failure> {
+    let (height, segment) = text
+        .split_once('/')
+        .ok_or_else(|| Failure::Usage(format!("code {text:?} is not HEIGHT/SEGMENT")))?;
+    let segment = if segment == "whole" {
+        WHOLE_LAYER
+    } else {
+        number_arg("SEGMENT", segment)?
+    };
+    Ok((number_arg("HEIGHT", height)?, segment))
 }
 
 /// One line per file: taken or refused, and what it holds besides the main image.

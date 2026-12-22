@@ -165,7 +165,7 @@ impl Mode {
     pub const fn technical(self) -> &'static str {
         match self {
             Self::Standard => {
-                "Ternary syndrome-trellis code (h = 10, 128-bit segments) over the sites of the chosen rule, two layers: second bit then parity."
+                "Ternary syndrome-trellis code (h = 10, 1,024-bit segments) over the sites of the chosen rule, two layers: second bit then parity."
             }
             Self::Decoy => {
                 "Binary syndrome-trellis code over the non-zero AC coefficients carries the decoy; the ±1 direction of each two-way change carries the secret through a keyed wet-paper code on the second bit of |q|."

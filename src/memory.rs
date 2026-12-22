@@ -22,13 +22,14 @@ const COEFFICIENTS_PER_ZRL_BYTE: u64 = 256;
 const PHOTO_FILES: u64 = 3;
 /// The job's small lists and its threads' stacks.
 const BASE: u64 = 16 << 20;
-/// Each trellis thread besides the first: one segment's decisions and its stack.
+/// Each trellis thread besides the first: one block's decisions and its stack.
 const WORKER_BYTES: u64 = 1 << 20;
-/// Segments in flight on several threads hold their stored cost vectors at once: at most 2 bytes
-/// per site.
+/// The stored cost vectors of the segments in flight: at most 2 bytes per site, reached when they
+/// are the whole layer: the only segment of a short record, or as many threads as segments.
 const SEGMENTS_PER_SITE: u64 = 2;
 /// A writer's bytes per site at its peak, the end of the trellis: the site list, the lane's places
-/// and values, one price and the open moves, the trellis's own bytes and the new values.
+/// and values, one price and the open moves, the trellis's own bytes but the stored cost vectors,
+/// and the new values.
 const WRITE_PER_SITE: u64 = 30;
 /// A second price, when the tuning prices a site's two moves apart or balancing runs.
 const APART_PER_SITE: u64 = 8;
@@ -99,7 +100,7 @@ struct Work {
 
 /// The most any settings on one thread ask.
 const WORST: Work = Work {
-    per_site: WRITE_PER_SITE + APART_PER_SITE + BALANCE_PER_SITE,
+    per_site: WRITE_PER_SITE + SEGMENTS_PER_SITE + APART_PER_SITE + BALANCE_PER_SITE,
     second_record: true,
     through: Through::Every,
     more_workers: 0,
@@ -108,6 +109,7 @@ const WORST: Work = Work {
 fn work(settings: &Settings) -> Work {
     let (apart, rounds) = (settings.tuning.prices_apart(), settings.tuning.rounds() > 0);
     let writer = WRITE_PER_SITE
+        + SEGMENTS_PER_SITE
         + if apart || rounds { APART_PER_SITE } else { 0 }
         + if rounds { BALANCE_PER_SITE } else { 0 };
     let model = match settings.cost_model {
@@ -174,11 +176,7 @@ fn estimate(sizes: Sizes, sites: u64, nonzero_ac: u64, work: Work) -> Memory {
         Through::Every => sizes.positions,
     };
     let reading = stretch.max(READ_PER_SITE * tried);
-    let threads = if work.more_workers == 0 {
-        0
-    } else {
-        (work.more_workers.saturating_mul(WORKER_BYTES)).saturating_add(SEGMENTS_PER_SITE * sites)
-    };
+    let threads = work.more_workers.saturating_mul(WORKER_BYTES);
     Memory {
         // Saturated: a host may name any number of threads.
         total: slack(
@@ -309,8 +307,19 @@ mod tests {
             job(SIZES, 1_000, NONZERO_AC, &many).total,
         );
         // Eight more threads, with their slack, give or take the rounding.
-        let more = slack(8 * WORKER_BYTES + SEGMENTS_PER_SITE * 1_000);
+        let more = slack(8 * WORKER_BYTES);
         assert!((more..=more + 1).contains(&(threaded - base)));
+    }
+
+    #[test]
+    fn a_short_record_s_one_segment_counts_on_one_thread_too() {
+        // Where writing is the peak, each site more takes the writer's bytes and the stored cost
+        // vectors of a segment that may be the whole layer.
+        let settings = Settings::default();
+        let [fewer, more] =
+            [40_000_000, 50_000_000].map(|sites| job(SIZES, sites, NONZERO_AC, &settings).total);
+        let expected = slack((WRITE_PER_SITE + SEGMENTS_PER_SITE) * 10_000_000);
+        assert!((expected..=expected + 1).contains(&(more - fewer)));
     }
 
     #[test]

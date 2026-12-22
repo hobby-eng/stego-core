@@ -4,8 +4,8 @@
 use crate::StegoError;
 use crate::algorithm::model::{Costs, Permitted};
 use crate::algorithm::stc::{
-    HEIGHT, SEGMENT_BITS, STOP_CHECK, Ternary, binary_embed_by, column, column_prefix_by, lsb,
-    prefix_extract, second_bit, ternary_embed_split_by,
+    Code, HEIGHT, SEGMENT_BITS, STOP_CHECK, Ternary, binary_embed_by, column, column_prefix_by,
+    lsb, prefix_extract, second_bit, ternary_embed_split_by,
 };
 use crate::algorithm::wetpaper;
 use crate::progress::{Meter, Stopped};
@@ -109,7 +109,7 @@ pub(crate) fn write_ternary(
         &lane.values,
         costs,
         message,
-        (seed, SEGMENT_BITS, message.len() / 2),
+        (seed, Code::PRODUCT, message.len() / 2),
         (workers, meter),
     )
     .map_err(StegoError::from)

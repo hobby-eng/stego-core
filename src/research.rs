@@ -25,6 +25,10 @@ use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use sha2::{Digest as _, Sha256};
 
+mod code_loss;
+
+pub use code_loss::{CodeBench, CodeTrial, WHOLE_LAYER};
+
 /// The name of every synthetic file: one byte.
 const NAME: &str = "m";
 /// Bytes a part adds to its file's data: the part header, the content header and the name.

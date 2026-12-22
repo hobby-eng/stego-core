@@ -79,7 +79,7 @@ in the review:
 - A refusal found while opening a photo also stops reading it, although reading needs only the
   coefficients. A photo written by 3dea566 with an unknown Samsung record kept as found no longer
   opened in the working tree, where that record was refused (T3); the tree now keeps the record in
-  place, and the photo opens again.
+  place, and such a photo opens again.
 - A check placed after a step that fails is never made. A broken MPF index (X5) sends the photo to
   the fallback before the Samsung trailer (T3) and the XMP Motion Photo declaration (H7) are
   looked at; the fallback searches what follows the image for a video box and a large JPEG, but
@@ -133,11 +133,13 @@ in the review:
   limit, a stop). In the tree a suspect record (T3), the camera's own image authentication (H18)
   and an Apple table of a form not known (H12) stop writing only; a content credential (H13), a
   video and a second picture still refuse the photo when it is opened, and so stop reading too.
-- **Compatibility** (decided): 3dea566 is the reference version of this rework, since its record
-  format does not change. A fixed set of files it could write (MPF images, Apple tables, camera
+- **Compatibility** (decided): 3dea566 is the reference version of this rework, which leaves the
+  record format alone. The trellis segments have since grown from 128 to 1,024 bits, so the set is
+  written by 3dea566 built with today's `SEGMENT_BITS` and the answer its self-test then expects,
+  and nothing else changed. A fixed set of files it could write (MPF images, Apple tables, camera
   memory, data kept as found, Samsung records of unknown kind) must read back whole after every
-  change; combinations it already refused are tested by synthetic admission tests. In `extend`,
-  the old photos are read as sources of parts, and a new photo passes the current admission.
+  change; combinations it already refused are tested by synthetic admission tests. In `extend`, the
+  old photos are read as sources of parts, and a new photo passes the current admission.
 - **Reasons** (decided): `Signed` only for a recognised binding (rule 3). A detected credential or a
   pointer to a remote manifest is enough to refuse writing; the reason says that the photo carries
   a credential, not that its signature was checked, and the core recognises a pointer locally and
@@ -150,7 +152,7 @@ in the review:
   H3, a header `cautious` takes with a payload over its cap, H17 with H14 (a segment after the
   scan holding the file's length: `auto` keeps the length, `free` refuses) and H17 with H13 (a
   credential there: refused); and each of them, where 3dea566 could write it, in files written by
-  3dea566.
+  it as the compatibility set is.
 
 ## The settings and profiles
 

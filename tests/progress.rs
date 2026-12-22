@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use stego_core::{
     Addition, Content, CostModel, Cover, Mode, Monitor, Password, Place, Progress, Reading, Secret,
-    Settings, StegoError, Step, extend, extend_monitored, hide, hide_monitored,
+    Settings, StegoError, Step, extend, extend_monitored, hide, hide_monitored, parameters,
     reveal_behind_monitored, reveal_monitored,
 };
 
@@ -105,8 +105,19 @@ fn job(
     (one, two): (&Password, &Password),
     host: Option<&Host>,
 ) -> Result<Vec<Vec<u8>>, StegoError> {
+    hide_text("behind", cover, settings, (one, two), host)
+}
+
+/// [`job`] with `text` as its secret.
+fn hide_text(
+    text: &str,
+    cover: &Cover,
+    settings: &Settings,
+    (one, two): (&Password, &Password),
+    host: Option<&Host>,
+) -> Result<Vec<Vec<u8>>, StegoError> {
     let (secret_text, decoy_text) = (
-        Content::text("behind").unwrap(),
+        Content::text(text).unwrap(),
         Content::text(&"shopping list: milk, bread, eggs. ".repeat(20)).unwrap(),
     );
     let secret = Secret {
@@ -188,11 +199,15 @@ fn a_job_on_several_threads_writes_the_same_bytes_and_counts_in_order() {
         workers: 4,
         ..one_thread
     };
+    // Each thread solves whole trellis segments, so the message alone gives every layer, half of
+    // the record, a segment for each.
+    let text = "public test text ".repeat(64);
+    assert!(text.len() * 8 / 2 > (threads.workers - 1) * parameters().stc_segment_bits);
     let host = Host::new(usize::MAX);
-    let watched = job(&cover, &threads, (&one, &two), Some(&host)).unwrap();
+    let watched = hide_text(&text, &cover, &threads, (&one, &two), Some(&host)).unwrap();
     assert_eq!(
         watched,
-        job(&cover, &one_thread, (&one, &two), None).unwrap()
+        hide_text(&text, &cover, &one_thread, (&one, &two), None).unwrap()
     );
     counts_grow_to_their_whole(&host.reports(), Step::Code);
 }

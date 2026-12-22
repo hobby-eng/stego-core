@@ -13,7 +13,7 @@ pub struct Command {
 }
 
 /// Every command, in the order `help` shows them.
-pub const COMMANDS: [Command; 4] = [
+pub const COMMANDS: [Command; 5] = [
     Command {
         name: "write",
         arguments: "COVER PROFILE RATE SHARE SEED OUT_JPEG OUT_CHANGES OUT_PMAP",
@@ -45,6 +45,18 @@ coefficient of the full blocks (block by block, row by row, 64 in natural order 
 prints profile, rate, expected_changes and coefficients.",
     },
     Command {
+        name: "code",
+        arguments: "COVER PROFILE RATE SEED HEIGHT/SEGMENT…",
+        text: "Writes the lone record of a standard or decoy profile in memory, codes its message \
+again on the same sites at the same prices with each trellis code named (a height from 1 to 16; a \
+segment in message bits, or whole for one trellis per layer), saves nothing, and prints one JSON \
+line: profile, rate, seed, nonzero_ac, bits, sites, lambda, the optimal simulator's \
+expected_changes and expected_distortion at the coder's prices, and in codes for each code its \
+height, segment, changes, distortion, read_back, as_written (true when it changed what the \
+written file changed, as the product's 10/1024 must) and seconds on one thread, or its error. \
+Exits with 4 when a message does not read back or 10/1024 does not come out as written.",
+    },
+    Command {
         name: "admit",
         arguments: "FILE…",
         text: "Prints one JSON line per file: file, then unreadable with the reason, or refused \
@@ -67,8 +79,8 @@ keys and framing it has beside a secret. SEED makes every key and coin again. Fi
 little-endian.
 
 Exit codes: 0 done; 1 a file cannot be read or written; 2 a wrong command line; 3 stego-core \
-refused the job or its cost tuning, after printing {\"error\":…}; 4 read's messages did not read \
-back. stego-lab --version prints the version.";
+refused the job or its cost tuning, after printing {\"error\":…}; 4 read's or code's check \
+failed. stego-lab --version prints the version.";
 
 /// The usage line of `name`.
 pub fn usage(name: &str) -> String {

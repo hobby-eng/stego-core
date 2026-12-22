@@ -644,13 +644,22 @@ pub(crate) mod tests {
             workers: 2,
             ..settings
         };
+        let long = long_text();
+        let long = crate::Secret {
+            content: &long,
+            password: &password,
+        };
+        let plain = light(|| hide(&covers, &settings, long, None, &mut Counter(1))).unwrap();
+        for file in &plain.report().files {
+            assert!(work_for_two(file.secret.record_bits));
+        }
         let helped = strict(|| {
             simulate(None, || {
-                hide(&covers, &two_threads, given, None, &mut Counter(1))
+                hide(&covers, &two_threads, long, None, &mut Counter(1))
             })
             .0
         });
-        assert_eq!(helped.unwrap().files(), ordinary.files());
+        assert_eq!(helped.unwrap().files(), plain.files());
         let files = swept((5, false), || {
             hide(&covers, &settings, given, None, &mut Counter(1))
                 .map(|written| written.files().to_vec())
@@ -877,6 +886,19 @@ pub(crate) mod tests {
         Cover::new(bytes).unwrap()
     }
 
+    /// A public text long enough to give a second thread work in every photo of a set of two.
+    #[cfg(all(any(unix, windows), feature = "jpeg"))]
+    fn long_text() -> Content {
+        Content::text(&"abandon ability able ".repeat(20)).unwrap()
+    }
+
+    /// Whether each layer of a record of `bits` bits, half of them, is more than one trellis
+    /// segment: a thread solves whole segments.
+    #[cfg(all(any(unix, windows), feature = "jpeg"))]
+    const fn work_for_two(bits: usize) -> bool {
+        bits / 2 > crate::algorithm::stc::SEGMENT_BITS
+    }
+
     /// Where the system protects the pages, a strict job takes them as they are.
     #[cfg(target_os = "linux")]
     #[test]
@@ -932,7 +954,7 @@ pub(crate) mod tests {
         use crate::{hide, reveal};
         let cover = noisy(9, 256);
         let password = Password::new("a public test password").unwrap();
-        let message = Content::text("abandon ability able").unwrap();
+        let message = long_text();
         let given = crate::Secret {
             content: &message,
             password: &password,
@@ -943,6 +965,7 @@ pub(crate) mod tests {
         };
         let write = || hide(&[&cover], &settings, given, None, &mut Counter(1));
         let ordinary = light(write).unwrap();
+        assert!(work_for_two(ordinary.report().files[0].secret.record_bits));
         let written = strict(|| light(write)).unwrap();
         assert_eq!(written.files(), ordinary.files());
         let back = Cover::new(written.files()[0].clone()).unwrap();

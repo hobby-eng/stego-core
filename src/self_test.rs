@@ -84,7 +84,7 @@ pub fn startup_self_test() -> SelfTest {
             trellis,
         ),
         (
-            "Syndrome-trellis code: a fixed vector reads as this format always read it",
+            "Syndrome-trellis code: a fixed vector reads as this format reads it",
             trellis_frozen,
         ),
     ];
@@ -337,12 +337,16 @@ fn threshold() -> bool {
     )
 }
 
+/// A message longer than one trellis segment, so that both checks cross a cut.
+const TRELLIS_BITS: usize = 1100;
+const _: () = assert!(TRELLIS_BITS > SEGMENT_BITS);
+
 fn trellis() -> bool {
     let n = 3000;
     let mut random = Fixed(5);
     let mut cover = vec![0_u8; n];
     let mut costs = vec![0_u8; n];
-    let mut message = vec![0_u8; 300];
+    let mut message = vec![0_u8; TRELLIS_BITS];
     if random.fill(&mut cover).is_err()
         || random.fill(&mut costs).is_err()
         || random.fill(&mut message).is_err()
@@ -368,15 +372,16 @@ fn trellis() -> bool {
 
 /// What the readers make of a fixed vector, frozen at this format: a change to the matrix
 /// columns or the segment layout would make photos written before unreadable, and a round trip
-/// alone would not see it. No outside source exists for this answer; it is this format's own.
+/// alone would not see it. No outside source exists for this answer; it is this format's own,
+/// worked out apart from this code by a direct multiplication with the matrix.
 fn trellis_frozen() -> bool {
     let reading = trellis_reading();
     reading.is_some_and(|digest| {
-        digest.as_slice() == hex("78cb8e44b0f16f4c65dd54435b9a820567fda2725ff1c5453b977583d61aeb53")
+        digest.as_slice() == hex("03b501a6aeff43aee995669e3ecf55d8b975cc5293f32ef904e100d0b32acbf2")
     })
 }
 
-/// SHA-256 of the 256 bits both readers take from 4096 fixed bits with column seed 77, or
+/// SHA-256 of the [`TRELLIS_BITS`] bits both readers take from 4096 fixed bits with column seed 77, or
 /// `None` when the two readers disagree.
 fn trellis_reading() -> Option<[u8; 32]> {
     let n = 4096;
@@ -384,10 +389,10 @@ fn trellis_reading() -> Option<[u8; 32]> {
     Fixed(11).fill(&mut stego).ok()?;
     let stego: Vec<u8> = stego.iter().map(|b| b & 1).collect();
     let cols = columns(n, HEIGHT, 77);
-    let read = binary_extract(&stego, 256, &cols, HEIGHT, SEGMENT_BITS);
+    let read = binary_extract(&stego, TRELLIS_BITS, &cols, HEIGHT, SEGMENT_BITS);
     let prefix = prefix_extract(
         &column_prefix(&stego, &cols, HEIGHT),
-        256,
+        TRELLIS_BITS,
         HEIGHT,
         SEGMENT_BITS,
     );

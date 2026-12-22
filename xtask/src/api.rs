@@ -123,7 +123,9 @@ impl Context<'_> {
         let name = using["name"].as_str().unwrap_or("?");
         let source = using["source"].as_str().unwrap_or("");
         let from = source.split("::").next().unwrap_or(source).to_owned();
-        if *group != from {
+        // Only at the crate's root: inside a module such a heading would take the module's own items
+        // under it.
+        if !path.contains("::") && *group != from {
             group.clone_from(&from);
             self.out.push_str(&format!("\n## `{from}`\n"));
         }
