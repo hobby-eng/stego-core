@@ -304,8 +304,8 @@ whoever has it sees every change.
   two are J7, and one (a Meizu PRO 6s) lacks its last scan. A photo that lacks some bits is
   `JpegProfile`, since a change could not be coded. The length is not kept: the tables' sizes
   change with the scans, and chroma moves cannot steer them. Nearly all these files were saved
-  again by a program or a site; how well a record hides in them is not measured, the measurements
-  being on camera originals.
+  again by a program or a site, while the detectability measurements, still to be made, are planned
+  on camera originals: how well a record hides in these files needs a group of its own.
 - **J8.** A sequential scan's spectral selection is always 0..63, so decoders ignore the Se byte;
   libjpeg reads such a scan with a warning ("Invalid SOS parameters for sequential JPEG"). The
   scan is read as 0..63 and its header kept as written; Se = 0 is the one form taken, as the only

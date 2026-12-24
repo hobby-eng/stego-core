@@ -45,7 +45,7 @@ The Huffman tables cannot stay as they were. A progressive encoder makes each ta
 
 Photos written this way were compared with what jpegtran makes from their coefficients with the same scan script: 12 of 12 were the same in every scan and table.
 
-The length of a progressive photo cannot be kept, since the size of its tables changes with its scans. Under the default setting it takes a new length; where the length must be kept (`always`, a layout after the image that may not move) it is refused with `LengthNotKept`, and under `strict` with `TrailingData`, as every photo of several scans is. The detectability measurements were made on camera originals, which are sequential; for photos a program saved again as progressive nothing is measured yet.
+The length of a progressive photo cannot be kept, since the size of its tables changes with its scans. Under the default setting it takes a new length; where the length must be kept (`always`, a layout after the image that may not move) it is refused with `LengthNotKept`, and under `strict` with `TrailingData`, as every photo of several scans is. The detectability measurements are still to be made, and the photos collected for them are camera originals, which are sequential. Nearly every progressive photo was saved again by a program or a site, so what those measurements show will not hold for it by itself: photos saved again need a group of their own.
 
 ### Data after the image
 
