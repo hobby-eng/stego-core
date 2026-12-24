@@ -175,6 +175,60 @@ fn the_primary_length_of_an_xmp_container_follows_the_scan() {
     assert_eq!(strictly_written(&cover).len(), bytes.len());
 }
 
+/// An editor drops an HDR photo's gain map and leaves its length in XMP. It points at nothing, so
+/// a new length is free and XMP stays as it is; any byte after the image brings the doubt back.
+#[test]
+fn a_gain_map_that_only_xmp_still_describes_does_not_hold_the_length() {
+    let item = |rest: &str| {
+        format!("<rdf:li><Container:Item Item:Mime=\"image/jpeg\" Item:Semantic={rest}/></rdf:li>")
+    };
+    let packet = |padding: &str| {
+        let primary = item(&format!("\"Primary\"{padding}"));
+        let map = item("\"GainMap\" Item:Length=\"198062\"");
+        format!(
+            "http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+             xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+             xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" \
+             xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"><Container:Directory>\
+             <rdf:Seq>{primary}{map}</rdf:Seq></Container:Directory></rdf:Description></rdf:RDF>\
+             </x:xmpmeta>"
+        )
+    };
+    let progressive = include_bytes!("data/progressive.jpg").to_vec();
+    for main in [photo_bytes(320, 240, 43, 0), progressive] {
+        for padding in ["", " Item:Padding=\"24\""] {
+            let bytes = with_segment(&main, 0xE1, packet(padding).as_bytes());
+            let cover = Cover::new(bytes.clone()).unwrap();
+            assert_eq!(cover.writable(), Ok(()));
+            let notices = cover.notices(&Settings::default());
+            assert!(notices.contains(&Notice::NewLength));
+            assert!(!notices.contains(&Notice::KeptAsFound));
+            let new = written_with(bytes.clone(), 4);
+            let header = 2 + 4 + packet(padding).len();
+            assert_eq!(new[..header], bytes[..header], "XMP is kept");
+            let refused = |length| {
+                let settings = Settings {
+                    length,
+                    ..Settings::default()
+                };
+                let content = Content::text("refused").unwrap();
+                let key = password("container test password");
+                let secret = Secret {
+                    content: &content,
+                    password: &key,
+                };
+                hide(&[&cover], &settings, secret, None, &mut TestRandom(37)).unwrap_err()
+            };
+            assert_eq!(refused(Length::Strict), StegoError::TrailingData);
+            assert_eq!(refused(Length::Plain), StegoError::NotPlain);
+
+            let followed = [&bytes[..], b"unknown data"].concat();
+            let cover = Cover::new(followed).unwrap();
+            assert_eq!(cover.writable(), Err(StegoError::Layout));
+        }
+    }
+}
+
 /// The strict setting.
 fn strict() -> Settings {
     Settings {

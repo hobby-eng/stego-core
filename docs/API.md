@@ -405,7 +405,8 @@ Variants:
 - `TrailingData`: The photo holds data after its image, or a field, that the crate does not follow. Opening
   keeps such a photo as found (`crate::AfterImage::AsFound`); the strict setting
   (`crate::Length::Strict`) refuses to write into it with this error, and into a photo
-  with a stale table of restart places or of several scans, whose headers would move.
+  with a stale table of restart places, with XMP that describes gain maps the file lacks, or
+  of several scans, whose headers would move.
 - `Metadata`: A reference in the photo's metadata (an extra image's place or size, a preview's offset)
   contradicts the file, or could not be written again after a change. Opening keeps such a
   photo as found; writing returns this when a field it follows cannot be kept right.
@@ -1078,7 +1079,8 @@ Variants:
   and the end marker, whole bytes of padding after the last block),
   and keeps its length if one must, or is refused if it cannot. No field is rewritten but a
   true table of restart places. Refused: data or a field kept as found, a stale table of
-  restart places, a photo of several scans (`TrailingData`), a record after the image that
+  restart places, gain maps that XMP describes and the file lacks, a photo of several scans
+  (`TrailingData`), a record after the image that
   may check it (`SuspectRecord`). What the header holds without
   pointing at anything (an unknown maker note or segment) stays byte for byte and is taken.
   A promise about the layout, not about meaning: it does not show that no field binds the

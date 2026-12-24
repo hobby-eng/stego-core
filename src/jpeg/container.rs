@@ -183,6 +183,8 @@ pub(crate) struct Container {
     restarts: Option<RestartTable>,
     /// Whether data or a field this crate does not follow is kept as found.
     as_found: bool,
+    /// Whether XMP describes gain maps the file no longer has (DEVIATIONS.md H20).
+    map_gone: bool,
     /// Images besides the main one that the MPF index of a photo kept as found declares.
     found_images: usize,
     /// Whether some region or field must keep its place or size ([`fixed`]).
@@ -316,6 +318,7 @@ impl Container {
             tail,
             restarts: restart_table(bytes, plan, segments),
             as_found: true,
+            map_gone: false,
             found_images,
             fixed: fixed(bytes, plan, segments, false),
             after_scans: after_last_scan(segments),
@@ -409,6 +412,7 @@ impl Container {
                 return Err(StegoError::SecondPicture);
             }
         }
+        let map_gone = tail_free && ranges.len() == 1 && items.forget_maps();
         let end = items.end(&ranges, bytes.len())?;
         let camera = (camera.0.as_deref(), camera.1.as_deref());
         let rest = placement::last_sector_rest(bytes.len(), end);
@@ -454,11 +458,7 @@ impl Container {
                 return Err(StegoError::SecondPicture);
             }
         }
-        // Gaps between the later blocks move with them: only blank ones may.
-        let gaps_blank = ranges.get(1..).unwrap_or_default().windows(2).all(|pair| {
-            let gap = &bytes[pair[0].end..pair[1].start];
-            gap.is_empty() || placement::blank([gap, &[]], 1).is_some()
-        });
+        let gaps_blank = gaps_blank(bytes, &ranges);
         // OnePlus's buffer rest is its memory too, and moves with every new length. A suspect
         // record, which may check the image, stays at its place.
         let oneplus = tail == Tail::Trailer(Trailer::OnePlusBuffer);
@@ -485,6 +485,7 @@ impl Container {
             tail,
             restarts: restart_table(bytes, plan, segments),
             as_found: false,
+            map_gone,
             found_images: 0,
             fixed,
             after_scans: after_last_scan(segments),
@@ -520,6 +521,12 @@ impl Container {
         self.as_found
     }
 
+    /// Whether XMP describes gain maps the file no longer has: kept as it is, and refused by the
+    /// strict setting (DEVIATIONS.md H20).
+    pub(crate) const fn map_gone(&self) -> bool {
+        self.map_gone
+    }
+
     /// Whether the file holds nothing but its image and a basic header: no extra image, preview,
     /// XMP container item, aligned block, table of restart places or data after the image, and
     /// no field that stops a new length.
@@ -530,6 +537,7 @@ impl Container {
             && self.placement.is_none()
             && self.restarts.is_none()
             && !self.as_found
+            && !self.map_gone
             && self.tail == Tail::None
             && self.writable
             && !self.after_scans
@@ -680,6 +688,18 @@ impl PrimaryLength {
 }
 
 impl Items {
+    /// Forgets the gain maps of a file that has none left, and says whether XMP described any. An
+    /// editor that drops them can leave their lengths there; with nothing after the image they
+    /// point at nothing, and no new length of the image makes them any falser (DEVIATIONS.md H20).
+    fn forget_maps(&mut self) -> bool {
+        let described = !self.auxiliary.is_empty();
+        if described {
+            self.auxiliary.clear();
+            self.primary_padding = 0;
+        }
+        described
+    }
+
     /// One past the last image and its padding, checking each declared gain map against the
     /// images found.
     fn end(&self, ranges: &[Range<usize>], file_length: usize) -> Result<usize, StegoError> {
@@ -716,6 +736,15 @@ impl Items {
         }
         Ok(end)
     }
+}
+
+/// Whether the gaps between the blocks after the main image are blank: they move with the blocks,
+/// and only blank ones may.
+fn gaps_blank(bytes: &[u8], ranges: &[Range<usize>]) -> bool {
+    ranges.get(1..).unwrap_or_default().windows(2).all(|pair| {
+        let gap = &bytes[pair[0].end..pair[1].start];
+        gap.is_empty() || placement::blank([gap, &[]], 1).is_some()
+    })
 }
 
 /// The images' physical ranges, outermost first: MPF images may not overlap, and a preview
@@ -1053,6 +1082,7 @@ mod tests {
             tail: Tail::Trailer(Trailer::OnePlusBuffer),
             restarts: None,
             as_found: false,
+            map_gone: false,
             found_images: 0,
             fixed: true,
             after_scans: false,

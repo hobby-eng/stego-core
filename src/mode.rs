@@ -25,7 +25,8 @@ pub enum Length {
     /// and the end marker, whole bytes of padding after the last block),
     /// and keeps its length if one must, or is refused if it cannot. No field is rewritten but a
     /// true table of restart places. Refused: data or a field kept as found, a stale table of
-    /// restart places, a photo of several scans (`TrailingData`), a record after the image that
+    /// restart places, gain maps that XMP describes and the file lacks, a photo of several scans
+    /// (`TrailingData`), a record after the image that
     /// may check it (`SuspectRecord`). What the header holds without
     /// pointing at anything (an unknown maker note or segment) stays byte for byte and is taken.
     /// A promise about the layout, not about meaning: it does not show that no field binds the

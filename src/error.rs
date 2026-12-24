@@ -22,7 +22,8 @@ pub enum StegoError {
     /// The photo holds data after its image, or a field, that the crate does not follow. Opening
     /// keeps such a photo as found ([`crate::AfterImage::AsFound`]); the strict setting
     /// ([`crate::Length::Strict`]) refuses to write into it with this error, and into a photo
-    /// with a stale table of restart places or of several scans, whose headers would move.
+    /// with a stale table of restart places, with XMP that describes gain maps the file lacks, or
+    /// of several scans, whose headers would move.
     TrailingData,
     /// A reference in the photo's metadata (an extra image's place or size, a preview's offset)
     /// contradicts the file, or could not be written again after a change. Opening keeps such a
@@ -185,7 +186,7 @@ impl fmt::Display for StegoError {
                 "this kind of JPEG is not supported yet (only Huffman-coded JPEG with 8-bit samples)"
             }
             Self::TrailingData => {
-                "the photo carries data or a field the program does not follow, an outdated table of restart places or several scans, which the strict setting refuses; choose another photo or a less strict setting"
+                "the photo carries data or a field the program does not follow, an outdated table of restart places, a record of an HDR image that is gone or several scans, which the strict setting refuses; choose another photo or a less strict setting"
             }
             Self::Metadata => {
                 "the photo's metadata points at data that is not where it says, or has a form the program does not know; choose another photo"

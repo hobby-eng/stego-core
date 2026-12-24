@@ -328,17 +328,21 @@ impl Cover {
     /// [`Cover::writable`] under `settings`: a layout after the image that a new length cannot
     /// keep does not stop a record that keeps the length. The plainest setting takes only a plain
     /// file (`NotPlain`); the strict one refuses data kept as found, a stale table of restart
-    /// places and a photo of several scans, whose headers between the scans would move
-    /// (`TrailingData`), and a record that may check the image (`SuspectRecord`); a greyscale
-    /// or progressive photo cannot keep its length (`LengthNotKept`).
+    /// places, gain maps that XMP describes and the file lacks, and a photo of several scans, whose
+    /// headers between the scans would move (`TrailingData`), and a record that may check the image
+    /// (`SuspectRecord`); a greyscale or progressive photo cannot keep its length
+    /// (`LengthNotKept`).
     pub(crate) fn writable_with(&self, settings: &Settings) -> Result<(), StegoError> {
         if settings.length == crate::Length::Plain && !self.plain() {
             return Err(StegoError::NotPlain);
         }
         let new_only = !self.jpeg.keeps_length();
         let strict = settings.length == crate::Length::Strict;
-        let unfollowed =
-            strict && (self.as_found() || self.restarts_stale() || self.jpeg.several_scans());
+        let unfollowed = strict
+            && (self.as_found()
+                || self.restarts_stale()
+                || self.jpeg.map_gone()
+                || self.jpeg.several_scans());
         let suspect = strict && self.suspect_record();
         match self.writable() {
             Ok(()) | Err(StegoError::Layout) if suspect => Err(StegoError::SuspectRecord),
