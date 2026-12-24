@@ -1,4 +1,4 @@
-//! StegoCode's core: password-protected records hidden in baseline JPEG photos.
+//! StegoCode's core: password-protected records hidden in JPEG photos.
 //!
 //! The host admits photos with [`Cover::new`], hides with [`hide`] and reads with [`reveal`]. The
 //! library opens no file, network or clock, starts only the threads the host allows

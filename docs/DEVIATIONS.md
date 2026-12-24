@@ -257,8 +257,8 @@ whoever has it sees every change.
 | J3  | A restart marker after the last interval, whole or partial; intervals padded with zero bits | Samsung phones; DJI and Insta360 cameras (an interval of 65535)                                                                      | —     | ✓                              | ✓                                                                 | ✓                    | ✓                                                    | ✓                   | ✓        | redo    | tree                  |
 | J4  | Several sequential scans, one per component                                                 | rare                                                                                                                                 | —     | ✓ new                          | ✗ `TrailingData`                                                  | ✓ same, headers move | ✓ new                                                | ✓ new               | ✓        | redo    | tree                  |
 | J5  | Greyscale (one component)                                                                   | black-and-white exports                                                                                                              | —     | ✓ new                          | ✓ new unless a region must keep its place, else ✗ `LengthNotKept` | ✗ `LengthNotKept`    | ✓ new; ✗ `LengthNotKept` if it needs the length kept | ✓ new               | ✓        | offered | 3dea566; strict: tree |
-| J6  | Progressive                                                                                 | GIMP 47 % of its files, Photoshop 17 %, Kyocera WX04K                                                                                | —     | ✗ `JpegProfile`                | ✗ `JpegProfile`                                                   | ✗ `JpegProfile`      | ✗ `JpegProfile`                                      | ✗ `JpegProfile`     | ✗        | offered | 3dea566; plan         |
-| J7  | Arithmetic coding, lossless, hierarchical, 12-bit samples                                   | none met                                                                                                                             | —     | ✗ `JpegProfile`                | ✗ `JpegProfile`                                                   | ✗ `JpegProfile`      | ✗ `JpegProfile`                                      | ✗ `JpegProfile`     | ✗        | open    | 3dea566               |
+| J6  | Progressive, its Huffman tables the best ones for their scans or complete ones              | GIMP 47 % of its files, Photoshop 17 %, Kyocera WX04K                                                                                | —     | ✓ new                          | ✗ `TrailingData`                                                  | ✗ `LengthNotKept`    | ✓ new; ✗ `LengthNotKept` if it needs the length kept | ✓ new               | ✓        | redo    | tree                  |
+| J7  | Arithmetic coding, lossless, hierarchical, 12-bit samples                                   | arithmetic coding: a Sharp SH-M04 (2 files)                                                                                          | —     | ✗ `JpegProfile`                | ✗ `JpegProfile`                                                   | ✗ `JpegProfile`      | ✗ `JpegProfile`                                      | ✗ `JpegProfile`     | ✗        | open    | 3dea566               |
 | J8  | A baseline scan whose header says Se = 0 instead of 63                                      | photos edited in Samsung Gallery (11 of about 10,000, Galaxy S5 to S22+, Tab A8)                                                     | —     | ✓                              | ✓                                                                 | ✓                    | ✓                                                    | ✓                   | ✓        | redo    | tree                  |
 | J9  | A scan that does not code back to its own bytes                                             | some encoders and edited files                                                                                                       | —     | ✗ `NotReproducible`            | ✗ `NotReproducible`                                               | ✗ `NotReproducible`  | ✗ `NotReproducible`                                  | ✗ `NotReproducible` | ✗        | offered | 3dea566               |
 | J10 | Huffman tables made for the photo, lacking codes a site rule's moves need                   | Photoshop, Lightroom, GIMP (own tables in 92 to 94 %)                                                                                | —     | ✗ `HuffmanTable` for that rule | same                                                              | same                 | same                                                 | same                | same     | redo    | 3dea566               |
@@ -290,8 +290,22 @@ whoever has it sees every change.
   is reported as none, so `fit` and `inspect` agree with writing). With `strict` giving a file whose
   regions need no place kept a new length (J1), such a greyscale file is taken there too. A new JPEG
   takes it with a new length.
-- **J6.** Planned: progressive writing. Until then a new JPEG is offered, once the export has a
-  decoder for them.
+- **J6.** Written back as progressive, with the same scans in the same order. Its encoder makes
+  every Huffman table for the symbols its scans hold, so a change needs new tables: with the old
+  ones a code can be missing, and a table that is no longer the best one for its scans shows that
+  something changed after it was made. Two orders of settling equal counts were met and are told
+  apart by the photo's own tables: libjpeg's (T.81 K.2) and Photoshop's, which takes the symbols
+  by size and then by run and keeps a joined pair at the place of its second. A table that codes
+  every symbol a scan could hold and is not the best one (one encoder writes the same six into
+  every photo) stays byte for byte. Any other table is `NotReproducible`. Of 312 progressive files
+  of the public sets 303 come back byte for byte; of the 262 of them told apart, 227 have
+  libjpeg's tables, 27 Photoshop's and 8 fixed ones. Six files have tables of other kinds (two of
+  a SIGMA dp1 Quattro, one each of a GT-S8600, a MOTORIZR Z8, an iQOO Z9s and a OnePlus Nord CE3),
+  two are J7, and one (a Meizu PRO 6s) lacks its last scan. A photo that lacks some bits is
+  `JpegProfile`, since a change could not be coded. The length is not kept: the tables' sizes
+  change with the scans, and chroma moves cannot steer them. Nearly all these files were saved
+  again by a program or a site; how well a record hides in them is not measured, the measurements
+  being on camera originals.
 - **J8.** A sequential scan's spectral selection is always 0..63, so decoders ignore the Se byte;
   libjpeg reads such a scan with a warning ("Invalid SOS parameters for sequential JPEG"). The
   scan is read as 0..63 and its header kept as written; Se = 0 is the one form taken, as the only

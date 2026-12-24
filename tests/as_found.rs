@@ -33,16 +33,11 @@ fn hidden(cover: &Cover, settings: &Settings) -> Result<Vec<u8>, StegoError> {
 
 #[test]
 fn an_extra_image_the_parser_cannot_read_is_kept_as_found() {
-    // A progressive preview after a baseline photo: before, the photo was refused as if its main
-    // image were progressive.
-    let pixels: Vec<u8> = (0..64 * 48 * 3)
-        .map(|i: u32| (i * 11 % 251) as u8)
-        .collect();
-    let mut progressive = Vec::new();
-    let mut encoder = Encoder::new(&mut progressive, 85);
-    encoder.set_progressive(true);
-    encoder.encode(&pixels, 64, 48, ColorType::Rgb).unwrap();
-    let bytes = with_extra(&photo_bytes(320, 240, 64, 0), &progressive);
+    // An arithmetic-coded preview (SOF9) after a baseline photo is not the main image's fault.
+    let mut preview = photo_bytes(64, 48, 65, 0);
+    let frame = preview.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+    preview[frame + 1] = 0xC9;
+    let bytes = with_extra(&photo_bytes(320, 240, 64, 0), &preview);
     let cover = Cover::new(bytes).unwrap();
     assert!(
         cover

@@ -1,4 +1,4 @@
-//! The segment and scan plan of a baseline JPEG file. Tables are read, never synthesized.
+//! The segment and scan plan of a sequential or progressive JPEG file.
 
 use super::huffman::Huffman;
 use crate::StegoError;
@@ -16,11 +16,13 @@ pub(crate) const ZIGZAG: [usize; COEFFICIENTS] = [
 ];
 /// Table slots of each kind (T.81 B.2.4).
 pub(crate) const TABLES: usize = 4;
-const MAX_SCANS: usize = 16;
+// The longest scan script met has 16.
+const MAX_SCANS: usize = 32;
 // Bounds the parsed header before allocation, repeated DRI and DHT segments included.
 const MAX_SEGMENTS: usize = 65_536;
+/// The highest bit position a scan may stop at (T.81 table B.3).
+const MAX_LOW: u8 = 13;
 const SOF0: u8 = 0xC0;
-const SOF1: u8 = 0xC1;
 const SOF2: u8 = 0xC2;
 const DHT: u8 = 0xC4;
 const DQT: u8 = 0xDB;
@@ -161,7 +163,56 @@ pub(crate) struct Selector {
     pub ac: usize,
 }
 
-/// A sequential scan: its components, tables and entropy-coded bytes.
+/// The part of the coefficients a progressive scan codes (T.81 G.1.1.1).
+pub(crate) struct Band {
+    /// The first and the last coefficient, in zigzag order.
+    pub first: usize,
+    pub last: usize,
+    /// The bit position earlier scans reached, or 0 when this scan is the first of its band.
+    pub high: u8,
+    /// The bit position this scan reaches.
+    pub low: u8,
+    /// Per selector, which definition its table comes from; none for a scan that only refines DC.
+    tables: Vec<Option<usize>>,
+}
+
+impl Band {
+    /// Every AC coefficient, from bit `high` to `low`.
+    #[cfg(test)]
+    pub(crate) const fn whole(high: u8, low: u8) -> Self {
+        Self {
+            first: 1,
+            last: COEFFICIENTS - 1,
+            high,
+            low,
+            tables: Vec::new(),
+        }
+    }
+
+    /// The definition ([`Plan::definitions`]) of the table selector `slot` codes with.
+    pub(crate) fn table(&self, slot: usize) -> Result<usize, StegoError> {
+        self.tables
+            .get(slot)
+            .copied()
+            .flatten()
+            .ok_or(StegoError::Coding)
+    }
+
+    /// Whether the scan codes with the table of `definition`.
+    pub(crate) fn uses(&self, definition: usize) -> bool {
+        self.tables.contains(&Some(definition))
+    }
+}
+
+/// Where a DHT segment defines one Huffman table.
+pub(crate) struct Definition {
+    /// The segment's body.
+    pub segment: Range<usize>,
+    /// The table's counts and symbols, after its class byte.
+    pub place: Range<usize>,
+}
+
+/// A scan: its components, tables and entropy-coded bytes.
 pub(crate) struct Scan {
     pub entropy: Range<usize>,
     pub selectors: Vec<Selector>,
@@ -169,12 +220,18 @@ pub(crate) struct Scan {
     pub restart: usize,
     pub dc: [Option<Huffman>; TABLES],
     pub ac: [Option<Huffman>; TABLES],
+    /// What a progressive scan codes; none for a sequential one.
+    pub band: Option<Band>,
 }
 
 /// The parsed file: frame, quantization tables, scans and the end of the image.
 pub(crate) struct Plan {
     pub frame: Frame,
+    /// Whether the scans are progressive (SOF2).
+    pub progressive: bool,
     pub scans: Vec<Scan>,
+    /// Every Huffman table, in the file's order.
+    pub definitions: Vec<Definition>,
     /// Quantization tables in natural order, by slot.
     pub quant: [Option<[u16; COEFFICIENTS]>; TABLES],
     /// One past the end-of-image marker.
@@ -200,8 +257,8 @@ impl Plan {
         }
         let mut frame: Option<Frame> = None;
         let mut scans = Vec::new();
-        let mut dc = std::array::from_fn(|_| None);
-        let mut ac = std::array::from_fn(|_| None);
+        let mut progress: Option<Progress> = None;
+        let mut tables = Tables::default();
         let mut quant: [Option<[u16; COEFFICIENTS]>; TABLES] = [None; TABLES];
         let mut seen = Vec::new();
         let mut restart = 0;
@@ -218,12 +275,19 @@ impl Plan {
             at += 1;
             if marker == EOI {
                 let frame = frame.ok_or(StegoError::Jpeg)?;
-                if scans.is_empty() || seen.len() != frame.components.len() {
-                    return Err(StegoError::Jpeg);
+                match &progress {
+                    // Coefficients no scan completes could not take a change.
+                    Some(progress) if !progress.complete() => {
+                        return Err(StegoError::JpegProfile);
+                    }
+                    None if seen.len() != frame.components.len() => return Err(StegoError::Jpeg),
+                    _ => {}
                 }
                 return Ok(Self {
                     frame,
+                    progressive: progress.is_some(),
                     scans,
+                    definitions: tables.definitions,
                     quant,
                     end: at,
                 });
@@ -235,13 +299,17 @@ impl Plan {
             let body = &data[at + 2..at + length];
             let after = at + length;
             match marker {
-                SOF0 | SOF1 => {
+                SOF0..=SOF2 => {
                     if frame.is_some() {
                         return Err(StegoError::Jpeg);
                     }
-                    frame = Some(Frame::read(body, at + 2..after)?);
+                    let read = Frame::read(body, at + 2..after)?;
+                    if marker == SOF2 {
+                        progress = Some(Progress::new(read.components.len()));
+                    }
+                    frame = Some(read);
                 }
-                DHT => read_huffman(body, &mut dc, &mut ac)?,
+                DHT => tables.read(data, at + 2..after)?,
                 DQT => read_quant(body, &mut quant)?,
                 DRI => {
                     if body.len() != 2 {
@@ -254,27 +322,34 @@ impl Plan {
                     if scans.len() >= MAX_SCANS {
                         return Err(StegoError::JpegProfile);
                     }
-                    let selectors = read_scan(body, f, &mut seen)?;
-                    for s in &selectors {
-                        if quant[f.components[s.component].quant].is_none()
-                            || dc[s.dc].is_none()
-                            || ac[s.ac].is_none()
-                        {
-                            return Err(StegoError::Jpeg);
+                    let selectors = read_selectors(body, f)?;
+                    let band = match &mut progress {
+                        Some(progress) => Some(progress.band(body, &selectors, &tables)?),
+                        None => {
+                            sequential(body, &selectors, &mut seen)?;
+                            None
                         }
+                    };
+                    // A progressive scan needs only the table of its band, checked with it.
+                    if selectors.iter().any(|s| {
+                        quant[f.components[s.component].quant].is_none()
+                            || band.is_none()
+                                && (tables.dc[s.dc].is_none() || tables.ac[s.ac].is_none())
+                    }) {
+                        return Err(StegoError::Jpeg);
                     }
                     let entropy_end = entropy_end(data, after)?;
                     scans.push(Scan {
                         entropy: after..entropy_end,
                         selectors,
                         restart,
-                        dc: dc.clone(),
-                        ac: ac.clone(),
+                        dc: tables.dc.clone(),
+                        ac: tables.ac.clone(),
+                        band,
                     });
                     at = entropy_end;
                     continue;
                 }
-                SOF2 => return Err(StegoError::JpegProfile),
                 APP0..=APP15 | COM => {}
                 _ => return Err(StegoError::JpegProfile),
             }
@@ -289,26 +364,105 @@ fn read16(data: &[u8], at: usize) -> Result<u16, StegoError> {
     Ok(u16::from_be_bytes([two[0], two[1]]))
 }
 
-fn read_huffman(
-    mut data: &[u8],
-    dc: &mut [Option<Huffman>; TABLES],
-    ac: &mut [Option<Huffman>; TABLES],
-) -> Result<(), StegoError> {
-    while let Some(&class) = data.first() {
-        let kind = class >> 4;
-        let index = usize::from(class & 15);
-        if kind > 1 || index >= TABLES {
+/// The Huffman tables in force, by slot, and where each came from.
+#[derive(Default)]
+struct Tables {
+    dc: [Option<Huffman>; TABLES],
+    ac: [Option<Huffman>; TABLES],
+    dc_from: [Option<usize>; TABLES],
+    ac_from: [Option<usize>; TABLES],
+    definitions: Vec<Definition>,
+}
+
+impl Tables {
+    /// Reads the DHT segment whose body is `segment`.
+    fn read(&mut self, file: &[u8], segment: Range<usize>) -> Result<(), StegoError> {
+        let mut at = segment.start;
+        while at < segment.end {
+            let class = file[at];
+            let kind = class >> 4;
+            let index = usize::from(class & 15);
+            if kind > 1 || index >= TABLES {
+                return Err(StegoError::Jpeg);
+            }
+            let (table, used) = Huffman::read(&file[at + 1..segment.end])?;
+            let from = Some(self.definitions.len());
+            if kind == 0 {
+                self.dc[index] = Some(table);
+                self.dc_from[index] = from;
+            } else {
+                self.ac[index] = Some(table);
+                self.ac_from[index] = from;
+            }
+            let end = at + 1 + used;
+            self.definitions.push(Definition {
+                segment: segment.clone(),
+                place: at + 1..end,
+            });
+            at = end;
+        }
+        Ok(())
+    }
+}
+
+/// How far the scans of a progressive photo have come: per component and coefficient, the lowest
+/// bit position coded, none before the first scan of it.
+struct Progress(Vec<[Option<u8>; COEFFICIENTS]>);
+
+impl Progress {
+    fn new(components: usize) -> Self {
+        Self(vec![[None; COEFFICIENTS]; components])
+    }
+
+    /// Whether every coefficient of every component came down to its last bit.
+    fn complete(&self) -> bool {
+        self.0.iter().flatten().all(|low| *low == Some(0))
+    }
+
+    /// The band of the scan header `data`, which must go on where the scans before it stopped
+    /// (T.81 G.1.1.1.1).
+    fn band(
+        &mut self,
+        data: &[u8],
+        selectors: &[Selector],
+        tables: &Tables,
+    ) -> Result<Band, StegoError> {
+        let [.., first, last, position] = *data else {
+            return Err(StegoError::Jpeg);
+        };
+        let (first, last) = (usize::from(first), usize::from(last));
+        let (high, low) = (position >> 4, position & 15);
+        let fits = if first == 0 {
+            last == 0
+        } else {
+            first <= last && last < COEFFICIENTS && selectors.len() == 1
+        };
+        if !fits || low > MAX_LOW || (high != 0 && high != low + 1) {
             return Err(StegoError::Jpeg);
         }
-        let (table, used) = Huffman::read(&data[1..])?;
-        if kind == 0 {
-            dc[index] = Some(table);
-        } else {
-            ac[index] = Some(table);
+        let before = (high != 0).then_some(high);
+        for s in selectors {
+            let coded = &mut self.0[s.component];
+            if (first > 0 && coded[0].is_none())
+                || coded[first..=last].iter().any(|low| *low != before)
+            {
+                return Err(StegoError::Jpeg);
+            }
+            coded[first..=last].fill(Some(low));
         }
-        data = &data[1 + used..];
+        let table = |s: &Selector| match (first, high) {
+            (0, 0) => tables.dc_from[s.dc].map(Some).ok_or(StegoError::Jpeg),
+            (0, _) => Ok(None),
+            _ => tables.ac_from[s.ac].map(Some).ok_or(StegoError::Jpeg),
+        };
+        Ok(Band {
+            first,
+            last,
+            high,
+            low,
+            tables: selectors.iter().map(table).collect::<Result<_, _>>()?,
+        })
     }
-    Ok(())
 }
 
 fn read_quant(
@@ -338,16 +492,12 @@ fn read_quant(
     Ok(())
 }
 
-fn read_scan(
-    data: &[u8],
-    frame: &Frame,
-    seen: &mut Vec<usize>,
-) -> Result<Vec<Selector>, StegoError> {
+fn read_selectors(data: &[u8], frame: &Frame) -> Result<Vec<Selector>, StegoError> {
     let count = usize::from(*data.first().ok_or(StegoError::Jpeg)?);
     if count == 0 || count > frame.components.len() || data.len() != 1 + count * 2 + 3 {
         return Err(StegoError::Jpeg);
     }
-    let mut selectors = Vec::with_capacity(count);
+    let mut selectors: Vec<Selector> = Vec::with_capacity(count);
     for pair in data[1..1 + count * 2].as_chunks::<2>().0 {
         let component = frame
             .components
@@ -356,11 +506,26 @@ fn read_scan(
             .ok_or(StegoError::Jpeg)?;
         let dc = usize::from(pair[1] >> 4);
         let ac = usize::from(pair[1] & 15);
-        if dc >= TABLES || ac >= TABLES || seen.contains(&component) {
+        if dc >= TABLES || ac >= TABLES || selectors.iter().any(|s| s.component == component) {
             return Err(StegoError::Jpeg);
         }
-        seen.push(component);
         selectors.push(Selector { component, dc, ac });
+    }
+    Ok(selectors)
+}
+
+/// Checks the header `data` of a sequential scan, whose components no scan before it may have
+/// (`seen`).
+fn sequential(
+    data: &[u8],
+    selectors: &[Selector],
+    seen: &mut Vec<usize>,
+) -> Result<(), StegoError> {
+    for s in selectors {
+        if seen.contains(&s.component) {
+            return Err(StegoError::Jpeg);
+        }
+        seen.push(s.component);
     }
     let tail = &data[data.len() - 3..];
     // Sequential DCT: spectral selection 0..63, no successive approximation (T.81 B.2.3). Samsung
@@ -369,7 +534,7 @@ fn read_scan(
     if tail != [0, 63, 0] && tail != [0, 0, 0] {
         return Err(StegoError::JpegProfile);
     }
-    Ok(selectors)
+    Ok(())
 }
 
 /// The place after any zero bytes from `at`: every walk of the header passes over them before a

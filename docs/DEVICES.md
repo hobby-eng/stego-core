@@ -71,7 +71,7 @@ by an earlier version of stego-core; their answers are counted as this version w
   length ([Writing without shift](TECHNICAL.md#writing-without-shift)).
 - **partly**: some photos are accepted, and the reason the others are not is named.
 - **not accepted**: no checked photo is accepted, and the reason is named. Some kinds are not
-  supported yet: progressive and other JPEG kinds, a file the reader cannot parse, coding that
+  supported yet: JPEG with arithmetic coding or 12-bit samples, a file the reader cannot parse, coding that
   cannot be repeated byte for byte, a field that contradicts the file. Others are refused on
   purpose, since writing into them would show: a content credential, a motion photo's video, a
   second full-size picture in the file. A damaged file, cut short or with a code no picture can

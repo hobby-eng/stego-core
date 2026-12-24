@@ -159,7 +159,7 @@ pub fn memory_estimate(bytes: &[u8]) -> Result<u64, StegoError> {
     Ok(crate::memory::bound(crate::jpeg::sizes_of_file(bytes)?))
 }
 
-/// An admitted baseline JPEG photo.
+/// An admitted JPEG photo.
 pub struct Cover {
     jpeg: Jpeg,
     context: [u8; KEY_BYTES],
@@ -330,13 +330,12 @@ impl Cover {
     /// file (`NotPlain`); the strict one refuses data kept as found, a stale table of restart
     /// places and a photo of several scans, whose headers between the scans would move
     /// (`TrailingData`), and a record that may check the image (`SuspectRecord`); a greyscale
-    /// photo cannot keep its length (`LengthNotKept`).
+    /// or progressive photo cannot keep its length (`LengthNotKept`).
     pub(crate) fn writable_with(&self, settings: &Settings) -> Result<(), StegoError> {
         if settings.length == crate::Length::Plain && !self.plain() {
             return Err(StegoError::NotPlain);
         }
-        // Only chroma can make up a kept length; a greyscale photo has none.
-        let greyscale = self.jpeg.frame().components.len() == 1;
+        let new_only = !self.jpeg.keeps_length();
         let strict = settings.length == crate::Length::Strict;
         let unfollowed =
             strict && (self.as_found() || self.restarts_stale() || self.jpeg.several_scans());
@@ -344,7 +343,7 @@ impl Cover {
         match self.writable() {
             Ok(()) | Err(StegoError::Layout) if suspect => Err(StegoError::SuspectRecord),
             Ok(()) | Err(StegoError::Layout) if unfollowed => Err(StegoError::TrailingData),
-            Ok(()) | Err(StegoError::Layout) if greyscale && settings.keeps_length(self) => {
+            Ok(()) | Err(StegoError::Layout) if new_only && settings.keeps_length(self) => {
                 Err(StegoError::LengthNotKept)
             }
             Err(StegoError::Layout) if settings.keeps_length(self) => Ok(()),

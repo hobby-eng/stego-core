@@ -87,11 +87,9 @@ fn main() {
         plain.clone(),
         photo(64, 48, true, 2),
         photo(48, 32, false, 0),
-        std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../tests/data/three-scans.jpg"
-        ))
-        .unwrap(),
+        include_bytes!("../../tests/data/three-scans.jpg").to_vec(),
+        include_bytes!("../../tests/data/progressive.jpg").to_vec(),
+        include_bytes!("../../tests/data/progressive-restarts.jpg").to_vec(),
     ];
     let mut trailer = plain.clone();
     trailer.extend(samsung());

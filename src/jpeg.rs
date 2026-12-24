@@ -1,5 +1,6 @@
-//! Baseline JPEG at the level of quantized coefficients, re-encoded with the file's own tables, so
-//! changed coefficients are written without touching any other byte. A file is admitted only when
+//! JPEG at the level of quantized coefficients: a sequential photo is re-encoded with the file's own
+//! tables, so changed coefficients are written without touching any other byte, a progressive one
+//! with tables made again for its scans ([`progressive`]). A file is admitted only when
 //! its unchanged coefficients encode back to its exact bytes; otherwise a rewrite would show.
 
 mod bits;
@@ -9,6 +10,7 @@ mod huffman;
 mod kept;
 mod length;
 pub(crate) use length::UNCODABLE;
+mod progressive;
 mod syntax;
 
 use crate::StegoError;
@@ -22,8 +24,11 @@ use std::ops::Range;
 pub(crate) use syntax::{COEFFICIENTS, Frame, ZIGZAG, past_zeros};
 use syntax::{Plan, Scan};
 
-/// Fewest coded bits a block can take: one Huffman code for DC and one for AC.
+/// Fewest coded bits a block of a sequential scan can take: one Huffman code for DC and one for AC.
 const MIN_BLOCK_BITS: u128 = 2;
+/// Fewest coded bits a block of a progressive DC scan can take: a code, or the bit refined. An AC
+/// scan has no such floor: one symbol ends up to 32,767 blocks.
+const MIN_DC_BITS: u128 = 1;
 
 /// Coefficients of a component's MCU-padded plane, counted in 64 bits on every target.
 fn plane_length(c: &syntax::Component) -> u64 {
@@ -55,7 +60,7 @@ const ZRL_RUN: usize = 16;
 const ZRL: u8 = 0xF0;
 const EOB: u8 = 0x00;
 
-/// A parsed baseline JPEG with its coefficients.
+/// A parsed JPEG with its coefficients.
 pub(crate) struct Jpeg {
     bytes: Vec<u8>,
     plan: Plan,
@@ -65,6 +70,8 @@ pub(crate) struct Jpeg {
     planes: Vec<Vec<i16>>,
     /// Per scan, how its intervals are padded.
     padding: Vec<Padding>,
+    /// How a progressive photo's Huffman tables are made; none for a sequential one.
+    making: Option<progressive::Making>,
 }
 
 /// How a scan's intervals are padded: each interval's bits as the file has them (most encoders
@@ -151,13 +158,16 @@ impl Jpeg {
         // Every block takes at least two bits of coded data (a DC code and an end or an AC code), so
         // a header that claims more blocks than its scans can hold is refused before any plane is
         // allocated: a few bytes cannot ask for gigabytes. Coded data that short was cut.
-        let coded_bits: u128 = plan.scans.iter().map(|s| s.entropy.len() as u128 * 8).sum();
-        let blocks: u128 = plan
-            .scans
-            .iter()
-            .map(|s| units(&plan.frame, s) as u128 * blocks_per_unit(&plan.frame, s) as u128)
-            .sum();
-        if blocks * MIN_BLOCK_BITS > coded_bits {
+        let floor = |scan: &Scan| match &scan.band {
+            None => MIN_BLOCK_BITS,
+            Some(band) if band.first == 0 => MIN_DC_BITS,
+            Some(_) => 0,
+        };
+        if plan.scans.iter().any(|scan| {
+            let blocks =
+                units(&plan.frame, scan) as u128 * blocks_per_unit(&plan.frame, scan) as u128;
+            blocks * floor(scan) > scan.entropy.len() as u128 * 8
+        }) {
             return Err(StegoError::Damaged(crate::Damage::CutShort));
         }
         // A photo is decoded at any size the system gives memory for, and a refusal is an error,
@@ -181,12 +191,13 @@ impl Jpeg {
         for scan in &plan.scans {
             padding.push(decode_scan(&bytes, &plan.frame, scan, &mut planes)?);
         }
-        let jpeg = Self {
+        let mut jpeg = Self {
             bytes,
             plan,
             container,
             planes,
             padding,
+            making: None,
         };
         // Coded again unchanged, the photo must give back its own bytes. Coded again, it may need a
         // code its table lacks (`Coding`) or take another length, which a layout that must not move
@@ -195,7 +206,16 @@ impl Jpeg {
             StegoError::Coding | StegoError::Layout => StegoError::NotReproducible,
             other => other,
         };
-        let patches = jpeg.scan_patches(&jpeg.planes[0]).map_err(unchanged)?;
+        let patches = if jpeg.plan.progressive {
+            let planes: Vec<&[i16]> = jpeg.planes.iter().map(Vec::as_slice).collect();
+            let (patches, making) =
+                progressive::patches(&jpeg.bytes, &jpeg.plan, &planes, &jpeg.padding, None)
+                    .map_err(unchanged)?;
+            jpeg.making = Some(making);
+            patches
+        } else {
+            jpeg.scan_patches(&jpeg.planes[0]).map_err(unchanged)?
+        };
         // The scans come back first, so that a table that points into them is not blamed instead.
         if patches
             .iter()
@@ -313,23 +333,29 @@ impl Jpeg {
         Ok(out)
     }
 
-    /// Whether the luminance AC table can code `value` after a run of `run` zeros.
+    /// Whether `value` after a run of `run` zeros can be coded: by the luminance AC table, or by
+    /// any table a progressive photo is given.
     pub(crate) fn luma_codes(&self, run: usize, value: i32) -> bool {
         let size = category(value);
-        self.luma_ac()
-            .is_some_and(|table| size <= AC_CATEGORY_MAX && table.has(symbol(run % ZRL_RUN, size)))
+        size <= AC_CATEGORY_MAX
+            && (self.plan.progressive
+                || self
+                    .luma_ac()
+                    .is_some_and(|table| table.has(symbol(run % ZRL_RUN, size))))
     }
 
     /// Whether the luminance AC table codes every symbol a block can need: each run of 0 to 15
     /// zeros before each size, the end of a block and a run of sixteen zeros. The standard tables
-    /// of T.81 Annex K do; a table a writer made for one photo often does not.
+    /// of T.81 Annex K do; a table a writer made for one photo often does not. A progressive photo
+    /// gets new tables with every change, so nothing it needs is missing.
     pub(crate) fn luma_table_complete(&self) -> bool {
-        self.luma_ac().is_some_and(|table| {
-            table.has(EOB)
-                && table.has(ZRL)
-                && (0..ZRL_RUN)
-                    .all(|run| (1..=AC_CATEGORY_MAX).all(|size| table.has(symbol(run, size))))
-        })
+        self.plan.progressive
+            || self.luma_ac().is_some_and(|table| {
+                table.has(EOB)
+                    && table.has(ZRL)
+                    && (0..ZRL_RUN)
+                        .all(|run| (1..=AC_CATEGORY_MAX).all(|size| table.has(symbol(run, size))))
+            })
     }
 
     /// The file with `luma` in place of the luminance coefficients. Every other byte is kept;
@@ -364,6 +390,11 @@ impl Jpeg {
                 .any(|(new, own)| new.len() != own.len())
         {
             return Err(StegoError::Coding);
+        }
+        if self.plan.progressive {
+            let making = self.making.as_ref();
+            return progressive::patches(&self.bytes, &self.plan, planes, &self.padding, making)
+                .map(|(patches, _)| patches);
         }
         let mut patches = Vec::with_capacity(self.plan.scans.len());
         for (scan, padding) in self.plan.scans.iter().zip(&self.padding) {
@@ -450,6 +481,12 @@ impl Jpeg {
     /// Whether a block follows the image at an aligning camera's place, or an ambiguous one.
     pub(crate) const fn aligned(&self) -> bool {
         self.container.aligned()
+    }
+
+    /// Whether chroma moves can keep the file's length: a greyscale photo has no chroma, and a
+    /// progressive one gets new tables, whose sizes the moves cannot steer.
+    pub(crate) const fn keeps_length(&self) -> bool {
+        self.planes.len() > 1 && !self.plan.progressive
     }
 
     /// Whether the image is coded in more than one scan.
@@ -546,23 +583,32 @@ fn decode_scan(
         let last = index + 1 == parts.len();
         let mut reader = Reader::new(&part.data);
         let mut predictions = vec![0_i32; scan.selectors.len()];
+        let mut ended = 0;
         for _ in 0..per.min(total - unit) {
             blocks_of(frame, scan, unit, &mut blocks);
             for &(slot, block) in &blocks {
                 let component = scan.selectors[slot].component;
-                let (dc, ac) = tables(scan, slot)?;
                 let start = block * COEFFICIENTS;
                 let target = planes[component]
                     .get_mut(start..start + COEFFICIENTS)
                     .ok_or(StegoError::Jpeg)?;
+                let prediction = &mut predictions[slot];
+                let read = match &scan.band {
+                    None => tables(scan, slot)
+                        .and_then(|(dc, ac)| decode_block(&mut reader, dc, ac, prediction, target)),
+                    Some(band) => {
+                        let part = (scan, slot, band);
+                        progressive::decode_block(&mut reader, part, prediction, &mut ended, target)
+                            .map(|()| 0)
+                    }
+                };
                 // An interval before the last that runs out of bits is corrupt, not cut short.
-                let extra = decode_block(&mut reader, dc, ac, &mut predictions[slot], target)
-                    .map_err(|error| match error {
-                        StegoError::Damaged(crate::Damage::CutShort) if !last => {
-                            StegoError::Damaged(crate::Damage::Corrupt)
-                        }
-                        other => other,
-                    })?;
+                let extra = read.map_err(|error| match error {
+                    StegoError::Damaged(crate::Damage::CutShort) if !last => {
+                        StegoError::Damaged(crate::Damage::Corrupt)
+                    }
+                    other => other,
+                })?;
                 if extra > 0 {
                     // Most photos have a few such blocks in tens of thousands; a Polaroid iF045
                     // has them in four of ten chroma blocks. The map costs a quarter byte a block.

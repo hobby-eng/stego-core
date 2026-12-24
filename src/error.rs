@@ -16,7 +16,8 @@ pub enum StegoError {
     /// still show it, filling in or skipping what is wrong; writing is refused, since it could not
     /// be written back as it is.
     Damaged(Damage),
-    /// A JPEG feature that is valid but not supported yet, such as progressive coding.
+    /// A JPEG feature that is valid but not supported yet, such as arithmetic coding, or a
+    /// progressive photo whose scans leave out some bits.
     JpegProfile,
     /// The photo holds data after its image, or a field, that the crate does not follow. Opening
     /// keeps such a photo as found ([`crate::AfterImage::AsFound`]); the strict setting
@@ -53,7 +54,8 @@ pub enum StegoError {
     /// data, Apple's table of restart places), which the plainest setting does not take.
     NotPlain,
     /// The record could not be written at the file's exact length: the photo has no chroma to
-    /// make up the difference, or the chroma moves could not close it.
+    /// make up the difference, the chroma moves could not close it, or the photo is progressive,
+    /// whose Huffman tables change size with its scans.
     LengthNotKept,
     /// Re-encoding the unchanged photo does not give back its bytes, so a change would show.
     NotReproducible,
@@ -180,7 +182,7 @@ impl fmt::Display for StegoError {
                 "the photo is damaged: stray bytes stand inside its image"
             }
             Self::JpegProfile => {
-                "this kind of JPEG is not supported yet (only sequential JPEG with 8-bit samples)"
+                "this kind of JPEG is not supported yet (only Huffman-coded JPEG with 8-bit samples)"
             }
             Self::TrailingData => {
                 "the photo carries data or a field the program does not follow, an outdated table of restart places or several scans, which the strict setting refuses; choose another photo or a less strict setting"

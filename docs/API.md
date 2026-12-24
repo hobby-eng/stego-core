@@ -4,7 +4,7 @@
 
 stego-core 0.1.0: every public item, as rustdoc reads it from the code with the default `jpeg` feature and the `research` feature, which only the measurements' tool turns on. Each item gives its declaration as the source writes it and its documentation.
 
-StegoCode's core: password-protected records hidden in baseline JPEG photos.
+StegoCode's core: password-protected records hidden in JPEG photos.
 
 The host admits photos with `Cover::new`, hides with `hide` and reads with `reveal`. The
 library opens no file, network or clock, starts only the threads the host allows
@@ -208,7 +208,7 @@ Implements: `Clone`, `Copy`, `Debug`, `PartialEq`.
 pub struct Cover
 ```
 
-An admitted baseline JPEG photo.
+An admitted JPEG photo.
 
 #### `Cover::new`
 
@@ -400,7 +400,8 @@ Variants:
   can have, or has bytes other than padding before a marker inside it. Other programs may
   still show it, filling in or skipping what is wrong; writing is refused, since it could not
   be written back as it is.
-- `JpegProfile`: A JPEG feature that is valid but not supported yet, such as progressive coding.
+- `JpegProfile`: A JPEG feature that is valid but not supported yet, such as arithmetic coding, or a
+  progressive photo whose scans leave out some bits.
 - `TrailingData`: The photo holds data after its image, or a field, that the crate does not follow. Opening
   keeps such a photo as found (`crate::AfterImage::AsFound`); the strict setting
   (`crate::Length::Strict`) refuses to write into it with this error, and into a photo
@@ -428,7 +429,8 @@ Variants:
 - `NotPlain`: The photo holds more than its image and a basic header (extra images, previews, vendor
   data, Apple's table of restart places), which the plainest setting does not take.
 - `LengthNotKept`: The record could not be written at the file's exact length: the photo has no chroma to
-  make up the difference, or the chroma moves could not close it.
+  make up the difference, the chroma moves could not close it, or the photo is progressive,
+  whose Huffman tables change size with its scans.
 - `NotReproducible`: Re-encoding the unchanged photo does not give back its bytes, so a change would show.
 - `ImageLarge`: The photo has more sites than one record can address (over 4 billion).
 - `ImageSmall`: The photo has too few usable coefficients for any record.

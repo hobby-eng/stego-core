@@ -105,14 +105,17 @@ impl Jpeg {
     /// The file with `luma` in place of the luminance coefficients and the photo's exact byte
     /// length. The fix's work goes to `meter`, in coded units; the order it tries windows in is
     /// drawn from `random`. Fails with [`StegoError::LengthNotKept`] when chroma moves cannot
-    /// close the difference: a greyscale photo, or a difference beyond the moves [`most_moves`]
-    /// allows or [`MOST_REMEASURES`] measurements.
+    /// close the difference: a greyscale or progressive photo, or a difference beyond the moves
+    /// [`most_moves`] allows or [`MOST_REMEASURES`] measurements.
     pub(crate) fn encode_kept(
         &self,
         luma: &[i16],
         meter: &Meter<'_>,
         random: &mut dyn Random,
     ) -> Result<Vec<u8>, StegoError> {
+        if !self.keeps_length() {
+            return Err(StegoError::LengthNotKept);
+        }
         let mut chroma: Vec<Vec<i16>> = Vec::new();
         for plane in &self.planes[1..] {
             let mut copy = Vec::new();
