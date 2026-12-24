@@ -12,9 +12,9 @@ pub enum StegoError {
     /// The bytes are not a JPEG file this crate can parse.
     Jpeg,
     /// The photo's coded image is damaged: it ends before its last block, holds a code no block
-    /// can have, or has bytes other than padding after a block. Other programs may still show it,
-    /// filling in or skipping what is wrong; writing is refused, since it could not be written
-    /// back as it is.
+    /// can have, or has bytes other than padding before a marker inside it. Other programs may
+    /// still show it, filling in or skipping what is wrong; writing is refused, since it could not
+    /// be written back as it is.
     Damaged(Damage),
     /// A JPEG feature that is valid but not supported yet, such as progressive coding.
     JpegProfile,
@@ -147,7 +147,8 @@ pub enum Damage {
     CutShort,
     /// The coded image holds a code that no block can have.
     Corrupt,
-    /// Bytes other than padding follow the last block of an interval.
+    /// Bytes other than padding follow a restart interval before the last: the blocks before them
+    /// were not read as they were written.
     LeftOver,
 }
 
@@ -175,7 +176,9 @@ impl fmt::Display for StegoError {
             Self::Damaged(Damage::Corrupt) => {
                 "the photo is damaged: its image holds a code no picture can have"
             }
-            Self::Damaged(Damage::LeftOver) => "the photo is damaged: stray bytes follow its image",
+            Self::Damaged(Damage::LeftOver) => {
+                "the photo is damaged: stray bytes stand inside its image"
+            }
             Self::JpegProfile => {
                 "this kind of JPEG is not supported yet (only sequential JPEG with 8-bit samples)"
             }

@@ -1,5 +1,7 @@
 //! Entropy-coded bits: byte stuffing, restart markers and padding (T.81 F.1.2.3, B.1.1.5).
 
+use std::ops::Range;
+
 use crate::{Damage, StegoError};
 
 pub(super) const MARKER: u8 = 0xFF;
@@ -7,38 +9,57 @@ pub(super) const RST0: u8 = 0xD0;
 /// Restart markers count modulo eight (RST0 to RST7).
 pub(super) const RESTART_CYCLE: u8 = 8;
 
-/// Splits a scan's entropy-coded bytes into its restart intervals, without stuffing.
-pub(crate) fn intervals(data: &[u8]) -> Result<Vec<Vec<u8>>, StegoError> {
-    let mut out = vec![Vec::new()];
+/// One restart interval of a scan.
+pub(crate) struct Interval {
+    /// Its bytes without stuffing.
+    pub data: Vec<u8>,
+    /// Its place in the scan's coded bytes, up to the marker after it.
+    pub place: Range<usize>,
+}
+
+/// Splits a scan's entropy-coded bytes into its restart intervals, `most` of them at most: the
+/// last of `most` ends at the next marker of any kind, and what follows it is left for the scan's
+/// reader.
+pub(crate) fn intervals(data: &[u8], most: usize) -> Result<Vec<Interval>, StegoError> {
+    let mut out = Vec::new();
     let mut expected = 0_u8;
-    let mut at = 0;
-    while at < data.len() {
-        let byte = data[at];
-        at += 1;
+    let (mut at, mut start) = (0, 0);
+    let mut clean = Vec::new();
+    while let Some(&byte) = data.get(at) {
         if byte != MARKER {
-            push(&mut out, byte);
+            clean.push(byte);
+            at += 1;
             continue;
         }
-        match data.get(at) {
-            Some(0) => {
-                push(&mut out, MARKER);
-                at += 1;
-            }
+        match data.get(at + 1) {
+            Some(0) => clean.push(MARKER),
+            _ if out.len() + 1 >= most => break,
             Some(&marker) if marker == RST0 + expected => {
                 expected = (expected + 1) % RESTART_CYCLE;
-                out.push(Vec::new());
-                at += 1;
+                out.push(Interval {
+                    data: std::mem::take(&mut clean),
+                    place: start..at,
+                });
+                start = at + 2;
             }
             _ => return Err(StegoError::Jpeg),
         }
+        at += 2;
     }
+    out.push(Interval {
+        data: clean,
+        place: start..at,
+    });
     Ok(out)
 }
 
-fn push(out: &mut [Vec<u8>], byte: u8) {
-    if let Some(last) = out.last_mut() {
-        last.push(byte);
+/// The coded bytes, stuffing included, that hold the first `count` bytes of an interval.
+pub(crate) fn coded_length(coded: &[u8], count: usize) -> usize {
+    let mut at = 0;
+    for _ in 0..count {
+        at += if coded.get(at) == Some(&MARKER) { 2 } else { 1 };
     }
+    at.min(coded.len())
 }
 
 /// Reads bits, most significant first, from one restart interval without stuffing.
@@ -86,34 +107,28 @@ impl<'a> Reader<'a> {
 
     /// Reads the padding after the last block of the interval: the bits of its partial byte as
     /// they are (one-bits as T.81 asks, zero-bits as Samsung's phones write, other bits as a
-    /// Panasonic TS7 leaves), then any whole bytes of one bit (a Kodak LS743 writes one). Returns
-    /// the padding and the whole bytes; the scan's reader refuses whole bytes after mixed bits,
-    /// which no camera seen writes. Whole bytes that mix bits, or differ from uniform bits before
-    /// them, are data left over.
+    /// Panasonic TS7 leaves). Returns them with the number of bytes read; whole bytes after those
+    /// are the rest of the interval, which the scan's reader looks at.
     pub(crate) fn finish(mut self) -> Result<(Fill, usize), StegoError> {
-        let spare = self.data.len() * 8 - self.bit;
-        let (partial, whole) = ((spare % 8) as u8, spare / 8);
+        let partial = (self.data.len() * 8 - self.bit) % 8;
         let mut bits = 0_u8;
         for _ in 0..partial {
             bits = (bits << 1) | self.bit()?;
         }
-        let fill = Fill::bits(bits, partial);
-        if whole == 0 {
-            return Ok((fill, 0));
-        }
-        let first = self.bit()?;
-        for _ in 1..whole * 8 {
-            if self.bit()? != first {
-                return Err(StegoError::Damaged(Damage::LeftOver));
-            }
-        }
-        match fill.uniform() {
-            _ if partial == 0 => Ok((Fill::bit(first), whole)),
-            Some(bit) if bit == first => Ok((Fill::bit(bit), whole)),
-            Some(_) => Err(StegoError::Damaged(Damage::LeftOver)),
-            None => Ok((fill, whole)),
-        }
+        Ok((Fill::bits(bits, partial as u8), self.bit / 8))
     }
+}
+
+/// The bit every whole byte of `rest` repeats, if the bytes are padding: all 0x00 or all 0xFF, and
+/// alike with the padding bits `fill` before them.
+pub(crate) fn whole_padding(rest: &[u8], fill: Fill) -> Option<u8> {
+    let bit = match rest.first()? {
+        0 => 0,
+        0xFF => 1,
+        _ => return None,
+    };
+    let alike = rest.iter().all(|byte| Some(byte) == rest.first());
+    (alike && (fill == Fill::NONE || fill.uniform() == Some(bit))).then_some(bit)
 }
 
 /// An interval's padding bits as the file has them, at most seven, first bit first. They sit in
@@ -286,11 +301,13 @@ impl Writer {
         }
     }
 
-    /// Pads the interval, then writes `count` whole bytes of the padding bit, as the file had.
-    pub(crate) fn pad_bytes(&mut self, count: usize) {
+    /// Pads the interval, then writes `coded` as it is: bytes the file had after the padding, with
+    /// their own stuffing.
+    pub(crate) fn as_found(&mut self, coded: &[u8]) {
         self.pad();
-        for _ in 0..count {
-            self.put(if self.fill.at(0) == 1 { 0xFF } else { 0 }, 8);
+        self.count += coded.len();
+        if !self.counting {
+            self.out.extend_from_slice(coded);
         }
     }
 
@@ -330,8 +347,8 @@ mod tests {
             for _ in 0..5 {
                 reader.bit().unwrap();
             }
-            let (padding, whole) = reader.finish().unwrap();
-            assert_eq!((padding, whole), (Fill::bits(bit * 0b111, 3), 0));
+            let (padding, read) = reader.finish().unwrap();
+            assert_eq!((padding, read), (Fill::bits(bit * 0b111, 3), 1));
             assert_eq!(padding.uniform(), Some(bit));
             let mut writer = Writer::with_capacity(1).padding(Fill::bit(bit));
             writer.put(0b10101, 5);
@@ -343,10 +360,10 @@ mod tests {
         for _ in 0..5 {
             reader.bit().unwrap();
         }
-        assert_eq!(reader.finish(), Ok((Fill::ONES, 1)));
+        assert_eq!(reader.finish(), Ok((Fill::bits(0b111, 3), 1)));
         let mut writer = Writer::with_capacity(4);
         writer.put(0b10101, 5);
-        writer.pad_bytes(1);
+        writer.as_found(&[0xFF, 0x00]);
         assert_eq!(writer.finish(), [0b1010_1111, 0xFF, 0x00]);
         // Mixed bits, as a Panasonic TS7 leaves them, come back as they are; a new length takes
         // the first of them, or repeats them.
@@ -370,32 +387,21 @@ mod tests {
             writer.put(data, length);
             assert_eq!(writer.finish(), [padded], "{length} bits of data");
         }
-        let left = [0b1010_1111, 0x12];
-        let mut reader = Reader::new(&left);
-        for _ in 0..5 {
-            reader.bit().unwrap();
-        }
-        assert_eq!(reader.finish(), Err(StegoError::Damaged(Damage::LeftOver)));
-        // Whole bytes after mixed bits come back with them, for the scan's reader to refuse;
-        // other bytes after them are left over, as after any padding.
-        for (after, answer) in [
-            (0xFF, Ok((Fill::bits(0b101, 3), 1))),
-            (0x12, Err(StegoError::Damaged(Damage::LeftOver))),
+        // Whole bytes after the padding are padding too when they repeat its bit, or any one bit
+        // after an interval that ends on a byte; anything else is data.
+        let ones = Fill::bits(0b111, 3);
+        for (rest, fill, answer) in [
+            (&[0xFF_u8, 0xFF][..], ones, Some(1)),
+            (&[0xFF], Fill::NONE, Some(1)),
+            (&[0, 0], Fill::NONE, Some(0)),
+            (&[0], ones, None),
+            (&[0xFF, 0], ones, None),
+            (&[0x12], ones, None),
+            (&[0xFF], Fill::bits(0b101, 3), None),
+            (&[], ones, None),
         ] {
-            let data = [0b1010_1101, after];
-            let mut reader = Reader::new(&data);
-            for _ in 0..5 {
-                reader.bit().unwrap();
-            }
-            assert_eq!(reader.finish(), answer);
+            assert_eq!(whole_padding(rest, fill), answer, "{rest:?} after {fill:?}");
         }
-        // So are whole bytes of the other bit after uniform ones.
-        let other = [0b1010_1111, 0x00];
-        let mut reader = Reader::new(&other);
-        for _ in 0..5 {
-            reader.bit().unwrap();
-        }
-        assert_eq!(reader.finish(), Err(StegoError::Damaged(Damage::LeftOver)));
         // No padding at all; a block that runs past the data is a file cut short.
         assert_eq!(Reader::new(&[]).finish(), Ok((Fill::NONE, 0)));
         assert_eq!(Fill::NONE.count(), 0);
@@ -408,14 +414,24 @@ mod tests {
     #[test]
     fn stuffing_and_restart_markers_are_removed_and_written_back() {
         let data = [0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56, 0xFF, 0xD1, 0x78];
-        let parts = intervals(&data).unwrap();
-        assert_eq!(parts, vec![vec![0x12, 0xFF, 0x34], vec![0x56], vec![0x78]]);
+        let parts = intervals(&data, 3).unwrap();
+        let clean: Vec<&[u8]> = parts.iter().map(|part| &part.data[..]).collect();
+        assert_eq!(clean, [&[0x12, 0xFF, 0x34][..], &[0x56], &[0x78]]);
+        let places: Vec<Range<usize>> = parts.iter().map(|part| part.place.clone()).collect();
+        assert_eq!(places, [0..4, 6..7, 9..10]);
+        // Two bytes of the first interval take three coded ones.
+        assert_eq!(coded_length(&data[..4], 2), 3);
+        // The last interval asked for ends at the next marker, whatever it is.
+        let first = intervals(&data, 1).unwrap();
+        assert_eq!((first.len(), first[0].place.clone()), (1, 0..4));
+        let odd = intervals(&[0x12, 0xFF, 0xD5, 0x34], 1).unwrap();
+        assert_eq!((odd.len(), odd[0].place.clone()), (1, 0..1));
         let mut w = Writer::with_capacity(16);
         for (i, part) in parts.iter().enumerate() {
             if i > 0 {
                 w.restart();
             }
-            for byte in part {
+            for byte in &part.data {
                 w.put(u32::from(*byte), 8);
             }
         }
@@ -424,7 +440,7 @@ mod tests {
 
     #[test]
     fn a_restart_marker_out_of_order_is_refused() {
-        assert!(intervals(&[0x12, 0xFF, 0xD1, 0x34]).is_err());
+        assert!(intervals(&[0x12, 0xFF, 0xD1, 0x34], 2).is_err());
     }
 
     #[test]
@@ -433,8 +449,8 @@ mod tests {
             let size = category(value);
             let mut w = Writer::with_capacity(4);
             w.amplitude(value, size);
-            let parts = intervals(&w.finish()).unwrap();
-            let mut r = Reader::new(&parts[0]);
+            let parts = intervals(&w.finish(), 1).unwrap();
+            let mut r = Reader::new(&parts[0].data);
             assert_eq!(r.amplitude(size).unwrap(), value, "value {value}");
         }
         // T.81 table F.1: categories of 1, 3, 4 and 1023.

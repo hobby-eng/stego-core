@@ -347,6 +347,24 @@ fn unknown_data_is_kept_as_found_and_a_video_a_second_picture_or_a_credential_re
     assert_eq!(Cover::new(both).err(), Some(StegoError::Signed));
 }
 
+/// Checks that `photo`, whose scan ends in `rest` after its last block, is written with its length
+/// and those bytes kept, says so, and is refused where nothing may be kept as found.
+fn rest_kept(photo: &[u8], rest: &[u8]) {
+    let cover = Cover::new(photo.to_vec()).unwrap();
+    assert_eq!(cover.writable(), Err(StegoError::Layout));
+    let notices = cover.notices(&Settings::default());
+    assert!(notices.contains(&Notice::KeptAsFound) && notices.contains(&Notice::SameLength));
+    assert_eq!(
+        fit(&[&cover], &strict(), &Content::text("c").unwrap(), None).err(),
+        Some(StegoError::TrailingData)
+    );
+    let new = written(photo.to_vec());
+    assert_eq!(new.len(), photo.len());
+    assert!(new != photo);
+    let end = photo.len() - 2;
+    assert_eq!(&new[end - rest.len()..end], rest);
+}
+
 #[test]
 fn a_restart_marker_after_the_last_interval_is_kept_whole_or_short() {
     // 320 × 240 at 4:4:4 is 1,200 MCUs: 120 intervals of 10, so 119 markers between them and
@@ -362,9 +380,9 @@ fn a_restart_marker_after_the_last_interval_is_kept_whole_or_short() {
     let new = written(with_marker(7));
     let end = primary_end(&new);
     assert_eq!(&new[end - 4..end], &[0xFF, 0xD7, 0xFF, 0xD9]);
-    assert_eq!(Cover::new(with_marker(0)).err(), Some(StegoError::Jpeg));
+    rest_kept(&with_marker(0), &[0xFF, 0xD0]);
     // Intervals of 7 leave the last one short, as DJI's and Insta360's interval of 65535 does:
-    // the marker after it is kept too, and one of the wrong number is refused.
+    // the marker after it is kept too. One of the wrong number is no habit seen: as found.
     let short = photo_bytes(320, 240, 46, 7);
     let end = primary_end(&short);
     let short_with = |n: u8| {
@@ -377,11 +395,11 @@ fn a_restart_marker_after_the_last_interval_is_kept_whole_or_short() {
     let new = written(short_with(3));
     let end = primary_end(&new);
     assert_eq!(&new[end - 4..end], &[0xFF, 0xD3, 0xFF, 0xD9]);
-    assert_eq!(Cover::new(short_with(4)).err(), Some(StegoError::Jpeg));
+    rest_kept(&short_with(4), &[0xFF, 0xD4]);
 }
 
 #[test]
-fn a_whole_byte_of_padding_is_kept_and_a_damaged_image_is_named() {
+fn bytes_after_the_padding_are_kept_and_a_damaged_image_is_named() {
     let main = photo_bytes(320, 240, 47, 0);
     let end = primary_end(&main);
     let before_end = |extra: &[u8]| {
@@ -418,22 +436,47 @@ fn a_whole_byte_of_padding_is_kept_and_a_damaged_image_is_named() {
         &new[new_end - 6..new_end],
         &[0xFF, 0x00, 0xFF, 0xD3, 0xFF, 0xD9]
     );
-    // Before a marker in the middle, a whole byte of padding is left over.
+    // Before a marker in the middle too, as a Galaxy S24 writes it after every eighth interval;
+    // there any other byte is left over.
     let first_marker = (scan_start(&short)..)
         .find(|&at| short[at] == 0xFF && short[at + 1] == 0xD0)
         .unwrap();
-    let mut middle = short[..first_marker].to_vec();
-    middle.extend([0xFF, 0x00]);
-    middle.extend(&short[first_marker..]);
+    let middle = |extra: &[u8]| {
+        let mut bytes = short[..first_marker].to_vec();
+        bytes.extend(extra);
+        bytes.extend(&short[first_marker..]);
+        bytes
+    };
+    let galaxy = middle(&[0xFF, 0x00]);
+    let new = written(galaxy.clone());
+    assert_eq!(new.len(), galaxy.len());
+    let marker = (scan_start(&new)..)
+        .find(|&at| new[at] == 0xFF && new[at + 1] == 0xD0)
+        .unwrap();
+    assert_eq!(&new[marker - 2..marker], &[0xFF, 0x00]);
+    assert!(
+        !Cover::new(galaxy)
+            .unwrap()
+            .notices(&strict())
+            .contains(&Notice::KeptAsFound)
+    );
     assert_eq!(
-        Cover::new(middle).err(),
+        Cover::new(middle(&[0x12])).err(),
         Some(StegoError::Damaged(Damage::LeftOver))
     );
-    // Any other byte after the last block is left over.
-    assert_eq!(
-        Cover::new(before_end(&[0x12])).err(),
-        Some(StegoError::Damaged(Damage::LeftOver))
-    );
+    // Anything else after the last block is kept as found, whatever its length: one byte (old
+    // Samsung phones with a Telechips processor), a log of the camera's (those of 2009 to 2011),
+    // bytes that look like restart markers, whole intervals too many.
+    let mut log = b"DEBUGINFALAWBLOG".to_vec();
+    log.extend((0..200_000_u32).flat_map(|i| [(i % 251) as u8, 0]));
+    log.extend([0xFF, 0x00, 0xFF, 0xD5, 0x12, 0xFF, 0xD5]);
+    for rest in [&[0x01][..], &[0, 0], &[0x12, 0xFF, 0x00], &log] {
+        rest_kept(&before_end(rest), rest);
+    }
+    let mut more = short[..short_end - 2].to_vec();
+    more.extend([0xFF, 0xD3, 0x12, 0x34, 0xFF, 0xD4, 0x56]);
+    more.extend(&short[short_end - 2..]);
+    rest_kept(&more, &[0xFF, 0xD3, 0x12, 0x34, 0xFF, 0xD4, 0x56]);
     // Coded data cut short before the end marker, and a file cut inside its coded data.
     let mut cut = main[..end - 66].to_vec();
     if cut.last() == Some(&0xFF) {

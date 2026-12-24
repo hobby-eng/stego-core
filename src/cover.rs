@@ -292,7 +292,7 @@ impl Cover {
     }
 
     /// Whether data or a field this crate does not follow is kept as found.
-    pub(crate) const fn as_found(&self) -> bool {
+    pub(crate) fn as_found(&self) -> bool {
         self.jpeg.as_found()
     }
 

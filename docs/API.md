@@ -351,7 +351,8 @@ Variants:
 
 - `CutShort`: The coded image ends before its last block, as a file cut short does.
 - `Corrupt`: The coded image holds a code that no block can have.
-- `LeftOver`: Bytes other than padding follow the last block of an interval.
+- `LeftOver`: Bytes other than padding follow a restart interval before the last: the blocks before them
+  were not read as they were written.
 
 Implements: `Clone`, `Copy`, `Debug`, `Eq`, `PartialEq`.
 
@@ -396,9 +397,9 @@ Variants:
 
 - `Jpeg`: The bytes are not a JPEG file this crate can parse.
 - `Damaged(Damage)`: The photo's coded image is damaged: it ends before its last block, holds a code no block
-  can have, or has bytes other than padding after a block. Other programs may still show it,
-  filling in or skipping what is wrong; writing is refused, since it could not be written
-  back as it is.
+  can have, or has bytes other than padding before a marker inside it. Other programs may
+  still show it, filling in or skipping what is wrong; writing is refused, since it could not
+  be written back as it is.
 - `JpegProfile`: A JPEG feature that is valid but not supported yet, such as progressive coding.
 - `TrailingData`: The photo holds data after its image, or a field, that the crate does not follow. Opening
   keeps such a photo as found (`crate::AfterImage::AsFound`); the strict setting

@@ -13,11 +13,12 @@ mod syntax;
 
 use crate::StegoError;
 use crate::memory::Sizes;
-use bits::{Fill, Reader, Writer, category};
+use bits::{Fill, MARKER, RESTART_CYCLE, RST0, Reader, Writer, category};
 use container::Container;
 pub(crate) use container::{Tail, Trailer};
 use edit::Patch;
 use huffman::Huffman;
+use std::ops::Range;
 pub(crate) use syntax::{COEFFICIENTS, Frame, ZIGZAG, past_zeros};
 use syntax::{Plan, Scan};
 
@@ -68,19 +69,44 @@ pub(crate) struct Jpeg {
 
 /// How a scan's intervals are padded: each interval's bits as the file has them (most encoders
 /// pad every interval alike; some phones' hardware pads each as it comes, DEVIATIONS.md J13, and a
-/// Panasonic TS7 leaves mixed bits, J15), and the whole bytes of padding after the scan's last
-/// block, which a few cameras write (a Kodak LS743, one). With them, the ZRL symbols some encoders
+/// Panasonic TS7 leaves mixed bits, J15), and what follows an interval's padding, kept byte for
+/// byte ([`Rest`]). With them, the ZRL symbols some encoders
 /// write right before a block's end (DEVIATIONS.md J14), which a reader skips and a writer puts
 /// back: per component, two bits a block (0 to 3 ZRLs), four blocks to a byte, empty for a
 /// component without any.
 #[derive(Clone)]
 struct Padding {
     fills: Vec<Fill>,
-    bytes: usize,
+    /// In the order of their intervals.
+    rests: Vec<Rest>,
+    /// Whether a restart marker follows the last interval, as some cameras (Samsung's) write.
+    terminal_restart: bool,
     zrls: Vec<Vec<u8>>,
 }
 
+/// Bytes between an interval's padding and the marker after it, which no decoder reads: whole
+/// bytes of padding (a Kodak LS743, DEVIATIONS.md J12; a Galaxy S24 after every eighth interval)
+/// or, after a scan's last interval, anything at all (old Samsung phones leave the log of their
+/// autofocus and white balance there, J16). They may tell something of the image or its length, so
+/// they are kept as found and the file keeps its length.
+#[derive(Clone)]
+struct Rest {
+    interval: usize,
+    /// Their place in the file.
+    place: Range<usize>,
+    /// Whether they are more than padding.
+    data: bool,
+}
+
 impl Padding {
+    /// The bytes of `file` after the padding of the interval `index`, none for most.
+    fn rest<'a>(&self, file: &'a [u8], index: usize) -> Option<&'a [u8]> {
+        let found = self
+            .rests
+            .binary_search_by_key(&index, |rest| rest.interval);
+        file.get(self.rests.get(found.ok()?)?.place.clone())
+    }
+
     /// The padding of the scan's interval `index`.
     fn fill(&self, index: usize) -> Fill {
         self.fills.get(index).copied().unwrap_or(Fill::ONES)
@@ -343,7 +369,7 @@ impl Jpeg {
         for (scan, padding) in self.plan.scans.iter().zip(&self.padding) {
             patches.push(Patch {
                 range: scan.entropy.clone(),
-                bytes: encode_scan(&self.plan.frame, scan, planes, padding)?,
+                bytes: encode_scan(&self.bytes, (&self.plan.frame, scan), planes, padding)?,
             });
         }
         Ok(patches)
@@ -375,14 +401,19 @@ impl Jpeg {
     }
 
     /// Whether a rewritten scan keeps the file as the camera writes it (`Layout`, `Metadata`).
-    /// Whole bytes of padding after a scan's last block, seen in one camera's file, keep the
-    /// length: whether their count follows where the last block ends is not known.
+    /// Bytes after an interval's padding keep the length: whether they follow where the last
+    /// block ends, or tell of the image's length, is not known.
     pub(crate) fn writable(&self) -> Result<(), StegoError> {
         self.container.writable()?;
-        if self.padding.iter().any(|padding| padding.bytes > 0) {
+        if self.rests().next().is_some() {
             return Err(StegoError::Layout);
         }
         Ok(())
+    }
+
+    /// Every scan's bytes after its intervals' padding.
+    fn rests(&self) -> impl Iterator<Item = &Rest> {
+        self.padding.iter().flat_map(|padding| &padding.rests)
     }
 
     /// Whether the camera leaves bytes of its memory in the file.
@@ -390,9 +421,9 @@ impl Jpeg {
         self.container.camera_memory()
     }
 
-    /// Whether data or a field this crate does not follow is kept as found.
-    pub(crate) const fn as_found(&self) -> bool {
-        self.container.as_found()
+    /// Whether data or a field this crate does not follow is kept as found, in a scan or outside.
+    pub(crate) fn as_found(&self) -> bool {
+        self.container.as_found() || self.rests().any(|rest| rest.data)
     }
 
     /// Whether the file holds nothing but its image and a basic header.
@@ -400,10 +431,10 @@ impl Jpeg {
         self.container.plain()
     }
 
-    /// Whether some region or field must keep its place or size; whole bytes of padding after a
-    /// scan's last block keep the length as well (see [`Self::writable`]).
+    /// Whether some region or field must keep its place or size; bytes after an interval's padding
+    /// keep the length as well (see [`Self::writable`]).
     pub(crate) fn must_keep_place(&self) -> bool {
-        self.container.must_keep_place() || self.padding.iter().any(|padding| padding.bytes > 0)
+        self.container.must_keep_place() || self.rests().next().is_some()
     }
 
     /// Whether a record after the image may check it (DEVIATIONS.md T3).
@@ -487,21 +518,14 @@ fn decode_scan(
     scan: &Scan,
     planes: &mut [Vec<i16>],
 ) -> Result<Padding, StegoError> {
-    let mut parts = bits::intervals(&bytes[scan.entropy.clone()])?;
+    let coded = &bytes[scan.entropy.clone()];
     let total = units(frame, scan);
     let per = if scan.restart == 0 {
         total
     } else {
         scan.restart
     };
-    // A marker after the last interval, whole (Samsung's phones) or not (DJI's and Insta360's
-    // cameras, whose interval of 65535 leaves a partial one in their photos), is kept when nothing
-    // follows it; `intervals` has checked its number.
-    if scan.terminal_restart
-        && (scan.restart == 0 || parts.pop().is_none_or(|last| !last.is_empty()))
-    {
-        return Err(StegoError::Jpeg);
-    }
+    let parts = bits::intervals(coded, total.div_ceil(per))?;
     if parts.len() != total.div_ceil(per) {
         return Err(StegoError::Jpeg);
     }
@@ -510,7 +534,8 @@ fn decode_scan(
     // Each interval's padding; one that ends on a byte boundary has none yet.
     let mut padding = Padding {
         fills: Vec::new(),
-        bytes: 0,
+        rests: Vec::new(),
+        terminal_restart: false,
         zrls: Vec::new(),
     };
     padding
@@ -519,7 +544,7 @@ fn decode_scan(
         .map_err(|_| StegoError::Memory)?;
     for (index, part) in parts.iter().enumerate() {
         let last = index + 1 == parts.len();
-        let mut reader = Reader::new(part);
+        let mut reader = Reader::new(&part.data);
         let mut predictions = vec![0_i32; scan.selectors.len()];
         for _ in 0..per.min(total - unit) {
             blocks_of(frame, scan, unit, &mut blocks);
@@ -548,18 +573,40 @@ fn decode_scan(
             unit += 1;
         }
         // Each interval keeps its own padding, so that intervals padded unlike, or with mixed
-        // bits, come back. Whole bytes of padding are kept after the scan's last block; after
-        // another, they are left over.
-        let (fill, bytes) = reader.finish()?;
+        // bits, come back.
+        let (mut fill, read) = reader.finish()?;
+        let start = part.place.start + bits::coded_length(&coded[part.place.clone()], read);
+        // A marker right after the last interval, whole (Samsung's phones) or not (DJI's and
+        // Insta360's cameras, whose interval of 65535 leaves a partial one in their photos), goes
+        // with a new length; anything else before the end of the scan is kept as found.
+        let mut end = if last { coded.len() } else { part.place.end };
+        let next = [MARKER, RST0 + (index % usize::from(RESTART_CYCLE)) as u8];
+        if last && scan.restart != 0 && coded[part.place.end..] == next {
+            padding.terminal_restart = true;
+            end = part.place.end;
+        }
+        if start < end {
+            let whole =
+                bits::whole_padding(&part.data[read..], fill).filter(|_| end == part.place.end);
+            // Before a marker in the middle only padding is a habit seen; data there means the
+            // blocks before it were not read as they were written.
+            if whole.is_none() && !last {
+                return Err(StegoError::Damaged(crate::Damage::LeftOver));
+            }
+            if let Some(bit) = whole.filter(|_| fill == Fill::NONE) {
+                fill = Fill::bit(bit);
+            }
+            padding
+                .rests
+                .try_reserve(1)
+                .map_err(|_| StegoError::Memory)?;
+            padding.rests.push(Rest {
+                interval: index,
+                place: scan.entropy.start + start..scan.entropy.start + end,
+                data: whole.is_none(),
+            });
+        }
         padding.fills.push(fill);
-        if bytes > 0 && !last {
-            return Err(StegoError::Damaged(crate::Damage::LeftOver));
-        }
-        // Whole bytes after mixed bits are not a habit seen: they could not be written again.
-        if bytes > 0 && fill.uniform().is_none() {
-            return Err(StegoError::NotReproducible);
-        }
-        padding.bytes = bytes;
     }
     // An interval without padding bits takes the padding before it, or the first there is.
     let mut previous = padding
@@ -620,35 +667,34 @@ fn decode_block(
 }
 
 fn encode_scan(
-    frame: &Frame,
-    scan: &Scan,
+    file: &[u8],
+    (frame, scan): (&Frame, &Scan),
     planes: &[&[i16]],
     padding: &Padding,
 ) -> Result<Vec<u8>, StegoError> {
     let size_hint = scan.entropy.len();
     let mut writer = Writer::with_capacity(size_hint + size_hint / 32).padding(padding.fill(0));
-    code_scan(frame, scan, planes, &mut writer, padding)?;
+    code_scan(file, (frame, scan), planes, &mut writer, padding)?;
     Ok(writer.finish())
 }
 
 /// The bytes `scan` codes to from `planes`, stuffing and markers included.
 fn scan_bytes(
-    frame: &Frame,
-    scan: &Scan,
+    file: &[u8],
+    (frame, scan): (&Frame, &Scan),
     planes: &[&[i16]],
     padding: &Padding,
 ) -> Result<usize, StegoError> {
     let mut writer = Writer::counter().padding(padding.fill(0));
-    code_scan(frame, scan, planes, &mut writer, padding)?;
+    code_scan(file, (frame, scan), planes, &mut writer, padding)?;
     Ok(writer.counted())
 }
 
 /// Codes every unit of `scan` from `planes` into `writer`, restart markers included, and
-/// each interval padded with its own bits and the scan's whole bytes of padding after its last
-/// block.
+/// each interval padded with its own bits and followed by the bytes `file` has after them.
 fn code_scan(
-    frame: &Frame,
-    scan: &Scan,
+    file: &[u8],
+    (frame, scan): (&Frame, &Scan),
     planes: &[&[i16]],
     writer: &mut Writer,
     padding: &Padding,
@@ -656,10 +702,15 @@ fn code_scan(
     let total = units(frame, scan);
     let mut predictions = vec![0_i32; scan.selectors.len()];
     let mut blocks = Vec::new();
+    let mut interval = 0;
     for unit in 0..total {
         if scan.restart != 0 && unit != 0 && unit % scan.restart == 0 {
+            if let Some(rest) = padding.rest(file, interval) {
+                writer.as_found(rest);
+            }
+            interval += 1;
             writer.restart();
-            writer.pad_with(padding.fill(unit / scan.restart));
+            writer.pad_with(padding.fill(interval));
             predictions.fill(0);
         }
         blocks_of(frame, scan, unit, &mut blocks);
@@ -674,10 +725,10 @@ fn code_scan(
             encode_block(writer, (dc, ac), &mut predictions[slot], source, zrls)?;
         }
     }
-    if padding.bytes > 0 {
-        writer.pad_bytes(padding.bytes);
+    if let Some(rest) = padding.rest(file, interval) {
+        writer.as_found(rest);
     }
-    if scan.terminal_restart {
+    if padding.terminal_restart {
         writer.restart();
     }
     Ok(())

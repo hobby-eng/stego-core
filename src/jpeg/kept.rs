@@ -145,7 +145,7 @@ impl Jpeg {
         let planes = planes(luma, chroma);
         let mut sum = 0;
         for (scan, padding) in self.plan.scans.iter().zip(&self.padding) {
-            sum += scan_bytes(&self.plan.frame, scan, &planes, padding)?;
+            sum += scan_bytes(&self.bytes, (&self.plan.frame, scan), &planes, padding)?;
         }
         Ok(sum)
     }
@@ -860,7 +860,8 @@ mod tests {
         let zrls = padding.zrls.clone();
         let scan = &jpeg.plan.scans[0];
         let planes: Vec<&[i16]> = owned.iter().map(Vec::as_slice).collect();
-        let coded = crate::jpeg::encode_scan(&jpeg.plan.frame, scan, &planes, &padding).unwrap();
+        let coded =
+            crate::jpeg::encode_scan(&bytes, (&jpeg.plan.frame, scan), &planes, &padding).unwrap();
         let habit = [
             &bytes[..scan.entropy.start],
             &coded,
@@ -898,7 +899,8 @@ mod tests {
             };
         }
         let planes: Vec<&[i16]> = jpeg.planes.iter().map(Vec::as_slice).collect();
-        let coded = crate::jpeg::encode_scan(&jpeg.plan.frame, scan, &planes, &padding).unwrap();
+        let coded =
+            crate::jpeg::encode_scan(&bytes, (&jpeg.plan.frame, scan), &planes, &padding).unwrap();
         let unlike = [
             &bytes[..scan.entropy.start],
             &coded,
