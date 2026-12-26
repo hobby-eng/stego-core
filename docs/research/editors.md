@@ -63,8 +63,9 @@ to some quality, most often 90. "Own" Huffman tables are made for the image (lib
   (Skia) use. They are the first candidates for an encoder that can be reproduced exactly.
 - **Apple Photos and Instagram** keep the standard Huffman tables but use quantization tables of
   their own (11 % and 0 % IJG), and Instagram writes restart markers in every file.
-- **Progressive output** comes mainly from GIMP (47 %) and Photoshop (17 %), so those cannot be
-  followed before progressive JPEG is supported.
+- **Progressive output** comes mainly from GIMP (47 %) and Photoshop (17 %). Both make their Huffman
+  tables for each scan, GIMP by libjpeg's method and Photoshop by its own order of equal counts;
+  stego-core makes both again since 24 December 2026 ([DEVIATIONS.md](../DEVIATIONS.md), J6).
 - **Mobile editors** (Snapseed, VSCO, PicsArt, BeautyPlus, Polarr, Camera360) often write IJG
   tables with standard Huffman tables, as Android's image library writes them, though not in most
   files of each: VSCO in 40 %, PicsArt in 50 %, Camera360's standard Huffman tables in 50 % (the
