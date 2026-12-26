@@ -350,9 +350,9 @@ pub(crate) struct Preview {
     block_start: usize,
     /// A Sony preview that is the same bytes as an MPF image, named through its APP1.
     pub(crate) mpf_alias: bool,
-    /// Whether the block is one whole JPEG; OM System's focus block is not.
+    /// Whether `range` is one whole JPEG; OM System's focus block is not.
     pub(crate) jpeg: bool,
-    /// The whole block.
+    /// The JPEG, or the whole block of a camera's own data.
     pub(crate) range: Range<usize>,
 }
 
@@ -770,9 +770,10 @@ impl Preview {
         Ok(vec![preview])
     }
 
-    /// The position the stored offset names.
-    pub(crate) const fn block_start(&self) -> usize {
-        self.block_start
+    /// The whole block that moves with the image: the preview and Sony's prefix before it. The
+    /// prefix of a preview named through an MPF image lies inside that image.
+    pub(crate) fn block(&self) -> Range<usize> {
+        self.block_start.min(self.range.start)..self.range.end
     }
 
     /// The patch of the offset field, when the preview moves against its base.

@@ -188,7 +188,7 @@ impl fmt::Display for StegoError {
                 "this kind of JPEG is not supported yet (only Huffman-coded JPEG with 8-bit samples)"
             }
             Self::TrailingData => {
-                "the photo carries data or a field the program does not follow, an outdated table of restart places, a record of an HDR image that is gone or several scans, which the strict setting refuses; choose another photo or a less strict setting"
+                "the photo carries data or a field the program does not follow, an outdated table of restart places, metadata (XMP) that describes images or lengths the file does not have, or several scans, which the strict setting refuses; choose another photo or a less strict setting"
             }
             Self::Metadata => {
                 "the photo's metadata points at data that is not where it says, or has a form the program does not know; choose another photo"

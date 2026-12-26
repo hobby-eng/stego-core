@@ -3,7 +3,7 @@
 
 #![allow(dead_code, reason = "each test crate uses some of the helpers")]
 
-use crate::photos::{TestRandom, password};
+use crate::photos::{TestRandom, password, photo_bytes};
 use stego_core::{Content, Cover, Reading, Secret, Settings, hide, reveal};
 
 pub const EOI: [u8; 2] = [0xFF, 0xD9];
@@ -205,4 +205,102 @@ pub fn sef_trailer(kind: u32, name: &[u8], value: &[u8]) -> Vec<u8> {
     sef.extend(24_u32.to_le_bytes());
     sef.extend(b"SEFT");
     sef
+}
+
+/// An EXIF block (little-endian) naming the camera and holding a MakerNote that `maker` builds
+/// from its own position in the block.
+pub fn exif_with_maker(make: &str, model: &str, maker: impl Fn(usize) -> Vec<u8>) -> Vec<u8> {
+    let (make, model) = (format!("{make}\0"), format!("{model}\0"));
+    let strings = 8 + 2 + 3 * 12 + 4;
+    let exif = (strings + make.len() + model.len()).next_multiple_of(2);
+    let maker_at = exif + 2 + 12 + 4;
+    let note = maker(maker_at);
+    let entry = |tiff: &mut Vec<u8>, tag: u16, kind: u16, count: usize, value: usize| {
+        tiff.extend(tag.to_le_bytes());
+        tiff.extend(kind.to_le_bytes());
+        tiff.extend((count as u32).to_le_bytes());
+        tiff.extend((value as u32).to_le_bytes());
+    };
+    let mut tiff = b"II\x2a\0\x08\0\0\0".to_vec();
+    tiff.extend(3_u16.to_le_bytes());
+    entry(&mut tiff, 0x010f, 2, make.len(), strings);
+    entry(&mut tiff, 0x0110, 2, model.len(), strings + make.len());
+    entry(&mut tiff, 0x8769, 4, 1, exif);
+    tiff.extend(0_u32.to_le_bytes());
+    tiff.extend(make.as_bytes());
+    tiff.extend(model.as_bytes());
+    tiff.resize(exif, 0);
+    tiff.extend(1_u16.to_le_bytes());
+    entry(&mut tiff, 0x927c, 7, note.len(), maker_at);
+    tiff.extend(0_u32.to_le_bytes());
+    tiff.extend(note);
+    let mut body = b"Exif\0\0".to_vec();
+    body.extend(tiff);
+    body
+}
+
+/// One container item: its type, its meaning and its other fields.
+pub fn item(mime: &str, semantic: &str, rest: &str) -> String {
+    format!(
+        "<rdf:li><Container:Item Item:Mime=\"{mime}\" Item:Semantic=\"{semantic}\" {rest}/></rdf:li>"
+    )
+}
+
+/// The APP1 body of an XMP packet with `items` in its container and `beside` after it.
+pub fn packet(items: &str, beside: &str) -> Vec<u8> {
+    format!(
+        "http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF \
+         xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+         xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" \
+         xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\" \
+         xmlns:Camera=\"http://ns.google.com/photos/1.0/camera/\"><Container:Directory><rdf:Seq>\
+         {items}</rdf:Seq></Container:Directory>{beside}</rdf:Description></rdf:RDF></x:xmpmeta>"
+    )
+    .into_bytes()
+}
+
+/// `main` with an XMP packet of the items that `items` gives for the main image's length, written
+/// with `width` digits.
+pub fn with_true_length(main: &[u8], width: usize, items: impl Fn(&str) -> String) -> Vec<u8> {
+    let body = |end: usize| packet(&items(&format!("{end:0width$}")), "");
+    let end = main.len() + 4 + body(0).len();
+    let bytes = with_segment(main, 0xE1, &body(end));
+    assert_eq!(bytes.len(), end, "the width holds the number");
+    bytes
+}
+
+/// A photo of the camera `make`, `model` whose preview follows the main image after the bytes that
+/// `gap` gives for where the main image ends.
+pub fn preview_after(make: &str, model: &str, gap: impl Fn(usize) -> Vec<u8>) -> Vec<u8> {
+    let (main, extra) = (photo_bytes(320, 240, 59, 0), photo_bytes(64, 48, 60, 0));
+    let exif = exif_body(make, model);
+    let mpf = 4 + mpf_body(0, &[(0, 0)]).len();
+    let primary = main.len() + 4 + exif.len() + mpf;
+    let gap = gap(primary);
+    let base = 2 + 4 + exif.len() + 4 + 4;
+    let offset = (primary + gap.len() - base) as u32;
+    let body = mpf_body(primary as u32, &[(offset, extra.len() as u32)]);
+    let photo = with_segment(&with_segment(&main, 0xE2, &body), 0xE1, &exif);
+    [photo, gap, extra].concat()
+}
+
+/// `main` as a Canon photo with `data` after its image, where the MakerNote's `0x0083` says that
+/// the original decision data starts, counted from the file's start.
+pub fn canon_decision(main: &[u8], data: &[u8]) -> Vec<u8> {
+    let note = |offset: u32| {
+        move |_: usize| {
+            let mut note = 1_u16.to_le_bytes().to_vec();
+            note.extend(0x0083_u16.to_le_bytes());
+            note.extend(4_u16.to_le_bytes());
+            note.extend(1_u32.to_le_bytes());
+            note.extend(offset.to_le_bytes());
+            note.extend(0_u32.to_le_bytes());
+            note
+        }
+    };
+    let photo = |offset: u32| {
+        let exif = exif_with_maker("Canon", "Canon EOS 50D", note(offset));
+        with_segment(main, 0xE1, &exif)
+    };
+    [&photo(photo(0).len() as u32)[..], data].concat()
 }

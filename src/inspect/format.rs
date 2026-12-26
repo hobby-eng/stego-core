@@ -55,6 +55,18 @@ pub enum Format {
 }
 
 impl Format {
+    /// The kind of still image or image sequence an ISO media brand names (HEIF, AVIF, JPEG XL);
+    /// none for a video's, an audio's or an unknown one.
+    pub(crate) fn of_picture_brand(brand: &[u8]) -> Option<Self> {
+        Some(match brand {
+            b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"hevm" | b"hevs"
+            | b"mif1" | b"msf1" => Self::Heif,
+            b"avif" | b"avis" | b"avio" => Self::Avif,
+            b"jxl " | b"JXL " => Self::JpegXl,
+            _ => return None,
+        })
+    }
+
     /// The name a host shows.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -156,13 +168,17 @@ fn iso(bytes: &[u8]) -> Format {
         .as_chunks::<4>()
         .0
         .iter()
-        .any(|brand| brand == b"avif" || brand == b"avis");
-    match bytes.get(8..12) {
-        Some(b"avif" | b"avis") => Format::Avif,
-        Some(b"mif1" | b"msf1") if names_avif => Format::Avif,
-        Some(b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"mif1" | b"msf1") => {
-            Format::Heif
-        }
+        .any(|brand| Format::of_picture_brand(brand) == Some(Format::Avif));
+    let major = bytes.get(8..12);
+    if let Some(picture) = major.and_then(Format::of_picture_brand) {
+        let general = matches!(major, Some(b"mif1" | b"msf1"));
+        return if general && names_avif {
+            Format::Avif
+        } else {
+            picture
+        };
+    }
+    match major {
         Some(b"crx ") => Format::Cr3,
         Some(b"M4A " | b"M4B " | b"M4P ") => Format::M4a,
         Some(b"qt  ") => Format::Mov,
@@ -244,6 +260,7 @@ mod tests {
             Format::Avif
         );
         assert_eq!(Format::of(&box_of(&[b"mif1", b"heic"])), Format::Heif);
+        assert_eq!(Format::of(&box_of(&[b"msf1", b"avio"])), Format::Avif);
         assert_eq!(Format::of(&box_of(&[b"crx ", b"isom"])), Format::Cr3);
         assert_eq!(Format::of(&box_of(&[b"M4A ", b"isom"])), Format::M4a);
         assert_eq!(Format::of(&box_of(&[b"qt  "])), Format::Mov);

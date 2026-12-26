@@ -467,9 +467,9 @@ impl Jpeg {
         self.container.as_found() || self.rests().any(|rest| rest.data)
     }
 
-    /// Whether XMP describes gain maps the file no longer has (DEVIATIONS.md H20).
-    pub(crate) const fn map_gone(&self) -> bool {
-        self.container.map_gone()
+    /// Whether an XMP container describes what the file does not have (DEVIATIONS.md H20).
+    pub(crate) const fn stale_items(&self) -> bool {
+        self.container.stale_items()
     }
 
     /// Whether the file holds nothing but its image and a basic header.

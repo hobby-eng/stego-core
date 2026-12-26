@@ -264,8 +264,9 @@ pub fn writable(&self) -> Result<(), StegoError>
 ```
 
 Whether a record of a new length can be written into this photo as far as its file goes:
-fails with `StegoError::Signed` when the camera's own image authentication is on (no
-setting writes it), with `StegoError::Layout` when the camera's layout after the image
+fails with `StegoError::Signed` when the camera's own image authentication is on, with
+`StegoError::Video` when XMP declares a video behind a fault or in a photo kept as found
+(no setting writes either), with `StegoError::Layout` when the camera's layout after the image
 cannot follow a new length, data or a field this crate does not follow is kept as found, a
 record after the image may check it, or whole bytes of padding follow the last block (such
 a photo is written with its length kept, `crate::Length`), and with
@@ -331,7 +332,9 @@ Fields:
 - `pub file_bytes: usize`: File size in bytes.
 - `pub extra_images: usize`: Images and data blocks the file holds besides the main one, kept byte for byte when it is
   written: MPF previews and gain maps, previews and blocks the EXIF block points at (OM
-  System's focus block, Sony's hidden block).
+  System's focus block, Sony's hidden block), each counted once however many fields point at
+  it. In a photo kept as found (`AfterImage::AsFound`) nothing was followed: the number is
+  what its MPF index declares, true or not.
 - `pub after_image: AfterImage`: What the file holds after its last image, kept byte for byte when it is written.
 - `pub camera_memory: bool`: The camera leaves bytes of its memory in its files: pieces of the photos it took before,
   at their own places. The photo it takes next holds pieces of this one in the same way,
@@ -1139,10 +1142,10 @@ Variants:
   and the end marker, whole bytes of padding after the last block),
   and keeps its length if one must, or is refused if it cannot. No field is rewritten but a
   true table of restart places. Refused: data or a field kept as found, a stale table of
-  restart places, gain maps that XMP describes and the file lacks, a photo of several scans
-  (`TrailingData`), a record after the image that
-  may check it (`SuspectRecord`). What the header holds without
-  pointing at anything (an unknown maker note or segment) stays byte for byte and is taken.
+  restart places, an XMP container that describes what the file lacks, a photo of several
+  scans (`TrailingData`), a record after the image that may check it (`SuspectRecord`). What
+  the header holds without pointing at anything (an unknown maker note or segment) stays byte
+  for byte and is taken.
   A promise about the layout, not about meaning: it does not show that no field binds the
   image.
 - `Always`: Every photo keeps its length; data this crate does not follow is kept as found.

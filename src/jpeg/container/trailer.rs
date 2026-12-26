@@ -295,21 +295,27 @@ fn photo_mechanic(bytes: &[u8], start: usize) -> Result<(), StegoError> {
 fn pixel_debug(tail: &[u8]) -> Result<(), StegoError> {
     const MAX_RECORDS: usize = 16;
     const MAX_NAME: usize = 24;
+    const NAME_END: &[u8] = b"Debug";
     let mut at = 0;
     let mut records = 0;
     let lengths = loop {
         if at == tail.len() {
             break records >= 3;
         }
-        let name = tail[at..]
+        // The length after a name may start with the byte of a letter, so the name ends where
+        // `Debug` does and not where the letters do.
+        let letters = tail[at..]
             .iter()
             .take(MAX_NAME)
             .take_while(|b| b.is_ascii_alphabetic())
             .count();
-        if records == MAX_RECORDS || !tail[at..at + name].ends_with(b"Debug") {
+        let name = tail[at..at + letters]
+            .windows(NAME_END.len())
+            .position(|w| w == NAME_END);
+        let Some(name) = name.filter(|_| records < MAX_RECORDS) else {
             break false;
-        }
-        at += name;
+        };
+        at += name + NAME_END.len();
         let Ok(length) = varint(tail, &mut at) else {
             break false;
         };
@@ -571,6 +577,33 @@ mod tests {
             read(&image, 0, (Some(b"OnePlus"), None), true),
             Err(StegoError::TrailingData)
         );
+    }
+
+    /// The first byte of a length may be the code of a letter: 65 is `A`, 97 is `a`.
+    #[test]
+    fn a_pixel_debug_length_that_looks_like_a_letter_is_no_part_of_the_name() {
+        for length in [64_usize, 65, 66, 90, 91, 96, 97, 98, 122, 123, 127, 128] {
+            let mut records = Vec::new();
+            for name in [&b"aecDebug"[..], b"gatmDebug", b"afDebug", b"awbDebug"] {
+                records.extend_from_slice(name);
+                match u8::try_from(length).unwrap() {
+                    low @ 0..128 => records.push(low),
+                    high => records.extend([high, 1]),
+                }
+                records.extend(std::iter::repeat_n(7, length));
+            }
+            assert_eq!(read_any(&records, 0), Ok(Trailer::PixelDebug), "{length}");
+            // A byte more or less, or another name, and nothing is known.
+            let unknown = Err(StegoError::TrailingData);
+            assert_eq!(read_any(&records[..records.len() - 1], 0), unknown);
+            records.push(7);
+            assert_eq!(read_any(&records, 0), unknown);
+            records.pop();
+            let at = records.len() - length - 9 - usize::from(length > 127);
+            assert_eq!(&records[at..at + 8], b"awbDebug");
+            records[at + 7] = b'h';
+            assert_eq!(read_any(&records, 0), unknown);
+        }
     }
 
     #[test]

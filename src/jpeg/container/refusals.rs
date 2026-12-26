@@ -4,14 +4,7 @@
 //! it reads.
 
 use super::{APP1, APP11, EOI, EXIF, SOS, preview};
-use crate::StegoError;
-
-/// Brands of an `ftyp` box that name a still image or an image sequence (HEIF, AVIF, JPEG XL)
-/// rather than a video.
-const PICTURE_BRANDS: [&[u8; 4]; 15] = [
-    b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs", b"mif1", b"msf1",
-    b"avif", b"avis", b"avio", b"jxl ", b"JXL ",
-];
+use crate::{Format, StegoError};
 
 /// Google's namespace of a second image in XMP (Lens Blur's unblurred original).
 const IMAGE_NS: &[u8] = b"=\"http://ns.google.com/photos/1.0/image/\"";
@@ -32,8 +25,7 @@ pub(super) fn media_box(data: &[u8]) -> Option<StegoError> {
                 .iter()
                 .all(|b| b.is_ascii_alphanumeric() || *b == b' ')
         {
-            let picture = PICTURE_BRANDS.iter().any(|known| brand == &known[..]);
-            return Some(if picture {
+            return Some(if Format::of_picture_brand(brand).is_some() {
                 StegoError::SecondPicture
             } else {
                 StegoError::Video
@@ -264,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn heif_sequences_are_pictures_and_other_brands_videos() {
+    fn both_readers_of_a_media_brand_name_the_same_kind() {
         let boxed = |brand: &[u8; 4]| {
             let mut out = vec![0, 0, 0, 24];
             out.extend_from_slice(b"ftyp");
@@ -272,10 +264,27 @@ mod tests {
             out.resize(24, 0);
             out
         };
-        for brand in [b"hevc", b"heis", b"avio", b"heic"] {
+        let heif = [
+            b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs", b"mif1",
+            b"msf1",
+        ];
+        let avif = [b"avif", b"avis", b"avio"];
+        let pictures = (heif.map(|b| (b, Format::Heif)).into_iter())
+            .chain(avif.map(|b| (b, Format::Avif)))
+            .chain([(b"jxl ", Format::JpegXl)]);
+        for (brand, kind) in pictures {
             assert_eq!(media_box(&boxed(brand)), Some(StegoError::SecondPicture));
+            assert_eq!(Format::of(&boxed(brand)), kind, "{brand:?}");
         }
-        assert_eq!(media_box(&boxed(b"isom")), Some(StegoError::Video));
+        for (brand, kind) in [
+            (b"isom", Format::Mp4),
+            (b"mp42", Format::Mp4),
+            (b"qt  ", Format::Mov),
+            (b"zzzz", Format::Mp4),
+        ] {
+            assert_eq!(media_box(&boxed(brand)), Some(StegoError::Video));
+            assert_eq!(Format::of(&boxed(brand)), kind, "{brand:?}");
+        }
         assert_eq!(media_box(b"nothing here"), None);
     }
 }

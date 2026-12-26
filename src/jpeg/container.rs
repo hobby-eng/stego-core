@@ -4,32 +4,32 @@
 //! A content credential, a video or a second large picture of the scene is refused. Details:
 //! docs/TECHNICAL.md, "Data after the image".
 
+mod mpf;
 mod placement;
 mod preview;
 mod refusals;
 mod restarts;
 mod trailer;
+mod xmp;
 
 use super::edit::{Patch, apply, moved};
 use super::syntax::{Plan, past_zeros};
 use crate::{RawReason, StegoError};
+use mpf::Mpf;
 use placement::Placement;
 use preview::Preview;
 use refusals::{declares_picture, holds_picture, media_box, signed};
 use restarts::RestartTable;
 use std::ops::Range;
 pub(crate) use trailer::Trailer;
+use xmp::{Items, Packet, PrimaryLength};
 
 const EXIF: &[u8] = b"Exif\0\0";
 const MPF: &[u8] = b"MPF\0";
 const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
-const CONTAINER_NS: &str = "http://ns.google.com/photos/1.0/container/item/";
-const CAMERA_NS: &str = "http://ns.google.com/photos/1.0/camera/";
+
 const MAX_IMAGES: usize = 32;
-const MAX_TAGS: usize = 64;
-const MP_ENTRY: usize = 16;
-const NUMBER_IMAGES: u16 = 0xb001;
-const ENTRIES: u16 = 0xb002;
+
 /// Rounds to settle a decimal length whose own width moves what it counts.
 const RELOCATION_STEPS: usize = 16;
 const APP1: u8 = 0xE1;
@@ -150,7 +150,7 @@ fn after_last_scan(segments: &[Segment]) -> bool {
         .is_some_and(|last| last + 1 < segments.len())
 }
 
-/// An image after the main one that the parser cannot read (progressive, 12-bit, damaged) is
+/// An image after the main one that the parser cannot read (arithmetic coding, 12-bit, damaged) is
 /// data the crate does not follow, kept as found; it is not the main image's fault.
 fn embedded(error: StegoError) -> StegoError {
     match error {
@@ -183,8 +183,17 @@ pub(crate) struct Container {
     restarts: Option<RestartTable>,
     /// Whether data or a field this crate does not follow is kept as found.
     as_found: bool,
-    /// Whether XMP describes gain maps the file no longer has (DEVIATIONS.md H20).
-    map_gone: bool,
+    /// Whether an XMP container describes what the file does not have: extra data with nothing
+    /// after the image, or another length of the main image (DEVIATIONS.md H20).
+    stale_items: bool,
+    /// Whether XMP has container items at all, whatever they say.
+    items: bool,
+    /// Whether XMP declares a video behind a fault, or in a photo kept as found
+    /// (DEVIATIONS.md H7, H22): the photo opens and reads, and every setting refuses to write into
+    /// it (`Video`).
+    late_video: bool,
+    /// Whether the main image's end marker ends the file.
+    image_only: bool,
     /// Images besides the main one that the MPF index of a photo kept as found declares.
     found_images: usize,
     /// Whether some region or field must keep its place or size ([`fixed`]).
@@ -201,38 +210,13 @@ pub(crate) struct Container {
     raw: Option<RawReason>,
 }
 
-/// An image of an MPF index: where its size and offset fields are, and its bytes.
-struct Image {
-    size_at: usize,
-    offset_at: usize,
-    range: Range<usize>,
-    /// The first entry's size that some cameras leave stale; kept as it was.
-    stale_size: bool,
-}
-
-struct Mpf {
-    /// The position MPF offsets count from: the index's byte-order mark.
-    base: usize,
-    little: bool,
-    images: Vec<Image>,
-}
-
-/// The decimal `Item:Length` of the primary image in an XMP container, and its segment.
-struct PrimaryLength {
-    text: Range<usize>,
-    segment_length_at: usize,
-    segment_length: usize,
-}
-
-/// An Ultra HDR (`GContainer`) directory as read from XMP.
-#[derive(Default)]
-struct Items {
-    primary_length: Vec<PrimaryLength>,
-    primary_seen: bool,
-    primary_padding: usize,
-    /// Each gain map's length and padding, in file order.
-    auxiliary: Vec<(usize, usize)>,
-    motion_video: bool,
+/// The XMP packet that `segment` holds.
+const fn packet(segment: &Segment) -> Packet {
+    Packet {
+        range: segment.body.start + XMP.len()..segment.body.end,
+        segment_length_at: segment.at,
+        segment_length: segment.length,
+    }
 }
 
 impl Container {
@@ -303,6 +287,14 @@ impl Container {
         };
         let camera = body(APP1, EXIF).map_or((None, None), |b| preview::camera(&bytes[b]));
         let camera = (camera.0.as_deref(), camera.1.as_deref());
+        // No fault stops the search for a video here: such a photo still opens and reads, as it
+        // did before, and nothing is written into it (DEVIATIONS.md H7, H22).
+        let mut items = Items::default();
+        for segment in segments {
+            if segment.marker == APP1 && bytes[segment.body.clone()].starts_with(XMP) {
+                items.read(bytes, &packet(segment), plan.end, true)?;
+            }
+        }
         let found_images = body(APP2, MPF)
             .and_then(|b| Mpf::declared(&bytes[b]))
             .map_or(0, |n| n.saturating_sub(1));
@@ -318,7 +310,10 @@ impl Container {
             tail,
             restarts: restart_table(bytes, plan, segments),
             as_found: true,
-            map_gone: false,
+            stale_items: false,
+            items: false,
+            late_video: items.motion_video || items.late_video,
+            image_only: after.is_empty(),
             found_images,
             fixed: fixed(bytes, plan, segments, false),
             after_scans: after_last_scan(segments),
@@ -336,11 +331,11 @@ impl Container {
         let mut camera = (None, None);
         let mut tables = None;
         let mut qualcomm = false;
-        // With nothing after the image, no field can point at data that moves: an EXIF or XMP
-        // block this crate cannot follow is then kept as it is.
+        // With nothing after the image, no field can point at data that moves: an EXIF block or
+        // XMP packet, or a part of one, that this crate cannot follow is then kept as it is.
         let tail_free = plan.end == bytes.len();
         for segment in segments {
-            let (marker, at, length) = (segment.marker, segment.at, segment.length);
+            let (marker, at) = (segment.marker, segment.at);
             let body = segment.body.clone();
             let data = &bytes[body.clone()];
             match marker {
@@ -371,24 +366,13 @@ impl Container {
                     // A preview that starts inside the image would move with the scan.
                     if previews
                         .iter()
-                        .any(|p| p.range.end > body.end && p.block_start() < plan.end)
+                        .any(|p| p.range.end > body.end && p.block().start < plan.end)
                     {
                         return Err(StegoError::Metadata);
                     }
                 }
                 APP1 if data.starts_with(XMP) => {
-                    let read = read_xmp(
-                        bytes,
-                        body.start + XMP.len()..body.end,
-                        (at, length),
-                        plan.end,
-                        &mut items,
-                    );
-                    if let Err(error) = read
-                        && !tail_free
-                    {
-                        return Err(error);
-                    }
+                    items.read(bytes, &packet(segment), plan.end, tail_free)?;
                 }
                 // OnePlus's Qualcomm camera debug records, which come with its buffer's rest.
                 APP4 if data.starts_with(b"Qualcomm Camera Debug") => qualcomm = true,
@@ -412,7 +396,7 @@ impl Container {
                 return Err(StegoError::SecondPicture);
             }
         }
-        let map_gone = tail_free && ranges.len() == 1 && items.forget_maps();
+        let stale_items = tail_free && items.forget_absent();
         let end = items.end(&ranges, bytes.len())?;
         let camera = (camera.0.as_deref(), camera.1.as_deref());
         let rest = placement::last_sector_rest(bytes.len(), end);
@@ -485,7 +469,10 @@ impl Container {
             tail,
             restarts: restart_table(bytes, plan, segments),
             as_found: false,
-            map_gone,
+            stale_items,
+            items: items.any,
+            late_video: items.late_video,
+            image_only: tail_free,
             found_images: 0,
             fixed,
             after_scans: after_last_scan(segments),
@@ -501,12 +488,15 @@ impl Container {
     }
 
     /// Whether a rewritten scan keeps the file as the camera writes it: `Signed` when the camera's
-    /// own image authentication is on, `Metadata` when Apple's table of restart places has a form
-    /// not known, `Layout` when the layout after the image cannot follow a new length or is kept
-    /// as found.
+    /// own image authentication is on, `Video` when XMP declares a video behind a fault or in
+    /// a photo kept as found, `Metadata` when Apple's table of restart places has a form not known, `Layout` when
+    /// the layout after the image cannot follow a new length or is kept as found. The unchanged
+    /// photo's own check when it is opened asks none of it ([`Self::write`]).
     pub(crate) const fn writable(&self) -> Result<(), StegoError> {
         if self.authenticated {
             Err(StegoError::Signed)
+        } else if self.late_video {
+            Err(StegoError::Video)
         } else if matches!(self.restarts, Some(RestartTable::Unknown)) {
             Err(StegoError::Metadata)
         } else if self.writable {
@@ -521,10 +511,10 @@ impl Container {
         self.as_found
     }
 
-    /// Whether XMP describes gain maps the file no longer has: kept as it is, and refused by the
-    /// strict setting (DEVIATIONS.md H20).
-    pub(crate) const fn map_gone(&self) -> bool {
-        self.map_gone
+    /// Whether an XMP container describes what the file does not have: kept as it is, and refused
+    /// by the strict setting (DEVIATIONS.md H20).
+    pub(crate) const fn stale_items(&self) -> bool {
+        self.stale_items
     }
 
     /// Whether the file holds nothing but its image and a basic header: no extra image, preview,
@@ -533,12 +523,11 @@ impl Container {
     pub(crate) fn plain(&self) -> bool {
         self.mpf.is_none()
             && self.previews.is_empty()
-            && self.primary_length.is_empty()
+            && !self.items
             && self.placement.is_none()
             && self.restarts.is_none()
             && !self.as_found
-            && !self.map_gone
-            && self.tail == Tail::None
+            && self.image_only
             && self.writable
             && !self.after_scans
     }
@@ -588,12 +577,27 @@ impl Container {
         matches!(self.restarts, Some(RestartTable::Stale))
     }
 
-    /// Images and blocks besides the main one: MPF entries and what the EXIF block points at; for
-    /// a photo kept as found, what its MPF index declares.
+    /// Images and blocks besides the main one: the MPF images and what the EXIF block points at,
+    /// each counted once however many fields name it; for a photo kept as found, the number its MPF
+    /// index declares.
     pub(crate) fn extra_images(&self) -> usize {
-        self.mpf.as_ref().map_or(0, |m| m.images.len() - 1)
-            + self.previews.len()
-            + self.found_images
+        let mut known: Vec<Range<usize>> = Vec::with_capacity(self.previews.len());
+        for block in self.previews.iter().map(Preview::block) {
+            if !known.contains(&block) {
+                known.push(block);
+            }
+        }
+        // An MPF image may be the whole of such a block or the JPEG inside it.
+        let indexed = self.mpf.as_ref().map_or(0, |mpf| {
+            mpf.images[1..]
+                .iter()
+                .filter(|image| {
+                    !known.contains(&image.range)
+                        && self.previews.iter().all(|p| p.range != image.range)
+                })
+                .count()
+        });
+        known.len() + indexed + self.found_images
     }
 
     /// The file with the `patches` of its scans applied, every field that points at moved data
@@ -610,10 +614,7 @@ impl Container {
         let mut stable = false;
         for _ in 0..RELOCATION_STEPS {
             let new_primary = moved(primary_end, &patches)?;
-            let mut replacements = Vec::new();
-            for primary in &self.primary_length {
-                replacements.extend(primary.replacements(new_primary)?);
-            }
+            let replacements = xmp::follow(&self.primary_length, new_primary)?;
             let unchanged = patches.len() - scans == replacements.len()
                 && patches[scans..]
                     .iter()
@@ -663,81 +664,6 @@ impl Container {
     }
 }
 
-impl PrimaryLength {
-    /// The new decimal text and, when its width changes, the new segment length.
-    fn replacements(&self, value: usize) -> Result<Vec<Patch>, StegoError> {
-        let text = value.to_string().into_bytes();
-        let length = self
-            .segment_length
-            .checked_sub(self.text.len())
-            .and_then(|n| n.checked_add(text.len()))
-            .and_then(|n| u16::try_from(n).ok())
-            .ok_or(StegoError::Metadata)?;
-        let mut replacements = vec![Patch {
-            range: self.text.clone(),
-            bytes: text,
-        }];
-        if usize::from(length) != self.segment_length {
-            replacements.push(Patch {
-                range: self.segment_length_at..self.segment_length_at + 2,
-                bytes: length.to_be_bytes().to_vec(),
-            });
-        }
-        Ok(replacements)
-    }
-}
-
-impl Items {
-    /// Forgets the gain maps of a file that has none left, and says whether XMP described any. An
-    /// editor that drops them can leave their lengths there; with nothing after the image they
-    /// point at nothing, and no new length of the image makes them any falser (DEVIATIONS.md H20).
-    fn forget_maps(&mut self) -> bool {
-        let described = !self.auxiliary.is_empty();
-        if described {
-            self.auxiliary.clear();
-            self.primary_padding = 0;
-        }
-        described
-    }
-
-    /// One past the last image and its padding, checking each declared gain map against the
-    /// images found.
-    fn end(&self, ranges: &[Range<usize>], file_length: usize) -> Result<usize, StegoError> {
-        if self.auxiliary.is_empty() {
-            if self.primary_padding != 0 && ranges.len() != 1 {
-                return Err(StegoError::Metadata);
-            }
-            return ranges
-                .last()
-                .ok_or(StegoError::Metadata)?
-                .end
-                .checked_add(self.primary_padding)
-                .filter(|n| *n <= file_length)
-                .ok_or(StegoError::Metadata);
-        }
-        if self.auxiliary.len() != ranges.len() - 1 {
-            return Err(StegoError::Metadata);
-        }
-        let mut end = ranges[0]
-            .end
-            .checked_add(self.primary_padding)
-            .ok_or(StegoError::Metadata)?;
-        for ((length, padding), range) in self.auxiliary.iter().zip(&ranges[1..]) {
-            if range.start != end || range.len() != *length {
-                return Err(StegoError::Metadata);
-            }
-            end = range
-                .end
-                .checked_add(*padding)
-                .ok_or(StegoError::Metadata)?;
-        }
-        if end > file_length {
-            return Err(StegoError::Metadata);
-        }
-        Ok(end)
-    }
-}
-
 /// Whether the gaps between the blocks after the main image are blank: they move with the blocks,
 /// and only blank ones may.
 fn gaps_blank(bytes: &[u8], ranges: &[Range<usize>]) -> bool {
@@ -770,7 +696,7 @@ fn physical_ranges(
                 return Err(StegoError::Metadata);
             }
         }
-        ranges.push(reference.range.clone());
+        ranges.push(reference.block());
     }
     ranges.sort_unstable_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
     let mut covered_end = 0;
@@ -786,8 +712,12 @@ fn physical_ranges(
         if pair[1].start < pair[0].end {
             return Err(StegoError::Metadata);
         }
-        // A data block that is not an image (OM System's focus block) has its own checks.
-        if previews.iter().any(|p| !p.jpeg && p.range == pair[1]) {
+        // A block that is not one image (OM System's focus block, a Sony preview behind its
+        // prefix) has its own checks.
+        if previews
+            .iter()
+            .any(|p| p.block() == pair[1] && (!p.jpeg || p.block() != p.range))
+        {
             continue;
         }
         let auxiliary = Plan::read(&bytes[pair[1].clone()]).map_err(embedded)?;
@@ -795,252 +725,17 @@ fn physical_ranges(
             return Err(StegoError::Metadata);
         }
     }
-    // A preview's named start (Sony's prefix) may not lie in another image.
+    // Nothing else may lie in the prefix of a preview (Sony's).
     for reference in previews {
-        if ranges
+        let prefix = reference.block().start..reference.range.start;
+        if previews
             .iter()
-            .any(|range| range.end <= reference.range.start && reference.block_start() < range.end)
+            .any(|p| p.range.start < prefix.end && prefix.start < p.range.end && !prefix.is_empty())
         {
             return Err(StegoError::Metadata);
         }
     }
     Ok(ranges)
-}
-
-impl Mpf {
-    /// The number of images the MPF index `data` declares, the rest of it unchecked.
-    fn declared(data: &[u8]) -> Option<usize> {
-        let little = match data.get(..2)? {
-            b"II" => true,
-            b"MM" => false,
-            _ => return None,
-        };
-        let ifd = number32(data, 4, little).ok()? as usize;
-        let count = usize::from(number16(data, ifd, little).ok()?).min(MAX_TAGS);
-        (0..count).find_map(|i| {
-            let at = ifd + 2 + i * 12;
-            (number16(data, at, little).ok()? == NUMBER_IMAGES)
-                .then(|| number32(data, at + 8, little).ok())
-                .flatten()
-                .map(|n| (n as usize).min(MAX_IMAGES))
-        })
-    }
-
-    /// The MPF index at `bytes[base..end]` (CIPA DC-007): offsets count from `base`, the first
-    /// image is the main one and ends at `primary_end`; every other image is one whole JPEG.
-    fn read(bytes: &[u8], base: usize, end: usize, primary_end: usize) -> Result<Self, StegoError> {
-        let data = bytes.get(base..end).ok_or(StegoError::Metadata)?;
-        let little = match data.get(..2) {
-            Some(b"II") => true,
-            Some(b"MM") => false,
-            _ => return Err(StegoError::Metadata),
-        };
-        if number16(data, 2, little)? != 42 {
-            return Err(StegoError::Metadata);
-        }
-        let ifd = number32(data, 4, little)? as usize;
-        let count = usize::from(number16(data, ifd, little)?);
-        if count > MAX_TAGS {
-            return Err(StegoError::Metadata);
-        }
-        let mut image_count = None;
-        let mut entries = None;
-        for i in 0..count {
-            let at = ifd + 2 + i * 12;
-            let tag = number16(data, at, little)?;
-            let kind = number16(data, at + 2, little)?;
-            let length = number32(data, at + 4, little)? as usize;
-            let value = number32(data, at + 8, little)? as usize;
-            if tag == NUMBER_IMAGES
-                && (kind != 4 || length != 1 || image_count.replace(value).is_some())
-            {
-                return Err(StegoError::Metadata);
-            }
-            if tag == ENTRIES && (kind != 7 || entries.replace((length, value)).is_some()) {
-                return Err(StegoError::Metadata);
-            }
-        }
-        let count = image_count.ok_or(StegoError::Metadata)?;
-        let (length, offset) = entries.ok_or(StegoError::Metadata)?;
-        if !(1..=MAX_IMAGES).contains(&count)
-            || length != count * MP_ENTRY
-            || offset.checked_add(length).is_none_or(|v| v > data.len())
-        {
-            return Err(StegoError::Metadata);
-        }
-        let mut images = Vec::with_capacity(count);
-        for i in 0..count {
-            let at = offset + i * MP_ENTRY;
-            let size = number32(data, at + 4, little)? as usize;
-            let relative = number32(data, at + 8, little)? as usize;
-            let (start, finish) = if i == 0 {
-                if relative != 0 {
-                    return Err(StegoError::Metadata);
-                }
-                // The main image ends where its scan says, whatever its stale size field says.
-                (0, primary_end)
-            } else {
-                let start = base.checked_add(relative).ok_or(StegoError::Metadata)?;
-                (start, start.checked_add(size).ok_or(StegoError::Metadata)?)
-            };
-            if (i != 0 && size < 4)
-                || finish > bytes.len()
-                || bytes.get(start..start + 2) != Some(&[255, 216])
-                || bytes.get(finish - 2..finish) != Some(&[255, 217])
-            {
-                return Err(StegoError::Metadata);
-            }
-            images.push(Image {
-                size_at: base + at + 4,
-                offset_at: base + at + 8,
-                range: start..finish,
-                stale_size: i == 0 && size != primary_end,
-            });
-        }
-        Ok(Self {
-            base,
-            little,
-            images,
-        })
-    }
-
-    /// The size and offset fields of every image, rewritten where the scans moved them;
-    /// `primary_end` is the main image's new end.
-    fn relocate(
-        &self,
-        bytes: &[u8],
-        patches: &[Patch],
-        primary_end: usize,
-        fields: &mut Vec<Patch>,
-    ) -> Result<(), StegoError> {
-        let base = moved(self.base, patches)?;
-        for (i, image) in self.images.iter().enumerate() {
-            let start = moved(image.range.start, patches)?;
-            let end = if i == 0 {
-                primary_end
-            } else {
-                moved(image.range.end, patches)?
-            };
-            let size = u32::try_from(end - start).map_err(|_| StegoError::Metadata)?;
-            let offset = if i == 0 {
-                0
-            } else {
-                u32::try_from(start.checked_sub(base).ok_or(StegoError::Metadata)?)
-                    .map_err(|_| StegoError::Metadata)?
-            };
-            for (at, value) in [(image.size_at, size), (image.offset_at, offset)] {
-                if at == image.size_at && image.stale_size {
-                    continue;
-                }
-                let encoded = if self.little {
-                    value.to_le_bytes()
-                } else {
-                    value.to_be_bytes()
-                };
-                if bytes[at..at + 4] != encoded {
-                    fields.push(Patch {
-                        range: at..at + 4,
-                        bytes: encoded.to_vec(),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The Ultra HDR directory of one XMP packet: the primary image, gain maps and motion videos.
-/// Any other item with a length is refused.
-fn read_xmp(
-    bytes: &[u8],
-    range: Range<usize>,
-    segment: (usize, usize),
-    primary_end: usize,
-    items: &mut Items,
-) -> Result<(), StegoError> {
-    let packet = std::str::from_utf8(&bytes[range.clone()]).map_err(|_| StegoError::Metadata)?;
-    // OM System packets end with one NUL outside the XML.
-    let text = packet.strip_suffix('\0').unwrap_or(packet);
-    // Every node takes source bytes, so the packet's length bounds the tree; no DTD expands it.
-    let nodes_limit = u32::try_from(text.len() + 1).map_err(|_| StegoError::Metadata)?;
-    let document = roxmltree::Document::parse_with_options(
-        text,
-        roxmltree::ParsingOptions {
-            allow_dtd: false,
-            nodes_limit,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| StegoError::Metadata)?;
-    for node in document.descendants().filter(roxmltree::Node::is_element) {
-        // Older Pixel files declare their video outside the container, as an attribute or an
-        // element of the camera namespace.
-        let video = |name| {
-            node.attribute((CAMERA_NS, name)) == Some("1")
-                || (node.tag_name().namespace() == Some(CAMERA_NS)
-                    && node.tag_name().name() == name
-                    && node.text().map(str::trim) == Some("1"))
-        };
-        if video("MicroVideo") || video("MotionPhoto") {
-            items.motion_video = true;
-        }
-        let semantic = node.attribute((CONTAINER_NS, "Semantic"));
-        let length = node
-            .attributes()
-            .find(|a| a.namespace() == Some(CONTAINER_NS) && a.name() == "Length");
-        let padding = node
-            .attribute((CONTAINER_NS, "Padding"))
-            .map(decimal)
-            .transpose()?
-            .unwrap_or(0);
-        let mime = node.attribute((CONTAINER_NS, "Mime"));
-        match semantic {
-            Some("Primary") => {
-                if std::mem::replace(&mut items.primary_seen, true) || mime != Some("image/jpeg") {
-                    return Err(StegoError::Metadata);
-                }
-                items.primary_padding = padding;
-                if let Some(length) = length {
-                    let value = decimal(length.value())?;
-                    let span = length.range_value();
-                    if &text[span.clone()] != length.value() || (value != 0 && value != primary_end)
-                    {
-                        return Err(StegoError::Metadata);
-                    }
-                    if value != 0 {
-                        items.primary_length.push(PrimaryLength {
-                            text: range.start + span.start..range.start + span.end,
-                            segment_length_at: segment.0,
-                            segment_length: segment.1,
-                        });
-                    }
-                }
-            }
-            Some("MotionPhoto") => items.motion_video = true,
-            Some("GainMap") => {
-                let value = decimal(length.ok_or(StegoError::Metadata)?.value())?;
-                if !items.primary_seen
-                    || value == 0
-                    || items.auxiliary.len() >= MAX_IMAGES - 1
-                    || mime != Some("image/jpeg")
-                {
-                    return Err(StegoError::Metadata);
-                }
-                items.auxiliary.push((value, padding));
-            }
-            _ if length.is_some() || padding != 0 => return Err(StegoError::TrailingData),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// A decimal of at most ten digits.
-fn decimal(text: &str) -> Result<usize, StegoError> {
-    if text.is_empty() || text.len() > 10 || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(StegoError::Metadata);
-    }
-    text.parse().map_err(|_| StegoError::Metadata)
 }
 
 fn number16(bytes: &[u8], at: usize, little: bool) -> Result<u16, StegoError> {
@@ -1082,7 +777,10 @@ mod tests {
             tail: Tail::Trailer(Trailer::OnePlusBuffer),
             restarts: None,
             as_found: false,
-            map_gone: false,
+            stale_items: false,
+            items: false,
+            late_video: false,
+            image_only: false,
             found_images: 0,
             fixed: true,
             after_scans: false,

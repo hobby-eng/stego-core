@@ -89,6 +89,11 @@ pub fn password(text: &str) -> Password {
 /// [`photo`] whose left half is one flat grey, where some cost models price every change as
 /// impossible.
 pub fn half_flat(width: u16, height: u16, seed: u64) -> Cover {
+    Cover::new(half_flat_bytes(width, height, seed, 0)).unwrap()
+}
+
+/// The bytes of [`half_flat`], with restart markers every `restart` MCUs (0 for none).
+pub fn half_flat_bytes(width: u16, height: u16, seed: u64, restart: u16) -> Vec<u8> {
     let mut noise = TestRandom(seed);
     let mut pixels = vec![0_u8; usize::from(width) * usize::from(height) * 3];
     noise.fill(&mut pixels).unwrap();
@@ -105,8 +110,12 @@ pub fn half_flat(width: u16, height: u16, seed: u64) -> Cover {
         }
     }
     let mut bytes = Vec::new();
-    Encoder::new(&mut bytes, 90)
+    let mut encoder = Encoder::new(&mut bytes, 90);
+    if restart > 0 {
+        encoder.set_restart_interval(restart);
+    }
+    encoder
         .encode(&pixels, width, height, ColorType::Rgb)
         .unwrap();
-    Cover::new(bytes).unwrap()
+    bytes
 }

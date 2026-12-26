@@ -181,6 +181,21 @@ fn the_strict_setting_writes_only_what_it_follows_and_keeps_a_length_that_must_s
         hidden(&cover, &strict).err(),
         Some(StegoError::TrailingData)
     );
+    // The room, the fit and the notices say the same before writing, under either setting.
+    let content = Content::text("a").unwrap();
+    assert!(cover.capacity(&Settings::default()).max_bytes > 0);
+    assert!(fit(&[&cover], &Settings::default(), &content, None).is_ok());
+    assert!(
+        cover
+            .notices(&Settings::default())
+            .contains(&Notice::StaleRestartPlaces)
+    );
+    assert_eq!(cover.capacity(&strict).max_bytes, 0);
+    assert_eq!(
+        fit(&[&cover], &strict, &content, None).err(),
+        Some(StegoError::TrailingData)
+    );
+    assert!(cover.notices(&strict).is_empty());
     let mut unknown = photo_bytes(320, 240, 68, 0);
     unknown.extend(b"\x01\x02vendor data of a kind not known");
     let cover = Cover::new(unknown).unwrap();

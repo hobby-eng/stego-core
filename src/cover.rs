@@ -85,7 +85,9 @@ pub struct PhotoInfo {
     pub file_bytes: usize,
     /// Images and data blocks the file holds besides the main one, kept byte for byte when it is
     /// written: MPF previews and gain maps, previews and blocks the EXIF block points at (OM
-    /// System's focus block, Sony's hidden block).
+    /// System's focus block, Sony's hidden block), each counted once however many fields point at
+    /// it. In a photo kept as found ([`AfterImage::AsFound`]) nothing was followed: the number is
+    /// what its MPF index declares, true or not.
     pub extra_images: usize,
     /// What the file holds after its last image, kept byte for byte when it is written.
     pub after_image: AfterImage,
@@ -254,8 +256,9 @@ impl Cover {
     }
 
     /// Whether a record of a new length can be written into this photo as far as its file goes:
-    /// fails with [`StegoError::Signed`] when the camera's own image authentication is on (no
-    /// setting writes it), with [`StegoError::Layout`] when the camera's layout after the image
+    /// fails with [`StegoError::Signed`] when the camera's own image authentication is on, with
+    /// [`StegoError::Video`] when XMP declares a video behind a fault or in a photo kept as found
+    /// (no setting writes either), with [`StegoError::Layout`] when the camera's layout after the image
     /// cannot follow a new length, data or a field this crate does not follow is kept as found, a
     /// record after the image may check it, or whole bytes of padding follow the last block (such
     /// a photo is written with its length kept, [`crate::Length`]), and with
@@ -358,7 +361,7 @@ impl Cover {
         let unfollowed = strict
             && (self.as_found()
                 || self.restarts_stale()
-                || self.jpeg.map_gone()
+                || self.jpeg.stale_items()
                 || self.jpeg.several_scans());
         let suspect = strict && self.suspect_record();
         match self.writable() {
