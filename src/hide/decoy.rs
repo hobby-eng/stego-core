@@ -6,7 +6,7 @@ use super::{Written, record};
 use crate::StegoError;
 use crate::algorithm::model::Costs;
 use crate::coding::{Coder, write_binary, write_coins, write_hidden};
-use crate::cover::{Cover, most_bits, recommended_bits, room_bits};
+use crate::cover::{Cover, most_bits, room_bits};
 use crate::keys::Keys;
 use crate::progress::Step;
 use crate::random::Random;
@@ -41,8 +41,10 @@ pub(crate) fn write_decoy(
     let movable = sites.movable(jpeg, luma, rule)?;
     let limit = most_bits(movable);
     // Padded within the room that fit and capacity promise; the writers' limit only refuses.
-    let padded = recommended_bits(sites.nonzero_ac, run.decoy_rate, room_bits(movable));
-    let body = decoy_body(pair.decoy_part.len(), padded)?;
+    let planned = run
+        .decoy_bits
+        .unwrap_or_else(|| run.settings.rate.record_bits(sites.nonzero_ac));
+    let body = decoy_body(pair.decoy_part.len(), planned.min(room_bits(movable)))?;
     let bits = record_bits(body);
     if bits > limit {
         return Err(StegoError::MessageLong);

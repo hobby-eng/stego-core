@@ -123,7 +123,8 @@ impl Tuning {
         },
     ];
 
-    /// Reads comma-separated `KEY=VALUE` pairs; an empty text is the default. Keys:
+    /// Reads comma-separated `KEY=VALUE` pairs; an empty text is the default, and an empty field
+    /// says nothing. Keys:
     /// - `mul0`, `mul12`, `mul21`: how many times dearer a move that creates or removes a zero,
     ///   that takes a one to two, or a two to one, is; a decimal above 0 and up to 1000, with at
     ///   most three digits after the point;

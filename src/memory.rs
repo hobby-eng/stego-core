@@ -215,7 +215,8 @@ pub(crate) fn bound(sizes: Sizes) -> u64 {
 }
 
 /// What a set's job takes: every photo's part held through the whole job, and the largest rest of
-/// one photo's job or of a stretch of `work`, which run one after another.
+/// one photo's job or of a stretch of its passwords, whose work factors are `works`: they run one
+/// after another.
 #[cfg_attr(
     not(target_arch = "wasm32"),
     allow(
@@ -223,13 +224,34 @@ pub(crate) fn bound(sizes: Sizes) -> u64 {
         reason = "a browser module checks a set's memory before a job"
     )
 )]
-fn need(parts: impl IntoIterator<Item = Memory>, work: WorkFactor) -> u64 {
-    let (mut kept, mut rest) = (0_u64, u64::from(work.memory_kib()) * 1024);
+pub(crate) fn need(
+    parts: impl IntoIterator<Item = Memory>,
+    works: impl IntoIterator<Item = WorkFactor>,
+) -> u64 {
+    let stretches = works.into_iter().map(|w| u64::from(w.memory_kib()) * 1024);
+    let (mut kept, mut rest) = (0_u64, stretches.max().unwrap_or(0));
     for part in parts {
         kept = kept.saturating_add(part.photo);
         rest = rest.max(part.total.saturating_sub(part.photo));
     }
     kept.saturating_add(rest)
+}
+
+/// The parts of the job that gives a set of `photos` one more: the set's photos are only read,
+/// and `added` is the new photo's own, held while they are read ([`reading`]) and then written and
+/// checked ([`job`]).
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    allow(
+        dead_code,
+        reason = "a browser module checks a set's memory before a job"
+    )
+)]
+pub(crate) fn extension(
+    photos: impl IntoIterator<Item = Sizes>,
+    added: Memory,
+) -> impl Iterator<Item = Memory> {
+    photos.into_iter().map(reading).chain([added])
 }
 
 /// Whether a set's job ([`need`]) fits a browser module, which cannot recover from a failed
@@ -238,8 +260,11 @@ fn need(parts: impl IntoIterator<Item = Memory>, work: WorkFactor) -> u64 {
 /// tell the photos the host already holds from the memory still free, nor read the room after
 /// isolation.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn fits_browser(parts: impl IntoIterator<Item = Memory>, work: WorkFactor) -> bool {
-    need(parts, work) <= BROWSER_MEMORY
+pub(crate) fn fits_browser(
+    parts: impl IntoIterator<Item = Memory>,
+    works: impl IntoIterator<Item = WorkFactor>,
+) -> bool {
+    need(parts, works) <= BROWSER_MEMORY
 }
 
 #[cfg(test)]
@@ -348,25 +373,34 @@ mod tests {
         let (gib, stretch) = (1_u64 << 30, 128_u64 << 20);
         let work = WorkFactor::default();
         assert_eq!(
-            need([part(gib, 2 * gib), part(gib / 2, gib)], work),
+            need([part(gib, 2 * gib), part(gib / 2, gib)], [work]),
             5 * gib / 2
         );
         // Kept parts add up, the rests do not: 1 + 1 GiB kept and a 1.5 GiB rest.
         assert_eq!(
-            need([part(gib, 2 * gib), part(gib, 5 * gib / 2)], work),
+            need([part(gib, 2 * gib), part(gib, 5 * gib / 2)], [work]),
             7 * gib / 2
         );
         // The stretch is a rest of its own, run while the photos are held.
-        assert_eq!(need([part(gib, gib)], work), gib + stretch);
-        assert_eq!(need([], work), stretch);
-        // A browser module takes a set up to 3 GiB.
-        assert!(
-            need(
-                [part(BROWSER_MEMORY - stretch, BROWSER_MEMORY - stretch)],
-                work
-            ) <= BROWSER_MEMORY
+        assert_eq!(need([part(gib, gib)], [work]), gib + stretch);
+        assert_eq!(need([], [work]), stretch);
+        // Of two passwords the one with the larger stretch counts, whichever comes first.
+        let larger = WorkFactor::new(0, 1).unwrap();
+        for works in [[work, larger], [larger, work]] {
+            assert_eq!(
+                need([], works),
+                u64::from(larger.memory_kib()) * 1024,
+                "{larger:?}"
+            );
+        }
+        assert!(larger.memory_kib() > work.memory_kib());
+        // A browser module takes a set up to 3 GiB, and not a byte more.
+        let photo = BROWSER_MEMORY - stretch;
+        assert_eq!(need([part(photo, photo)], [work]), BROWSER_MEMORY);
+        assert_eq!(
+            need([part(photo + 1, photo + 1)], [work]),
+            BROWSER_MEMORY + 1
         );
-        assert!(need([part(BROWSER_MEMORY, BROWSER_MEMORY)], work) > BROWSER_MEMORY);
         // A 37-megapixel photo is taken under any settings; the 150-megapixel one is not.
         let middle = Sizes {
             file: 2_848_064,

@@ -166,6 +166,28 @@ impl SiteRule {
     }
 }
 
+/// Refuses with [`StegoError::HuffmanTable`] a photo whose luminance table cannot code what `rule`
+/// does: a rule that changes runs of zeros changes the symbols around each move too, so it needs a
+/// table that codes every run and size. A photo under another rule only loses the single moves
+/// its table lacks.
+pub(crate) fn check_table(jpeg: &Jpeg, rule: SiteRule) -> Result<(), StegoError> {
+    if rule.changes_runs() && !jpeg.luma_table_complete() {
+        return Err(StegoError::HuffmanTable);
+    }
+    Ok(())
+}
+
+/// How many sites of a photo a record may change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Moves {
+    /// The sites with an allowed direction, and under [`SiteRule::Ones10`] the tenth of each
+    /// block's ones it opens by price. The room of a photo and the writers' checks count these; a
+    /// site that can never change carries nothing.
+    pub movable: usize,
+    /// Those that may go either way, the ones a rule opens by price left out.
+    pub two_way: usize,
+}
+
 /// The sites of a photo under one rule, in raster order of the full luminance blocks.
 pub(crate) struct Sites {
     /// Indexes into the luminance plane, which admission keeps below 2^32 coefficients.
@@ -202,19 +224,15 @@ impl Sites {
     }
 
     /// Allowed directions `(plus, minus)` of every site of the original `luma`, before the ones
-    /// that [`Sites::open_ones`] opens. A rule that changes runs of zeros changes the symbols
-    /// around each move too, so it needs a table that codes every run and size, and fails with
-    /// [`StegoError::HuffmanTable`] on a photo whose table does not.
+    /// that [`Sites::open_ones`] opens. Fails as [`check_table`] does.
     pub(crate) fn directions(
         &self,
         jpeg: &Jpeg,
         luma: &[i16],
         rule: SiteRule,
     ) -> Result<Vec<(bool, bool)>, StegoError> {
+        check_table(jpeg, rule)?;
         if rule.changes_runs() {
-            if !jpeg.luma_table_complete() {
-                return Err(StegoError::HuffmanTable);
-            }
             return Ok(self
                 .positions
                 .iter()
@@ -243,17 +261,29 @@ impl Sites {
             .collect())
     }
 
-    /// The sites a record may change in `luma`: those with an allowed direction, and under
-    /// [`SiteRule::Ones10`] the tenth of each block's ones it opens by price. The room of a photo
-    /// and the writers' checks count these; a site that can never change carries nothing.
+    /// The sites a record may change in `luma`.
+    pub(crate) fn moves(
+        &self,
+        jpeg: &Jpeg,
+        luma: &[i16],
+        rule: SiteRule,
+    ) -> Result<Moves, StegoError> {
+        let directions = self.directions(jpeg, luma, rule)?;
+        let [movable, _] = self.movable_by(luma, rule, &directions, |_| false);
+        Ok(Moves {
+            movable,
+            two_way: directions.iter().filter(|&&(up, down)| up && down).count(),
+        })
+    }
+
+    /// [`Moves::movable`] of `luma`.
     pub(crate) fn movable(
         &self,
         jpeg: &Jpeg,
         luma: &[i16],
         rule: SiteRule,
     ) -> Result<usize, StegoError> {
-        let directions = self.directions(jpeg, luma, rule)?;
-        Ok(self.movable_by(luma, rule, &directions, |_| false)[0])
+        self.moves(jpeg, luma, rule).map(|moves| moves.movable)
     }
 
     /// [`Sites::movable`] counted apart for the rest of the sites and those `outside` marks:

@@ -1,5 +1,6 @@
 //! Hiding: the message is split over the photos, each photo gets its record, and the new files
-//! are returned only after the whole set reads back with every password and the same SHA-256.
+//! are returned only after all of them were opened again and the set gave every message back under
+//! its password with the same SHA-256.
 
 mod decoy;
 mod nested;
@@ -98,8 +99,12 @@ pub(crate) fn check_carriers(covers: &[&Cover], settings: &Settings) -> Result<(
 
 /// Hides `secret` (and in a mode with a decoy, `decoy`) in `covers`. A mode with a decoy also
 /// takes a lone message, written in its form, so that such a file looks like one with a secret
-/// behind it. Fails for a wrong request, a message that doesn't fit, or new files that don't read
-/// back exactly ([`StegoError::Verification`]).
+/// behind it; the standard mode takes one message and refuses a second
+/// ([`StegoError::DecoyChoice`]). Before it returns, every new file is opened again and the set
+/// read with each password. In a k-of-n set reading passes over a photo whose part does not open
+/// when the others are enough, so that shows the message whole, not every photo's own part. Fails
+/// for a wrong request, a message that doesn't fit, or new files that don't give the messages back
+/// exactly ([`StegoError::Verification`]).
 pub fn hide(
     covers: &[&Cover],
     settings: &Settings,
@@ -153,13 +158,9 @@ fn hiding(
     // largest stretch of its passwords, is refused before any work.
     #[cfg(target_arch = "wasm32")]
     {
-        let stretch = [Some(secret), decoy]
-            .into_iter()
-            .flatten()
-            .map(|given| given.password.work())
-            .max_by_key(|work| work.memory_kib())
-            .unwrap_or_default();
-        if !crate::memory::fits_browser(covers.iter().map(|c| c.memory(settings)), stretch) {
+        let given = [Some(secret), decoy].into_iter().flatten();
+        let works = given.map(|given| given.password.work());
+        if !crate::memory::fits_browser(covers.iter().map(|c| c.memory(settings)), works) {
             return Err(StegoError::Memory);
         }
     }
@@ -327,7 +328,7 @@ fn finish(
             chroma_changes: original.chroma_changes(cover),
             notices: crate::notice::written(original, cover),
             free_changes: w.free,
-            bits_per_nonzero_ac: w.coded_bits as f64 / w.nonzero_ac.max(1) as f64,
+            bits_per_nonzero_ac: bits_per_nonzero_ac(w.coded_bits, w.nonzero_ac),
             secret: RecordReport {
                 part: index,
                 parts: total,
@@ -430,6 +431,12 @@ pub(crate) fn limit_bits(
     Ok(most_bits(sites.movable(cover.jpeg(), luma, rule)?))
 }
 
+/// The coded rate a report gives: `bits` over the photo's non-zero AC coefficients. Without any
+/// there is no rate, and the number is the bits themselves ([`FileReport::bits_per_nonzero_ac`]).
+pub(crate) fn bits_per_nonzero_ac(bits: usize, nonzero_ac: usize) -> f64 {
+    bits as f64 / nonzero_ac.max(1) as f64
+}
+
 /// The report of one record before its part number and password work are filled in.
 pub(crate) const fn record(
     layer: Layer,
@@ -496,6 +503,17 @@ mod tests {
         }
         let length = u16::try_from(table.len() + 2).unwrap().to_be_bytes();
         [&photo[..2], &[0xFF, 0xEA], &length[..], &table, &photo[2..]].concat()
+    }
+
+    #[test]
+    fn a_coded_rate_without_coefficients_is_the_bits_themselves() {
+        for (nonzero_ac, rate) in [(0, 832.0), (1, 832.0), (3_328, 0.25)] {
+            assert_eq!(
+                bits_per_nonzero_ac(832, nonzero_ac).to_bits(),
+                f64::to_bits(rate),
+                "{nonzero_ac}"
+            );
+        }
     }
 
     #[test]

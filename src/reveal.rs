@@ -27,9 +27,11 @@ pub enum Reading {
     Nothing,
     /// Parts opened but others are missing: add the other photos of the set.
     Incomplete {
-        /// Parts found.
+        /// Different parts found: a photo and its copy, or two photos made for one number, count
+        /// once.
         found: usize,
-        /// Parts in the set.
+        /// Different parts that give the message: every part of a message cut over its photos, k
+        /// of a k-of-n set, however many photos that set has.
         needed: usize,
     },
     /// The whole message.
@@ -78,13 +80,17 @@ impl Revealed {
 }
 
 /// Opens what `password` protects in `covers`, in any order. Fails with [`StegoError::Carriers`]
-/// for no photos or too many, or [`StegoError::Crypto`] when key derivation fails.
+/// for no photos or too many, [`StegoError::Memory`] when the system refuses the memory of the
+/// stretch or the message, or in the WebAssembly build when the job would pass 3 GiB, and
+/// [`StegoError::Crypto`] when key derivation fails. In a [`crate::strict`] job also with
+/// [`StegoError::NotGuaranteed`], when a page a secret goes in, those of `password` included,
+/// lacks a protection. What reading finds, or does not, is a [`Reading`], never an error.
 pub fn reveal(covers: &[&Cover], password: &Password) -> Result<Reading, StegoError> {
     reveal_monitored(covers, password, &Unmonitored)
 }
 
 /// [`reveal`], telling `monitor` where it is and stopping with [`StegoError::Stopped`] when the
-/// host asks.
+/// host asks; fails otherwise as [`reveal`] does.
 pub fn reveal_monitored(
     covers: &[&Cover],
     password: &Password,
@@ -114,7 +120,7 @@ pub(crate) fn reading(
 }
 
 /// Opens the secret of the nested mode: what `inner` protects inside the decoys that `outer`
-/// opens in `covers`. Fails as [`reveal`] does.
+/// opens in `covers`. Fails as [`reveal`] does, for either password.
 pub fn reveal_behind(
     covers: &[&Cover],
     outer: &Password,
@@ -124,7 +130,7 @@ pub fn reveal_behind(
 }
 
 /// [`reveal_behind`], telling `monitor` where it is and stopping with [`StegoError::Stopped`]
-/// when the host asks.
+/// when the host asks; fails otherwise as [`reveal`] does.
 pub fn reveal_behind_monitored(
     covers: &[&Cover],
     outer: &Password,
@@ -223,7 +229,7 @@ fn check_memory(covers: &[&Cover], work: WorkFactor) -> Result<(), StegoError> {
     let parts = covers
         .iter()
         .map(|c| crate::memory::reading(c.jpeg().sizes()));
-    if crate::memory::fits_browser(parts, work) {
+    if crate::memory::fits_browser(parts, [work]) {
         Ok(())
     } else {
         Err(StegoError::Memory)

@@ -14,6 +14,7 @@ const groups = [
   ["known_answers", 14],
   ["round_trip", 4],
   ["memory_limit", 1],
+  ["growth_limit", 3],
   ["strict_mode", 1],
 ];
 

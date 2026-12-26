@@ -83,7 +83,9 @@ pub struct Membership {
     pub issued: u16,
 }
 
-/// What [`extend`] did.
+/// What [`extend`] did: the new photo's place in its set or sets, and its report. Unlike
+/// [`crate::HideReport`] and [`crate::ReadReport`] it does not say whether the job's memory stayed
+/// locked; a host that needs that runs the job in [`crate::strict`], which refuses otherwise.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExtendReport {
     /// The new photo's place in the set of the password given first.
@@ -227,10 +229,40 @@ impl Source {
     }
 }
 
+/// The settings the new photo is written under: the caller's, in the mode of the records the set's
+/// photos hold at `layer` and with no threshold, which the set brings along. The room, the memory
+/// and the writing all take these, never the caller's mode.
+const fn effective(layer: Layer, settings: &Settings) -> Settings {
+    Settings {
+        mode: if matches!(layer, Layer::Standard) {
+            Mode::Standard
+        } else {
+            Mode::Decoy
+        },
+        needed: None,
+        ..*settings
+    }
+}
+
+/// Refuses with [`StegoError::Memory`] a set that a browser module cannot hold with the new
+/// photo, whose own part of the job is `added`, and the largest stretch of the passwords given: a
+/// failed allocation there ends the module.
+#[cfg(target_arch = "wasm32")]
+fn check_memory(addition: &Addition<'_>, added: crate::memory::Memory) -> Result<(), StegoError> {
+    let passwords = [Some(addition.password), addition.behind];
+    let works = passwords.into_iter().flatten().map(Password::work);
+    let photos = addition.photos.iter().map(|cover| cover.jpeg().sizes());
+    if crate::memory::fits_browser(crate::memory::extension(photos, added), works) {
+        Ok(())
+    } else {
+        Err(StegoError::Memory)
+    }
+}
+
 /// Gives a k-of-n set a further photo. `settings` supplies the cost model, site rule, threads and
-/// the rate a decoy is padded to; mode and threshold come from the set. Fails when the photos are
-/// wrong or are not one set that can grow, when the new photo has no room, or when it doesn't
-/// read back with the others.
+/// the rate a decoy is padded to; mode and threshold come from the set, whatever `settings` name.
+/// Fails when the photos are wrong or are not one set that can grow, when the new photo cannot be
+/// written or has no room, or when it doesn't read back with the others.
 pub fn extend(
     addition: &Addition<'_>,
     settings: &Settings,
@@ -271,27 +303,11 @@ fn extending(
     if photos.iter().any(|given| given.sha256() == photo.sha256()) {
         return Err(StegoError::DuplicatePhoto);
     }
-    photo.writable_with(settings)?;
-    // A browser module cannot recover from a failed allocation: a set too large for it, with the
-    // largest stretch of its passwords, is refused before any work.
+    // What the set's own mode does not change, before the set is read.
+    photo.layout_with(settings)?;
+    settings.check_tuning()?;
     #[cfg(target_arch = "wasm32")]
-    {
-        let stretch = [Some(addition.password), addition.behind]
-            .into_iter()
-            .flatten()
-            .map(Password::work)
-            .max_by_key(|work| work.memory_kib())
-            .unwrap_or_default();
-        if !crate::memory::fits_browser(
-            photos
-                .iter()
-                .map(|c| crate::memory::reading(c.jpeg().sizes()))
-                .chain([photo.memory(settings)]),
-            stretch,
-        ) {
-            return Err(StegoError::Memory);
-        }
-    }
+    check_memory(addition, crate::memory::reading(photo.jpeg().sizes()))?;
     let front = Source::read(photos, addition.password, read)?;
     // A secret is behind this decoy only if it sits in photos of this very set, so the second
     // password is tried on the set's own photos and on no other: every copy of every part,
@@ -336,6 +352,11 @@ fn extending(
             Some((password, source))
         }
     };
+    // The kind of the set's records is known now, and with it the rule and the memory of writing.
+    let settings = effective(front.layer, settings);
+    photo.writable_with(&settings)?;
+    #[cfg(target_arch = "wasm32")]
+    check_memory(addition, photo.memory(&settings))?;
     let (front_part, front_place) = front.join(addition.place)?;
     let behind_part = behind
         .as_ref()
@@ -343,8 +364,8 @@ fn extending(
         .transpose()?;
     let written = write(
         addition,
-        settings,
-        (front.layer, &front_part),
+        &settings,
+        &front_part,
         &behind_part,
         random,
         monitor,
@@ -394,12 +415,12 @@ fn secret_beside(
     Ok(false)
 }
 
-/// Writes the new photo: the set's part in the kind of record the set uses, and the secret's
-/// part behind it when one was asked for.
+/// Writes the new photo under the [`effective`] settings: the set's part in the kind of record
+/// the set uses, and the secret's part behind it when one was asked for.
 fn write(
     addition: &Addition<'_>,
     settings: &Settings,
-    (layer, part): (Layer, &[u8]),
+    part: &[u8],
     behind: &Option<(Plain, Membership)>,
     random: &mut dyn Random,
     monitor: &dyn Monitor,
@@ -407,19 +428,10 @@ fn write(
     let photo = addition.photo;
     Meter::start(monitor, Step::Stretch, (0, 1), 0)?;
     let keys = Keys::derive(addition.password, photo.context())?;
-    if layer == Layer::Standard {
-        let settings = Settings {
-            mode: Mode::Standard,
-            needed: None,
-            ..*settings
-        };
-        return write_standard(photo, &keys, &Run::of(&settings, monitor), part, random);
+    let run = Run::of(settings, monitor);
+    if settings.mode == Mode::Standard {
+        return write_standard(photo, &keys, &run, part, random);
     }
-    let settings = Settings {
-        mode: Mode::Decoy,
-        needed: None,
-        ..*settings
-    };
     let secret_keys = addition
         .behind
         .filter(|_| behind.is_some())
@@ -435,7 +447,7 @@ fn write(
             .as_ref()
             .zip(behind.as_ref().map(|(part, _)| part.as_slice())),
     };
-    write_decoy(photo, &Run::of(&settings, monitor), &pair, random)
+    write_decoy(photo, &run, &pair, random)
 }
 
 /// The report of the written photo.
@@ -470,9 +482,136 @@ fn describe(
             chroma_changes: addition.photo.chroma_changes(new),
             notices: crate::notice::written(addition.photo, new),
             free_changes: written.free,
-            bits_per_nonzero_ac: written.coded_bits as f64 / written.nonzero_ac.max(1) as f64,
+            bits_per_nonzero_ac: crate::hide::bits_per_nonzero_ac(
+                written.coded_bits,
+                written.nonzero_ac,
+            ),
             secret,
             decoy,
         },
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test code")]
+mod tests {
+    use super::*;
+    use crate::memory::{BROWSER_MEMORY, Memory, Sizes, extension, job, need, reading};
+    use crate::{CostModel, SiteRule, Tuning, WorkFactor};
+
+    /// A photo of whole MCUs at 4:4:4 or 4:2:0, a file of `file` bytes.
+    const fn sizes(width: u64, height: u64, full_chroma: bool, file: u64) -> Sizes {
+        let luma = width * height;
+        Sizes {
+            file,
+            coefficients: if full_chroma { luma * 3 } else { luma * 3 / 2 },
+            luma,
+            positions: luma / 64 * 63,
+        }
+    }
+
+    /// The new photo's own part of the job under `settings`, `nonzero_ac` of its coefficients
+    /// being sites of a rule that keeps zeros.
+    fn written(sizes: Sizes, nonzero_ac: u64, settings: &Settings) -> Memory {
+        let sites = if settings.rule().changes_runs() {
+            sizes.positions
+        } else {
+            nonzero_ac
+        };
+        job(sizes, sites, nonzero_ac, settings)
+    }
+
+    /// What the four jobs take in bytes: while the set is read, by the caller's mode, and by the
+    /// mode of the set's records. The figures were computed apart from this code, from the
+    /// formulas of docs/TECHNICAL.md (Memory).
+    #[test]
+    fn a_set_s_growth_is_measured_by_the_mode_of_its_records() {
+        let sized = |width, height| sizes(width, height, false, width * height / 4);
+        let new = sized(8000, 6000);
+        let full = SiteRule::Full;
+        let default = Settings::default();
+        let separate = Settings {
+            mode: Mode::Separate,
+            site_rule: full,
+            tuning: Tuning::parse("loop=1").unwrap(),
+            ..default
+        };
+        let colour = (
+            vec![sizes(4000, 3000, true, 2_000_000); 2],
+            sizes(8000, 6000, true, 10_000_000),
+        );
+        let rows = [
+            (
+                colour,
+                separate,
+                Layer::Standard,
+                [813_877_013, 3_296_864_513, 3_145_664_513],
+            ),
+            (
+                (vec![sized(6000, 4000); 27], new),
+                default,
+                Layer::Decoy,
+                [3_060_073_101, 3_113_130_914, 3_261_968_413],
+            ),
+            (
+                (vec![sized(8000, 5344); 15], new),
+                default,
+                Layer::Decoy,
+                [3_033_571_764, 3_202_921_276, 3_235_467_076],
+            ),
+            (
+                (vec![sized(8000, 5344); 14], new),
+                Settings {
+                    site_rule: full,
+                    ..default
+                },
+                Layer::Decoy,
+                [2_864_972_739, 4_154_897_739, 3_066_868_051],
+            ),
+        ];
+        let work = WorkFactor::default();
+        for (((photos, new), named, layer, expected), fits) in
+            rows.into_iter().zip([true, false, false, true])
+        {
+            let total = |added| need(extension(photos.iter().copied(), added), [work]);
+            let own = effective(layer, &named);
+            let found = [
+                total(reading(new)),
+                total(written(new, 4_800_000, &named)),
+                total(written(new, 4_800_000, &own)),
+            ];
+            assert_eq!(found, expected);
+            assert_eq!(found[2] <= BROWSER_MEMORY, fits);
+            // Every photo of these sets can be opened alone, and every set can be read.
+            assert!(found[0] <= BROWSER_MEMORY);
+        }
+    }
+
+    #[test]
+    fn the_caller_s_mode_and_threshold_change_nothing_in_a_set_s_growth() {
+        for layer in [Layer::Standard, Layer::Decoy] {
+            let settings = |mode, needed| {
+                let named = Settings {
+                    mode,
+                    needed,
+                    site_rule: SiteRule::Full,
+                    cost_model: CostModel::Uerd,
+                    ..Settings::default()
+                };
+                effective(layer, &named)
+            };
+            let expected = settings(Mode::Standard, None);
+            for mode in [Mode::Decoy, Mode::Nested, Mode::Separate] {
+                assert_eq!(settings(mode, Some(3)), expected);
+            }
+            assert_eq!(expected.needed, None);
+            assert_eq!(expected.cost_model, CostModel::Uerd);
+            // The caller's rule counts where the set's mode has a choice of rule.
+            let rule = match layer {
+                Layer::Decoy => SiteRule::Grow1,
+                _ => SiteRule::Full,
+            };
+            assert_eq!(expected.rule(), rule);
+        }
     }
 }

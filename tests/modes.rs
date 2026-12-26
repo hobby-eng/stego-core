@@ -204,6 +204,38 @@ fn the_separate_secret_and_its_decoy_open_with_their_own_passwords() {
 }
 
 #[test]
+fn every_mode_takes_a_lone_message_and_only_the_standard_mode_refuses_a_second() {
+    let cover = photo(800, 600, 9);
+    let (key, other) = (
+        password("the first password"),
+        password("the second password"),
+    );
+    let (one, two) = (Content::text("a").unwrap(), Content::text("b").unwrap());
+    for mode in Mode::ALL {
+        let settings = Settings {
+            mode,
+            ..Settings::default()
+        };
+        assert!(fit(&[&cover], &settings, &one, None).is_ok(), "{mode:?}");
+        assert!(
+            write(&cover, &settings, ("a", &key), None).is_ok(),
+            "{mode:?}"
+        );
+        // A decoy long enough that the secret behind it has room.
+        let long = "an ordinary note ".repeat(20);
+        let decoy = Content::text(&long).unwrap();
+        let refused = (mode == Mode::Standard).then_some(StegoError::DecoyChoice);
+        assert_eq!(
+            fit(&[&cover], &settings, &two, Some(&decoy)).err(),
+            refused,
+            "{mode:?}"
+        );
+        let both = write(&cover, &settings, ("b", &key), Some((&long, &other)));
+        assert_eq!(both.err(), refused, "{mode:?}");
+    }
+}
+
+#[test]
 fn a_standard_mode_takes_no_decoy_and_two_messages_need_two_passwords() {
     let cover = photo(320, 240, 8);
     let key = password("one password only");

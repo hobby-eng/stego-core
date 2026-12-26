@@ -10,7 +10,7 @@ use crate::keys::KEY_BYTES;
 use crate::mode::{Mode, Settings};
 use crate::parts::PART_HEADER;
 use crate::record::{LENGTH_BYTES, largest_body_bits, record_bits};
-use crate::sites::Sites;
+use crate::sites::{Moves, Sites, check_table};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
@@ -38,20 +38,21 @@ pub(crate) fn sites_for_room(bits: usize) -> usize {
     (bits as f64 / ROOM_BITS_PER_SITE).ceil() as usize
 }
 
-/// Record bits at `rate` per non-zero AC coefficient, within `maximum`.
-pub(crate) fn recommended_bits(nonzero_ac: usize, rate: f64, maximum: usize) -> usize {
-    ((nonzero_ac as f64 * rate) as usize).min(maximum)
-}
-
-/// Bits a hidden record may use behind a decoy record of `decoy_bits` bits: a share of its
-/// changes' free directions, less the solver's margin, within the solver's cap.
-pub(crate) fn hidden_bits(decoy_bits: usize) -> usize {
+/// Bits a hidden record may expect behind a decoy record of `decoy_bits` bits in a photo of which
+/// `two_way` sites may move either way: a share of the decoy's bits, and no more than those sites,
+/// since only a change that could go both ways says something by its direction; less the solver's
+/// margin, within the solver's cap. The room of a photo and of a set both take it from here. An
+/// expectation: how many such sites the decoy changes is known only once it is written.
+pub(crate) fn hidden_bits(decoy_bits: usize, two_way: usize) -> usize {
     ((decoy_bits as f64 * HIDDEN_SHARE) as usize)
+        .min(two_way)
         .saturating_sub(HIDDEN_MARGIN)
         .min(HIDDEN_CAP)
 }
 /// The share of a decoy's bits the hidden record can expect to use: binary STC changes about
-/// one site in nine bits at low rates, and about half of the changed sites can move both ways.
+/// one site in nine bits at low rates, and about half of the changed sites can move both ways. In a
+/// photo of mostly ones far fewer can, and the share promises too much: how it falls with the
+/// two-way sites is still to be measured on photos.
 pub(crate) const HIDDEN_SHARE: f64 = 0.05;
 const CONTEXT_LABEL: &[u8] = b"stego-core 1 photo";
 /// The luminance table of T.81 table K.1 (natural order), the base of the quality estimate.
@@ -136,8 +137,9 @@ pub struct Capacity {
     /// Largest message at the settings' planned rate, in bytes of text.
     pub recommended_bytes: usize,
     /// In the decoy and nested modes, the expected room for the secret behind or inside a decoy
-    /// of the recommended size; [`crate::fit`] gives it for an actual decoy, and in the decoy
-    /// mode it is known only after writing.
+    /// of the recommended size; [`crate::fit`] gives it for an actual decoy. In the decoy mode it
+    /// is an estimate, too high in a photo of mostly ones, and the room is known only after
+    /// writing; it is none where no site may move either way.
     pub hidden_bytes: Option<usize>,
     /// About how much memory hiding in this photo alone under these settings, or reading it with
     /// any password, takes at the default work factor and with the settings' threads, in bytes;
@@ -152,8 +154,9 @@ pub struct Capacity {
 
 /// Roughly how much memory hiding in or reading this photo could take under any settings, from its
 /// header alone, so that a host can warn before decoding it: every AC position counted as a site,
-/// with balancing rounds, in the separate mode. [`Capacity::memory_bytes`] gives the figure of the
-/// settings chosen. Fails with [`StegoError::Jpeg`] or [`StegoError::JpegProfile`] when the header
+/// with balancing rounds, in the separate mode, on one thread, with a password at the default
+/// [`crate::WorkFactor`] (128 MiB). A higher memory level and further threads add theirs.
+/// [`Capacity::memory_bytes`] gives the figure of the settings chosen. Fails with [`StegoError::Jpeg`] or [`StegoError::JpegProfile`] when the header
 /// is unreadable.
 pub fn memory_estimate(bytes: &[u8]) -> Result<u64, StegoError> {
     Ok(crate::memory::bound(crate::jpeg::sizes_of_file(bytes)?))
@@ -325,14 +328,28 @@ impl Cover {
             .sum()
     }
 
-    /// [`Cover::writable`] under `settings`: a layout after the image that a new length cannot
-    /// keep does not stop a record that keeps the length. The plainest setting takes only a plain
-    /// file (`NotPlain`); the strict one refuses data kept as found, a stale table of restart
-    /// places, gain maps that XMP describes and the file lacks, and a photo of several scans, whose
-    /// headers between the scans would move (`TrailingData`), and a record that may check the image
-    /// (`SuspectRecord`); a greyscale or progressive photo cannot keep its length
-    /// (`LengthNotKept`).
+    /// Whether writing under `settings` takes this photo: its layout ([`Cover::layout_with`]), a
+    /// tuning the cost model has a use for, and a Huffman table that codes the moves of the rule
+    /// the mode uses. The room, the notices and every writer ask this one check, so none of them
+    /// promises what another refuses.
     pub(crate) fn writable_with(&self, settings: &Settings) -> Result<(), StegoError> {
+        self.layout_with(settings)?;
+        settings.check_tuning()?;
+        check_table(&self.jpeg, settings.rule())
+    }
+
+    /// [`Cover::writable`] under `settings`, whatever their mode and rule: a layout after the
+    /// image that a new length cannot keep does not stop a record that keeps the length. The
+    /// plainest setting takes only a plain file (`NotPlain`); the strict one refuses data kept as
+    /// found, a stale table of restart places, an XMP container that describes what the file lacks,
+    /// and a photo of several scans, whose headers between the scans would move (`TrailingData`),
+    /// and a record that may check the image (`SuspectRecord`); a greyscale or progressive photo
+    /// cannot keep its length (`LengthNotKept`). The camera's own image authentication and a video
+    /// that XMP declares are named under every setting.
+    pub(crate) fn layout_with(&self, settings: &Settings) -> Result<(), StegoError> {
+        if let Err(error @ (StegoError::Signed | StegoError::Video)) = self.writable() {
+            return Err(error);
+        }
         if settings.length == crate::Length::Plain && !self.plain() {
             return Err(StegoError::NotPlain);
         }
@@ -373,22 +390,25 @@ impl Cover {
 
     /// The room for a message under `settings`: none when writing would refuse the photo under
     /// them: a site rule that moves zeros its Huffman table cannot code, a layout `settings`
-    /// cannot write, the camera's own image authentication, or Apple's table of restart places
-    /// of a form not known ([`Cover::writable`]).
-    /// A stale table of the known form leaves the room as it is.
+    /// cannot write, a σ under a model other than J-UNIWARD, the camera's own image
+    /// authentication, or Apple's table of restart places of a form not known
+    /// ([`Cover::writable`]). [`crate::fit`] gives the reason as its error. A stale table of the
+    /// known form, which does not describe the photo, leaves the room as it is, except under
+    /// [`crate::Length::Strict`], which refuses such a photo ([`StegoError::TrailingData`]) and
+    /// so finds no room in it.
     #[must_use]
     pub fn capacity(&self, settings: &Settings) -> Capacity {
         let rule = settings.rule();
         let sites = Sites::find(&self.jpeg, self.jpeg.luma(), rule);
-        let movable = if self.writable_with(settings).is_ok() {
+        let moves = if self.writable_with(settings).is_ok() {
             sites
-                .movable(&self.jpeg, self.jpeg.luma(), rule)
-                .unwrap_or(0)
+                .moves(&self.jpeg, self.jpeg.luma(), rule)
+                .unwrap_or_default()
         } else {
-            0
+            Moves::default()
         };
-        let max_bits = room_bits(movable);
-        let recommended = recommended_bits(sites.nonzero_ac, settings.rate.bits(), max_bits);
+        let max_bits = room_bits(moves.movable);
+        let recommended = settings.rate.record_bits(sites.nonzero_ac).min(max_bits);
         // A nested message fills at most three quarters of its body.
         let room = |bits: usize| match settings.mode {
             Mode::Nested => text_of(largest_outer_part(bits)),
@@ -396,9 +416,11 @@ impl Cover {
         };
         let hidden_bytes = match settings.mode {
             // Behind a decoy padded to the recommended size.
-            Mode::Decoy => Some(text_bytes(
-                decoy_body(0, recommended).map_or(0, |body| hidden_bits(record_bits(body))),
-            )),
+            Mode::Decoy => {
+                Some(text_bytes(decoy_body(0, recommended).map_or(0, |body| {
+                    hidden_bits(record_bits(body), moves.two_way)
+                })))
+            }
             // The padding of a nested decoy of the recommended size.
             Mode::Nested => Some(text_of(largest_inner_part(slot_of(largest_outer_part(
                 recommended,
@@ -408,7 +430,7 @@ impl Cover {
         let memory = self.job_memory(&sites, settings);
         Capacity {
             mode: settings.mode,
-            sites: movable,
+            sites: moves.movable,
             max_bytes: room(max_bits),
             recommended_bytes: room(recommended),
             hidden_bytes,

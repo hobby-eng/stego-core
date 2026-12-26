@@ -158,12 +158,12 @@ pub struct Measurement {
     pub read_back: bool,
 }
 
-/// The sizes of one plan: the secret's and the decoy's file data, and the rate a decoy-mode decoy
-/// is padded to.
+/// The sizes of one plan: the secret's and the decoy's file data, and the record bits a decoy-mode
+/// decoy is padded to.
 struct Sizes {
     secret: usize,
     decoy: Option<usize>,
-    decoy_rate: f64,
+    decoy_bits: Option<usize>,
 }
 
 /// Writes one file for `plan` and reads it back; a photo the program would not write into is
@@ -219,7 +219,7 @@ fn sizes(plan: &Plan, nonzero_ac: usize) -> Result<Sizes, StegoError> {
     let mut out = Sizes {
         secret: 0,
         decoy: None,
-        decoy_rate: plan.settings.rate.bits(),
+        decoy_bits: None,
     };
     let two = plan.share > 0.0;
     match plan.settings.mode {
@@ -228,8 +228,8 @@ fn sizes(plan: &Plan, nonzero_ac: usize) -> Result<Sizes, StegoError> {
         Mode::Separate if !two => out.secret = data_for(body_at_least(target)?),
         Mode::Decoy => {
             let body = body_at_least(target)?;
-            // The decoy is padded to the plan's rate; half a bit keeps the conversion exact.
-            out.decoy_rate = (record_bits(body) as f64 + 0.5) / nonzero_ac.max(1) as f64;
+            // The decoy is padded to the plan's rate, not to the settings'.
+            out.decoy_bits = Some(record_bits(body));
             let decoy = data_for(body);
             out.decoy = Some(decoy);
             if two {
@@ -313,7 +313,7 @@ fn write_sized(
         Keys::from_seed(plan.seed, DECOY),
     );
     let run = Run {
-        decoy_rate: sizes.decoy_rate,
+        decoy_bits: sizes.decoy_bits,
         measure: true,
         ..Run::of(&plan.settings, &Unmonitored)
     };
@@ -527,7 +527,7 @@ pub fn read_back(
     let sizes = Sizes {
         secret: secret_bytes,
         decoy: decoy_bytes,
-        decoy_rate: plan.settings.rate.bits(),
+        decoy_bits: None,
     };
     let covers = [stego];
     let opened = |reading: Reading, label: &[u8], bytes: usize| -> Result<bool, StegoError> {

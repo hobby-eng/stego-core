@@ -195,8 +195,9 @@ Fields:
   trellis stops; writing may take somewhat more.
 - `pub recommended_bytes: usize`: Largest message at the settings' planned rate, in bytes of text.
 - `pub hidden_bytes: Option<usize>`: In the decoy and nested modes, the expected room for the secret behind or inside a decoy
-  of the recommended size; `crate::fit` gives it for an actual decoy, and in the decoy
-  mode it is known only after writing.
+  of the recommended size; `crate::fit` gives it for an actual decoy. In the decoy mode it
+  is an estimate, too high in a photo of mostly ones, and the room is known only after
+  writing; it is none where no site may move either way.
 - `pub memory_bytes: u64`: About how much memory hiding in this photo alone under these settings, or reading it with
   any password, takes at the default work factor and with the settings' threads, in bytes;
   add the memory of a higher work factor. A host warns when the device has less free memory.
@@ -291,9 +292,12 @@ pub fn capacity(&self, settings: &Settings) -> Capacity
 
 The room for a message under `settings`: none when writing would refuse the photo under
 them: a site rule that moves zeros its Huffman table cannot code, a layout `settings`
-cannot write, the camera's own image authentication, or Apple's table of restart places
-of a form not known (`Cover::writable`).
-A stale table of the known form leaves the room as it is.
+cannot write, a σ under a model other than J-UNIWARD, the camera's own image
+authentication, or Apple's table of restart places of a form not known
+(`Cover::writable`). `crate::fit` gives the reason as its error. A stale table of the
+known form, which does not describe the photo, leaves the room as it is, except under
+`crate::Length::Strict`, which refuses such a photo (`StegoError::TrailingData`) and
+so finds no room in it.
 
 #### `Cover::notices`
 
@@ -344,8 +348,9 @@ pub fn memory_estimate(bytes: &[u8]) -> Result<u64, StegoError>
 
 Roughly how much memory hiding in or reading this photo could take under any settings, from its
 header alone, so that a host can warn before decoding it: every AC position counted as a site,
-with balancing rounds, in the separate mode. `Capacity::memory_bytes` gives the figure of the
-settings chosen. Fails with `StegoError::Jpeg` or `StegoError::JpegProfile` when the header
+with balancing rounds, in the separate mode, on one thread, with a password at the default
+`crate::WorkFactor` (128 MiB). A higher memory level and further threads add theirs.
+`Capacity::memory_bytes` gives the figure of the settings chosen. Fails with `StegoError::Jpeg` or `StegoError::JpegProfile` when the header
 is unreadable.
 
 ## `error`
@@ -380,7 +385,8 @@ Variants:
 - `Nothing`: The password opened nothing in the photos given.
 - `Several`: The password opened more than one set, or records of different kinds: only the photos
   of one set may be given, since a set is changed only when it is certain which.
-- `EveryPhotoNeeded`: The set needs every one of its photos, so it has nothing spare to make another from.
+- `EveryPhotoNeeded`: The message was cut over all its photos (`Settings::needed` was `None`), so there
+  are no spare pieces to make another photo from. A k-of-n set has them, with k = n too.
 - `Incomplete { found: usize, needed: usize }`: Fewer photos of the set than it needs.
   - `found`: Photos of the set that were given.
   - `needed`: Photos the set needs.
@@ -459,7 +465,9 @@ Variants:
 - `MessageLong`: The message does not fit into this photo with the chosen mode.
 - `HiddenLong`: The secret behind the decoy does not fit: into the decoy's changes in the decoy mode, into
   its padding in the nested mode.
-- `DecoyChoice`: The mode needs a decoy and none was given, or the mode takes none and one was given.
+- `DecoyChoice`: A second message was given in the standard mode, which takes one. The modes with a decoy
+  (decoy, nested, separate) take one message or two; a lone one is written in the mode's form,
+  which in the separate mode is the standard record over the whole photo.
 - `Carriers`: No photo, or more than `crate::CARRIERS_MAX` photos, were given.
 - `DuplicatePhoto`: The same photo (the same SHA-256) was chosen twice for writing. Two records in copies of
   one photo would show their changes when the copies are compared.
@@ -477,8 +485,8 @@ Variants:
 - `HuffmanTable`: The site rule moves runs of zeros, and the photo's luminance Huffman table lacks a code
   that such a move may need.
 - `Tuning`: A cost tuning value is outside its range, or it does not apply to the chosen cost model.
-- `Profile`: A profile text is not `MODE/RULE/MODEL[,KEY=VALUE…]` with a known mode, rule and model, or
-  names a rule its mode does not write under.
+- `Profile`: A profile text is not `MODE/RULE/MODEL[,KEY=VALUE…]` with a known mode, rule and model, names
+  no known length or two, or names a rule its mode does not write under.
 - `Rate`: A planned rate is outside 0.001 to 1 bit per non-zero AC coefficient, or given twice.
 - `Verification`: The written photo did not read back with every password and hash.
 - `Stopped`: The host asked the job to stop; nothing was kept.
@@ -527,7 +535,9 @@ Implements: `Clone`, `Copy`.
 pub struct ExtendReport
 ```
 
-What `extend` did.
+What `extend` did: the new photo's place in its set or sets, and its report. Unlike
+`crate::HideReport` and `crate::ReadReport` it does not say whether the job's memory stayed
+locked; a host that needs that runs the job in `crate::strict`, which refuses otherwise.
 
 Fields:
 
@@ -626,9 +636,9 @@ pub fn extend(
 ```
 
 Gives a k-of-n set a further photo. `settings` supplies the cost model, site rule, threads and
-the rate a decoy is padded to; mode and threshold come from the set. Fails when the photos are
-wrong or are not one set that can grow, when the new photo has no room, or when it doesn't
-read back with the others.
+the rate a decoy is padded to; mode and threshold come from the set, whatever `settings` name.
+Fails when the photos are wrong or are not one set that can grow, when the new photo cannot be
+written or has no room, or when it doesn't read back with the others.
 
 ### `stego_core::extend_monitored` (function)
 
@@ -675,9 +685,16 @@ so the room is given for the message as it is now.
 Fields:
 
 - `pub needed: usize`: The message's own size.
-- `pub recommended: usize`: The largest message of this kind and name at the settings' planned rate.
-- `pub maximum: usize`: The largest message the room promises: placed with a margin below where the trellis
-  stops; writing may take somewhat more.
+- `pub recommended: usize`: The largest message of this kind and name at the settings' planned rate. For a secret
+  behind a decoy in the decoy mode an estimate, as `Room::maximum` is.
+- `pub maximum: usize`: The largest message the room promises, by size: placed with a margin below where the
+  trellis stops, and in a set by a bound on each photo's slice that holds for every shorter
+  message too. Writing may take somewhat more: the trellis may place it, and a longer
+  message may happen to split so that each photo's own slice still fits.
+
+  For a secret behind a decoy in the decoy mode it is an estimate and no promise: how much
+  the decoy's changes carry depends on where they fall, and in a photo of mostly ones it can
+  be far too high, so that writing answers `StegoError::HiddenLong`.
 - `pub limiting: Option<usize>`: The photo, by its index among those given, whose room ends the recommended size first:
   the one to replace with a larger photo when the message does not fit.
 
@@ -721,14 +738,16 @@ pub fn fit(
 ) -> Result<Fit, StegoError>
 ```
 
-How much room `secret` and `decoy` have in `covers` under `settings`. Fails for the same
-requests writing would refuse: no photos or too many, a duplicate photo, a photo that `settings`
+How much room `secret` and `decoy` have in `covers` under `settings`, by the sizes of their
+records: a conservative bound, not a promise that the coder places them, which only writing
+shows. The room of a secret behind a decoy in the decoy mode is an estimate, which may be too
+high (`Room::maximum`). Fails for the same requests writing would refuse: no photos or too many, a duplicate photo, a photo that `settings`
 cannot write (`crate::Length`: `Layout`, `LengthNotKept`, `TrailingData` under `strict`,
 `NotPlain` under `plain`) or whose Apple table of restart places has a form not known
 (`Metadata`), a record that may check the image under `strict` (`SuspectRecord`), the camera's
-own image authentication (`Signed`), a decoy that
-doesn't match the mode, an impossible threshold, or a site rule whose moves a photo's Huffman
-table cannot code.
+own image authentication (`Signed`), a video that XMP declares in a photo that still opens
+(`Video`), a site rule whose moves a photo's Huffman table cannot code, a tuning the cost model has no use for, a decoy that doesn't match the mode, or an
+impossible threshold.
 
 ## `hide`
 
@@ -789,8 +808,12 @@ pub fn hide(
 
 Hides `secret` (and in a mode with a decoy, `decoy`) in `covers`. A mode with a decoy also
 takes a lone message, written in its form, so that such a file looks like one with a secret
-behind it. Fails for a wrong request, a message that doesn't fit, or new files that don't read
-back exactly (`StegoError::Verification`).
+behind it; the standard mode takes one message and refuses a second
+(`StegoError::DecoyChoice`). Before it returns, every new file is opened again and the set
+read with each password. In a k-of-n set reading passes over a photo whose part does not open
+when the others are enough, so that shows the message whole, not every photo's own part. Fails
+for a wrong request, a message that doesn't fit, or new files that don't give the messages back
+exactly (`StegoError::Verification`).
 
 ### `stego_core::hide_monitored` (function)
 
@@ -962,7 +985,10 @@ The two settings a person may choose for a password: the PIM multiplies the
 Argon2id passes and the memory level sets its memory. Both default to 0: 3 passes and
 128 MiB. Neither is stored in the photo; whoever reads must enter the same two numbers.
 
-Level 0 opens on phones and in browsers; a browser cannot go past about 2 GiB (level 8).
+Level 0 opens on phones and in browsers. A browser cannot go past level 7, 1.5 GiB: the
+stretch works in one piece of memory, and on wasm32 one piece ends a byte below the 2 GiB of
+level 8, which is refused with `StegoError::Memory`. Whether level 7 opens there depends on
+the device.
 
 #### `WorkFactor::MAX_PIM`
 
@@ -1337,10 +1363,12 @@ pub fn from_profile(text: &str) -> Result<Self, StegoError>
 ```
 
 Settings from `Settings::profile`'s text, with `needed` and `workers` at their defaults.
-Fails with `StegoError::Profile` for another form, an unknown mode, rule or model, or a rule
-its mode does not write under (the decoy mode writes under `grow1`),
-with `StegoError::Rate` for a rate out of range, and with `StegoError::Tuning` for a
-tuning out of range or σ under a model other than J-UNIWARD.
+An empty field between two commas or after the last one says nothing and is left out.
+Fails with `StegoError::Profile` for another form, an unknown mode, rule, model or length,
+a length given twice, or a rule its mode does not write under (the decoy mode writes under
+`grow1`), with `StegoError::Rate` for a rate out of range or given twice, and with
+`StegoError::Tuning` for any other key, a tuning out of range or given twice, or σ under a
+model other than J-UNIWARD.
 
 Implements: `Clone`, `Copy`, `Debug`, `Default`, `Eq`, `PartialEq`.
 
@@ -1821,12 +1849,15 @@ Fields:
 - `pub photo: PhotoInfo`: The written photo.
 - `pub sites: usize`: The rule's sites in the photo, those that never change included; `crate::Capacity`
   counts only the sites a record may change.
-- `pub changes: usize`: Coefficients changed by ±1.
-- `pub chroma_changes: usize`: Chroma coefficients moved by one so that the file kept its length.
+- `pub changes: usize`: Luminance AC coefficients the records changed by ±1.
+- `pub chroma_changes: usize`: Chroma AC coefficients moved by one so that the file kept its length, which `changes` does
+  not count.
 - `pub notices: Vec<Notice>`: What the host tells the person about this photo; `crate::Handling::shows` picks those
   of its mode.
 - `pub free_changes: Option<usize>`: Changes free to move either way, which carried the hidden record (decoy mode).
-- `pub bits_per_nonzero_ac: f64`: Coded bits per non-zero AC coefficient, the rate steganalysis papers report.
+- `pub bits_per_nonzero_ac: f64`: Coded bits per non-zero AC coefficient, the rate steganalysis papers report. A photo
+  without such a coefficient has no rate, and the number is then the coded bits themselves,
+  never NaN or an infinity: `photo.nonzero_ac` tells the two apart.
 - `pub secret: RecordReport`: The secret's record.
 - `pub decoy: Option<RecordReport>`: The decoy's record, in the decoy mode.
 
@@ -1838,8 +1869,8 @@ Implements: `Clone`, `Debug`, `PartialEq`.
 pub struct HideReport
 ```
 
-The result of a hiding job. A report exists only after every photo was read back with each
-password and each message gave the same SHA-256.
+The result of a hiding job. A report exists only after every new photo was opened again and
+the set gave each message back under its password with the same SHA-256.
 
 Fields:
 
@@ -1889,8 +1920,11 @@ Fields:
 - `pub body_bytes: usize`: Bytes of the padded body.
 - `pub record_bits: usize`: Bits the coder placed: nonce, body and tag.
 - `pub part: u16`: This photo's part number, from 0.
-- `pub parts: u16`: Parts in the set: the number of photos.
-- `pub part_bytes: usize`: Message bytes this photo carries.
+- `pub parts: u16`: Parts in the set as this photo declares them: their number when it was written. A photo
+  added later declares more, and the older ones keep their number.
+- `pub part_bytes: usize`: Bytes this photo carries after the part's header, not of the message alone: its share of
+  the message's encoded form (kind, name length, name and data), or in a k-of-n set its piece
+  of the ciphertext with the key share before it.
 - `pub kdf_memory_kib: u32`: Argon2id memory of the record's password, in KiB.
 - `pub kdf_passes: u32`: Argon2id passes of the record's password.
 
@@ -1912,8 +1946,10 @@ Variants:
 
 - `Nothing`: No photo opened. A photo without any record gives the same answer.
 - `Incomplete { found: usize, needed: usize }`: Parts opened but others are missing: add the other photos of the set.
-  - `found`: Parts found.
-  - `needed`: Parts in the set.
+  - `found`: Different parts found: a photo and its copy, or two photos made for one number, count
+    once.
+  - `needed`: Different parts that give the message: every part of a message cut over its photos, k
+    of a k-of-n set, however many photos that set has.
 - `Complete(Revealed)`: The whole message.
 - `Conflict { photos: Vec<usize> }`: Two photos carry different parts under one number, or the parts do not agree: photos of
   two different sets were mixed, or one was altered.
@@ -1971,7 +2007,11 @@ pub fn reveal(covers: &[&Cover], password: &Password) -> Result<Reading, StegoEr
 ```
 
 Opens what `password` protects in `covers`, in any order. Fails with `StegoError::Carriers`
-for no photos or too many, or `StegoError::Crypto` when key derivation fails.
+for no photos or too many, `StegoError::Memory` when the system refuses the memory of the
+stretch or the message, or in the WebAssembly build when the job would pass 3 GiB, and
+`StegoError::Crypto` when key derivation fails. In a `crate::strict` job also with
+`StegoError::NotGuaranteed`, when a page a secret goes in, those of `password` included,
+lacks a protection. What reading finds, or does not, is a `Reading`, never an error.
 
 ### `stego_core::reveal_behind` (function)
 
@@ -1984,7 +2024,7 @@ pub fn reveal_behind(
 ```
 
 Opens the secret of the nested mode: what `inner` protects inside the decoys that `outer`
-opens in `covers`. Fails as `reveal` does.
+opens in `covers`. Fails as `reveal` does, for either password.
 
 ### `stego_core::reveal_behind_monitored` (function)
 
@@ -1998,7 +2038,7 @@ pub fn reveal_behind_monitored(
 ```
 
 `reveal_behind`, telling `monitor` where it is and stopping with `StegoError::Stopped`
-when the host asks.
+when the host asks; fails otherwise as `reveal` does.
 
 ### `stego_core::reveal_monitored` (function)
 
@@ -2011,7 +2051,7 @@ pub fn reveal_monitored(
 ```
 
 `reveal`, telling `monitor` where it is and stopping with `StegoError::Stopped` when the
-host asks.
+host asks; fails otherwise as `reveal` does.
 
 ## `self_test`
 
@@ -2267,7 +2307,8 @@ Every key `Tuning::parse` reads, in the order of its text form.
 pub fn parse(spec: &str) -> Result<Self, StegoError>
 ```
 
-Reads comma-separated `KEY=VALUE` pairs; an empty text is the default. Keys:
+Reads comma-separated `KEY=VALUE` pairs; an empty text is the default, and an empty field
+says nothing. Keys:
 - `mul0`, `mul12`, `mul21`: how many times dearer a move that creates or removes a zero,
   that takes a one to two, or a two to one, is; a decimal above 0 and up to 1000, with at
   most three digits after the point;

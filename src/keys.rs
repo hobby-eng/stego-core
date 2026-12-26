@@ -22,7 +22,10 @@ const BASE_PASSES: u32 = 3;
 /// Argon2id passes and the memory level sets its memory. Both default to 0: 3 passes and
 /// 128 MiB. Neither is stored in the photo; whoever reads must enter the same two numbers.
 ///
-/// Level 0 opens on phones and in browsers; a browser cannot go past about 2 GiB (level 8).
+/// Level 0 opens on phones and in browsers. A browser cannot go past level 7, 1.5 GiB: the
+/// stretch works in one piece of memory, and on wasm32 one piece ends a byte below the 2 GiB of
+/// level 8, which is refused with [`StegoError::Memory`]. Whether level 7 opens there depends on
+/// the device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkFactor {
     pim: u32,
@@ -309,6 +312,21 @@ mod tests {
         a.shuffle(&mut shuffled, &Meter::idle()).unwrap();
         let by_order: Vec<i32> = order.iter().map(|&i| items[i as usize]).collect();
         assert_eq!(shuffled, by_order);
+    }
+
+    #[test]
+    fn a_32_bit_module_can_name_the_work_area_of_level_7_and_not_of_level_8() {
+        // One allocation holds at most `isize::MAX` bytes, 2^31 - 1 on wasm32.
+        const LONGEST: u64 = i32::MAX as u64;
+        let area = |level| {
+            let work = WorkFactor::new(0, level).unwrap();
+            let parameters =
+                Params::new(work.memory_kib(), work.passes(), KDF_LANES, Some(KEY_BYTES)).unwrap();
+            parameters.block_count() as u64 * Block::SIZE as u64
+        };
+        assert_eq!(area(7), 1_536 << 20);
+        assert_eq!(area(8), 1 << 31);
+        assert!(area(7) <= LONGEST && LONGEST < area(8));
     }
 
     #[test]

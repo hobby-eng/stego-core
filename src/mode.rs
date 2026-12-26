@@ -246,7 +246,7 @@ impl CostModel {
 
     /// The symmetric cost of changing each position; `any` says whether a position may change
     /// at all, and `bits` is the payload the payload-aware models solve for. `sigma` replaces
-    /// J-UNIWARD's constant; any other model refuses it with [`StegoError::Tuning`]. The model
+    /// J-UNIWARD's constant and no other model has one ([`Settings::check_tuning`]). The model
     /// counts the positions it prices on `meter` and stops when the host asks.
     pub(crate) fn costs(
         self,
@@ -256,9 +256,6 @@ impl CostModel {
         (bits, sigma): (usize, Option<f64>),
         meter: &Meter<'_>,
     ) -> Result<Vec<f64>, StegoError> {
-        if sigma.is_some() && self != Self::JUniward {
-            return Err(StegoError::Tuning);
-        }
         Ok(match self {
             Self::JUniward => {
                 juniward::distortions_by(plane, positions, sigma.unwrap_or(juniward::SIGMA), meter)?
@@ -344,6 +341,16 @@ impl Settings {
             Length::Strict => cover.must_keep_place(),
             Length::WhenNeeded => cover.needs_kept_length(),
         }
+    }
+
+    /// Refuses with [`StegoError::Tuning`] a tuning that the cost model has no use for: only
+    /// J-UNIWARD has the constant σ replaces. Reading a profile, the room and every writer ask
+    /// this before any work.
+    pub(crate) fn check_tuning(&self) -> Result<(), StegoError> {
+        if self.tuning.sigma().is_some() && self.cost_model != CostModel::JUniward {
+            return Err(StegoError::Tuning);
+        }
+        Ok(())
     }
 
     /// The rule the mode actually uses.

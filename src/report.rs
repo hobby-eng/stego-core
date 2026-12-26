@@ -91,9 +91,12 @@ pub struct RecordReport {
     pub record_bits: usize,
     /// This photo's part number, from 0.
     pub part: u16,
-    /// Parts in the set: the number of photos.
+    /// Parts in the set as this photo declares them: their number when it was written. A photo
+    /// added later declares more, and the older ones keep their number.
     pub parts: u16,
-    /// Message bytes this photo carries.
+    /// Bytes this photo carries after the part's header, not of the message alone: its share of
+    /// the message's encoded form (kind, name length, name and data), or in a k-of-n set its piece
+    /// of the ciphertext with the key share before it.
     pub part_bytes: usize,
     /// Argon2id memory of the record's password, in KiB.
     pub kdf_memory_kib: u32,
@@ -110,16 +113,19 @@ pub struct FileReport {
     /// The rule's sites in the photo, those that never change included; [`crate::Capacity`]
     /// counts only the sites a record may change.
     pub sites: usize,
-    /// Coefficients changed by ±1.
+    /// Luminance AC coefficients the records changed by ±1.
     pub changes: usize,
-    /// Chroma coefficients moved by one so that the file kept its length.
+    /// Chroma AC coefficients moved by one so that the file kept its length, which `changes` does
+    /// not count.
     pub chroma_changes: usize,
     /// What the host tells the person about this photo; [`crate::Handling::shows`] picks those
     /// of its mode.
     pub notices: Vec<Notice>,
     /// Changes free to move either way, which carried the hidden record (decoy mode).
     pub free_changes: Option<usize>,
-    /// Coded bits per non-zero AC coefficient, the rate steganalysis papers report.
+    /// Coded bits per non-zero AC coefficient, the rate steganalysis papers report. A photo
+    /// without such a coefficient has no rate, and the number is then the coded bits themselves,
+    /// never NaN or an infinity: `photo.nonzero_ac` tells the two apart.
     pub bits_per_nonzero_ac: f64,
     /// The secret's record.
     pub secret: RecordReport,
@@ -128,8 +134,8 @@ pub struct FileReport {
 }
 
 #[cfg(feature = "jpeg")]
-/// The result of a hiding job. A report exists only after every photo was read back with each
-/// password and each message gave the same SHA-256.
+/// The result of a hiding job. A report exists only after every new photo was opened again and
+/// the set gave each message back under its password with the same SHA-256.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HideReport {
     /// What was chosen.

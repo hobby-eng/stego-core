@@ -83,7 +83,9 @@ pub enum StegoError {
     /// The secret behind the decoy does not fit: into the decoy's changes in the decoy mode, into
     /// its padding in the nested mode.
     HiddenLong,
-    /// The mode needs a decoy and none was given, or the mode takes none and one was given.
+    /// A second message was given in the standard mode, which takes one. The modes with a decoy
+    /// (decoy, nested, separate) take one message or two; a lone one is written in the mode's form,
+    /// which in the separate mode is the standard record over the whole photo.
     DecoyChoice,
     /// No photo, or more than [`crate::CARRIERS_MAX`] photos, were given.
     Carriers,
@@ -114,8 +116,8 @@ pub enum StegoError {
     HuffmanTable,
     /// A cost tuning value is outside its range, or it does not apply to the chosen cost model.
     Tuning,
-    /// A profile text is not `MODE/RULE/MODEL[,KEY=VALUE…]` with a known mode, rule and model, or
-    /// names a rule its mode does not write under.
+    /// A profile text is not `MODE/RULE/MODEL[,KEY=VALUE…]` with a known mode, rule and model, names
+    /// no known length or two, or names a rule its mode does not write under.
     Profile,
     /// A planned rate is outside 0.001 to 1 bit per non-zero AC coefficient, or given twice.
     Rate,
@@ -229,7 +231,9 @@ impl fmt::Display for StegoError {
             Self::HiddenLong => {
                 "the secret does not fit behind this decoy; shorten the secret, or in the nested mode use a longer decoy, or in the decoy mode spread it over more photos (a larger k in a k-of-n set)"
             }
-            Self::DecoyChoice => "this mode needs a decoy, or takes none",
+            Self::DecoyChoice => {
+                "the standard mode takes one message; choose a mode with a decoy for two"
+            }
             Self::Carriers => "choose between 1 and 256 photos",
             Self::DuplicatePhoto => {
                 "the same photo was chosen twice; each photo can hold only one part"
@@ -290,7 +294,8 @@ pub enum SetError {
     /// The password opened more than one set, or records of different kinds: only the photos
     /// of one set may be given, since a set is changed only when it is certain which.
     Several,
-    /// The set needs every one of its photos, so it has nothing spare to make another from.
+    /// The message was cut over all its photos (`Settings::needed` was `None`), so there
+    /// are no spare pieces to make another photo from. A k-of-n set has them, with k = n too.
     EveryPhotoNeeded,
     /// Fewer photos of the set than it needs.
     Incomplete {
@@ -326,7 +331,7 @@ impl fmt::Display for SetError {
                 "the password opens more than one set in these photos; give the photos of one set only"
             }
             Self::EveryPhotoNeeded => {
-                "this set needs every one of its photos, so no photo can be added or replaced; hide the message again"
+                "this message was cut over all its photos with nothing to spare, so no photo can be added or replaced; hide it again"
             }
             Self::Incomplete { found, needed } => {
                 return write!(

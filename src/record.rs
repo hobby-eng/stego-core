@@ -16,7 +16,8 @@ pub(crate) const LENGTH_BYTES: usize = 4;
 const AAD_LABEL: &[u8] = b"stego-core 1 record";
 /// Smallest body.
 const FIRST_BODY: usize = 64;
-/// Largest body: 64 MiB, more than any photo carries.
+/// The last base of the sizes; its four quarter steps give the largest bodies, 64, 80, 96 and
+/// 112 MiB, more than any photo carries.
 const LAST_BODY: usize = 64 << 20;
 
 /// Body sizes: four steps per doubling (64, 80, 96, 112, 128, 160, …), so padding wastes at
@@ -62,7 +63,7 @@ pub(crate) fn associated(context: &[u8; KEY_BYTES], layer: u8, rule: u8, body: u
     aad.extend_from_slice(context);
     aad.push(layer);
     aad.push(rule);
-    // Bodies stop at 64 MiB, below `u32::MAX`.
+    // Bodies stop at 112 MiB, below `u32::MAX`.
     aad.extend_from_slice(&(body as u32).to_be_bytes());
     aad
 }
@@ -187,10 +188,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bodies_grow_by_quarters_from_64_bytes() {
+    fn bodies_grow_by_quarters_from_64_bytes_to_112_mib() {
         let first: Vec<usize> = bodies().take(9).collect();
         assert_eq!(first, [64, 80, 96, 112, 128, 160, 192, 224, 256]);
-        assert_eq!(bodies().last(), Some(LAST_BODY + LAST_BODY / 4 * 3));
+        // The last base, 64 MiB, has its quarter steps as every other.
+        let all: Vec<usize> = bodies().collect();
+        assert_eq!(all[all.len() - 4..], [64, 80, 96, 112].map(|mib| mib << 20));
     }
 
     #[test]

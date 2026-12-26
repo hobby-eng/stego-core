@@ -19,13 +19,13 @@ const PRICE_CAP: f64 = 1e12;
 
 /// One writing job: the person's settings, and what a measurement changes. Hiding takes
 /// [`Run::of`] the settings; only the measurements keep what the coders did or pad a decoy to
-/// another rate.
+/// another size.
 #[derive(Clone, Copy)]
 pub(crate) struct Run<'a> {
     pub(crate) settings: &'a Settings,
-    /// The rate in bits per non-zero AC coefficient that a decoy of the decoy mode is padded up
-    /// to: the settings' planned rate, or the rate a measurement asks for.
-    pub(crate) decoy_rate: f64,
+    /// The record bits that a measurement pads a decoy of the decoy mode up to; none pads it to
+    /// the settings' planned rate, as hiding does.
+    pub(crate) decoy_bits: Option<usize>,
     /// Whether to keep each record's lane, costs and coder results for a measurement's report.
     pub(crate) measure: bool,
     /// The host's monitor, and the photo this run writes and the photos of the job.
@@ -38,7 +38,7 @@ impl<'a> Run<'a> {
     pub(crate) const fn of(settings: &'a Settings, monitor: &'a dyn Monitor) -> Self {
         Self {
             settings,
-            decoy_rate: settings.rate.bits(),
+            decoy_bits: None,
             measure: false,
             monitor,
             photo: (0, 1),

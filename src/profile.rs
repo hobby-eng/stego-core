@@ -49,6 +49,13 @@ impl Rate {
     pub const fn bits(self) -> f64 {
         self.0 as f64 / 1000.0
     }
+
+    /// The whole record bits that `nonzero_ac` coefficients carry at this rate, counted in whole
+    /// numbers: a product that a decimal fraction rounds just below a size class would lose it.
+    pub(crate) const fn record_bits(self, nonzero_ac: usize) -> usize {
+        // A rate is at most 1, so the result is at most `nonzero_ac`.
+        (nonzero_ac as u128 * self.0 as u128 / 1000) as usize
+    }
 }
 
 impl Default for Rate {
@@ -138,10 +145,12 @@ impl Settings {
     }
 
     /// Settings from [`Settings::profile`]'s text, with `needed` and `workers` at their defaults.
-    /// Fails with [`StegoError::Profile`] for another form, an unknown mode, rule or model, or a rule
-    /// its mode does not write under (the decoy mode writes under `grow1`),
-    /// with [`StegoError::Rate`] for a rate out of range, and with [`StegoError::Tuning`] for a
-    /// tuning out of range or σ under a model other than J-UNIWARD.
+    /// An empty field between two commas or after the last one says nothing and is left out.
+    /// Fails with [`StegoError::Profile`] for another form, an unknown mode, rule, model or length,
+    /// a length given twice, or a rule its mode does not write under (the decoy mode writes under
+    /// `grow1`), with [`StegoError::Rate`] for a rate out of range or given twice, and with
+    /// [`StegoError::Tuning`] for any other key, a tuning out of range or given twice, or σ under a
+    /// model other than J-UNIWARD.
     pub fn from_profile(text: &str) -> Result<Self, StegoError> {
         let (names, keys) = text.split_once(',').unwrap_or((text, ""));
         let mut parts = names.split('/');
@@ -160,6 +169,7 @@ impl Settings {
                     length = Some(Length::named(value).ok_or(StegoError::Profile)?);
                 }
                 None if pair == "rate" => return Err(StegoError::Rate),
+                None if pair == "length" => return Err(StegoError::Profile),
                 _ => tuning.push(pair),
             }
         }
@@ -172,10 +182,7 @@ impl Settings {
             length: length.unwrap_or_default(),
             ..Self::default()
         };
-        // Only J-UNIWARD has the constant σ replaces; writing would refuse it later.
-        if settings.tuning.sigma().is_some() && settings.cost_model != CostModel::JUniward {
-            return Err(StegoError::Tuning);
-        }
+        settings.check_tuning()?;
         // The decoy mode writes under grow1 alone; another rule would name what it does not do.
         if settings.rule() != settings.site_rule {
             return Err(StegoError::Profile);
@@ -188,6 +195,35 @@ impl Settings {
 #[allow(clippy::unwrap_used, reason = "test code")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_field_of_a_profile_says_nothing_and_is_not_written_back() {
+        for (text, written) in [
+            (
+                "standard/frozen1/juniward,,loop=2,",
+                "standard/frozen1/juniward,loop=2",
+            ),
+            ("standard/frozen1/juniward,", "standard/frozen1/juniward"),
+            ("standard/frozen1/juniward", "standard/frozen1/juniward"),
+        ] {
+            let settings = Settings::from_profile(text).unwrap();
+            assert_eq!(settings.profile(), written);
+            assert_eq!(Settings::from_profile(written).unwrap(), settings);
+        }
+        for (wrong, error) in [
+            ("standard/frozen1/juniward,,other=2,", StegoError::Tuning),
+            (
+                "standard/frozen1/juniward,loop=2,,loop=2",
+                StegoError::Tuning,
+            ),
+            (
+                "standard/frozen1/juniward,rate=0.1,,rate=0.1",
+                StegoError::Rate,
+            ),
+        ] {
+            assert_eq!(Settings::from_profile(wrong).err(), Some(error), "{wrong}");
+        }
+    }
 
     #[test]
     fn the_length_setting_reads_and_writes_back_and_a_wrong_one_is_refused() {
