@@ -46,8 +46,12 @@ jobs:
           echo "$RUNNER_TEMP/dprint" >> "$GITHUB_PATH"
       - name: Check the formatting
         run: |
-          cargo fmt --check
+          cargo fmt --all --check
           dprint check
+      # The library, its browser checks and its fuzz targets are three workspaces with a lock file
+      # each; a crate they take in different versions would be tested in one and shipped in another.
+      - name: Check that the three lock files agree
+        run: cargo xtask locks
       - name: Lint every feature set and the release targets
         run: |
           cargo clippy --locked --all-targets -- -D warnings
@@ -76,10 +80,19 @@ jobs:
           cargo test --locked
           cargo test --locked --workspace
           cargo test --locked --no-default-features
-      - name: Check the documentation
+      # The one slow test the runs above leave out, by its exact name: `--exact` with a name that is
+      # gone runs nothing and succeeds, so the count is checked as well.
+      - name: Run the full self-test
+        run: |
+          cargo test --locked --lib -- --exact self_test::tests::the_full_self_test_passes --ignored \
+            | tee "$RUNNER_TEMP/self-test"
+          grep --quiet 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/self-test"
+      - name: Check the documentation, with the formats and without
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --no-deps
+        run: |
+          cargo doc --locked --no-deps
+          cargo doc --locked --no-deps --no-default-features
 
   # The browser build run in a WebAssembly engine: wasm/run.mjs counts the checks of wasm/src.
   wasm:
@@ -129,3 +142,9 @@ jobs:
       - name: Run the tests with core dumps off
         if: runner.os == 'macOS'
         run: ulimit -S -c 0 && ulimit -H -c 0 && cargo test --locked
+      - name: Run the full self-test
+        shell: bash
+        run: |
+          cargo test --locked --lib -- --exact self_test::tests::the_full_self_test_passes --ignored \
+            | tee "$RUNNER_TEMP/self-test"
+          grep --quiet 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/self-test"

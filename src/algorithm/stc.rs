@@ -49,6 +49,19 @@ pub enum StcError {
     Stopped,
 }
 
+impl std::fmt::Display for StcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Capacity => "the message has more bits than the elements can carry",
+            Self::Infeasible => "too few elements may change to carry the message",
+            Self::Input => "the coder's inputs do not fit each other or are out of range",
+            Self::Stopped => "the job was stopped",
+        })
+    }
+}
+
+impl std::error::Error for StcError {}
+
 /// Deterministic matrix columns of a height from 1 to 32, for research runs (a height outside it
 /// is taken as the nearest). The product derives them from the record key.
 pub fn columns(count: usize, height: usize, seed: u64) -> Vec<u32> {

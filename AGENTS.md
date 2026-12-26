@@ -6,15 +6,17 @@ Toolchain: Rust 1.100.1 (`rust-toolchain.toml`). On the development machine set 
 
 Fast gates (CORE-43):
 
-- `cargo fmt --check` and `dprint check` (the Markdown, JSON, TOML and YAML)
+- `cargo fmt --all --check` (the library, `lab` and `xtask`) and `dprint check` (the Markdown, JSON, TOML and YAML)
+- `cargo xtask locks`: the lock files of the library, `wasm` and `fuzz` take the same versions
 - `cargo clippy --all-targets -- -D warnings` (the library alone, without the `research` feature)
 - `cargo clippy --workspace --all-targets -- -D warnings` (with the `stego-lab` tool, which turns `research` on)
 - `cargo test` and `cargo test --workspace`
+- the full self-test, slow and left out of the runs above: `cargo test --lib -- --exact self_test::tests::the_full_self_test_passes --ignored`, which must say 1 passed (CI and a release run it)
 - `cargo clippy --no-default-features --lib --tests -- -D warnings` and `cargo test --no-default-features` (the core without any format)
 - `cargo clippy --lib --target wasm32-unknown-unknown`, `aarch64-linux-android` and `aarch64-apple-ios` with `-- -D warnings`, and `--all-targets` for `x86_64-pc-windows-gnu` and `aarch64-apple-darwin`
-- the browser build in Node: `cargo build --release --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown`, then `node wasm/run.mjs wasm/target/wasm32-unknown-unknown/release/stego_core_wasm_checks.wasm`
+- the browser build: `cargo fmt --check` and `cargo clippy --target wasm32-unknown-unknown -- -D warnings` with `--manifest-path wasm/Cargo.toml`, and in Node: `cargo build --release --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown`, then `node wasm/run.mjs wasm/target/wasm32-unknown-unknown/release/stego_core_wasm_checks.wasm`
 - the fuzz targets formatted and linted: `cargo fmt --check --manifest-path fuzz/Cargo.toml` and `cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings`
-- `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`
+- `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`, and the same with `--no-default-features`
 - `cargo xtask api --check`: docs/API.md against the code (rustdoc JSON of the nightly the xtask pins, and `stego-lab help`), and every function that returns a `Result` saying how it fails; `cargo xtask api` writes the file again after any change to the public API or the tool's commands
 
 Layout: `src/algorithm/` holds the cost models and syndrome codes (no file I/O); `src/jpeg*` the JPEG coefficient codec (`src/jpeg/progressive.rs`: progressive scans and the tables made for them; `src/jpeg/container*`: what the file holds besides the main image, the fields that point at it, and an iPhone's table of restart places); `src/sites.rs` the site rules; `src/tuning.rs` the cost tuning; `src/coding.rs` the coders; `src/record.rs`, `src/keys.rs` the records and keys; `src/plain.rs` the owner of plaintext on its way, in protected pages; `src/strict.rs` the strict mode, from whose constructors every new `Secret` and `WorkArea` of the crate comes (`clippy.toml` refuses the others; a `research` measurement's public key is the one exception), and whose `check_given` every job that uses the bytes of a password or message it is given runs on them first (`fit` reads only a message's size); `src/parts.rs`, `src/threshold.rs` sets of several photos; `src/hide.rs` (with `src/hide/`: the shared writing path `plan.rs` and one file per mode), `src/reveal.rs` and `src/extend.rs` the public jobs; `src/research.rs` the measurements' entry points (feature `research`), used only by the `stego-lab` tool in `lab/` and the fuzz targets in `fuzz/`; `wasm/` the checks of the browser build, which Node runs. `tests/reference/` keeps the Python oracle of the J-CRFW tests. `docs/research/` keeps the working records behind the file handling (what devices and editors put into a JPEG, where the checked photos came from, the MP3 cost models); a change to the container code updates the record it concerns.

@@ -484,7 +484,9 @@ mod tests {
         assert!(run.passed());
     }
 
+    /// CI runs it by its name, in a step of its own.
     #[test]
+    #[ignore = "seconds of Argon2id at 128 MiB; run alone with --exact and --ignored"]
     fn the_full_self_test_passes() {
         assert!(full_self_test().passed());
     }

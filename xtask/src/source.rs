@@ -21,6 +21,15 @@ impl Sources {
         }
     }
 
+    /// One source file given as text, for a test.
+    #[cfg(test)]
+    pub fn of(file: &str, text: &str) -> Self {
+        Self {
+            root: PathBuf::new(),
+            files: HashMap::from([(file.to_owned(), text.lines().map(str::to_owned).collect())]),
+        }
+    }
+
     /// The text `span` covers, or `None` for a span outside the repository (a dependency's or
     /// the standard library's).
     pub fn text(&mut self, span: &Value) -> Option<String> {

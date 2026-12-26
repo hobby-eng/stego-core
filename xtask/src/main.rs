@@ -1,8 +1,11 @@
 //! The repository's own tasks. `cargo xtask api` writes docs/API.md from the code: every public
 //! item of the library, from its rustdoc, and every command of `stego-lab`, from its help.
 //! `cargo xtask api --check` fails when the file differs from what the code gives.
+//! `cargo xtask locks` fails when the lock files of the library, the browser checks and the fuzz
+//! targets take different versions of one crate.
 
 mod api;
+mod locks;
 mod source;
 
 use std::path::{Path, PathBuf};
@@ -25,7 +28,8 @@ fn main() -> ExitCode {
     {
         ["api"] => write_reference(),
         ["api", "--check"] => check_reference(),
-        _ => Err("usage: cargo xtask api [--check]".to_owned()),
+        ["locks"] => locks::check(&root()),
+        _ => Err("usage: cargo xtask api [--check] | locks".to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -22,7 +22,8 @@ chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher"
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
 hkdf = "=0.13.0"
 sha2 = { version = "=0.11.3", default-features = false, features = ["zeroize"] }
-roxmltree = "=0.21.2"
+# Reads the XMP packet of a photo; the format-free core has no use for it.
+roxmltree = { version = "=0.21.2", optional = true }
 # The tables of the NFKD that secret-protection-core's `Nfkd` writes a password in, pinned here so
 # that no update changes the bytes a password is stretched from.
 unicode-normalization = "=0.1.26"
@@ -38,9 +39,9 @@ reed-solomon-core = "=0.4.0"
 # needs and none of the others' parsers. Without any, only the format-free core is built (records,
 # keys, encryption, the trellis codes, sets of photos, protected memory).
 default = ["jpeg"]
-# Baseline JPEG photos: the codec, the container, the site rules, the cost models and the jobs that
-# write and read records in photos.
-jpeg = []
+# JPEG photos, baseline, extended sequential and progressive: the codec, the container, the site
+# rules, the cost models and the jobs that write and read records in photos.
+jpeg = ["dep:roxmltree"]
 # The detectability measurements' entry points (`stego_core::research`): keys from a seed instead
 # of a password's stretch and random bytes from a seeded stream, so that every measured file can be
 # made again. Whoever enables it can open such records and recompute their coins; a program that
@@ -48,8 +49,8 @@ jpeg = []
 research = ["jpeg"]
 
 [dev-dependencies]
-# Synthetic test photos; the one photo file committed, tests/data/three-scans.jpg, is synthetic
-# too (cjpeg with a scan script).
+# Synthetic test photos. The photo files committed in tests/data/ are synthetic too: three-scans.jpg
+# is cjpeg's with a scan script, progressive.jpg and progressive-restarts.jpg are jpegtran's of it.
 jpeg-encoder = "=0.7.1"
 # Seeded coefficients for the tests of keeping a scan's length.
 chacha20 = { version = "=0.10.2", default-features = false, features = ["rng"] }

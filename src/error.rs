@@ -6,7 +6,7 @@ use crate::algorithm::stc::StcError;
 use std::fmt;
 
 /// Why an operation was refused. A wrong password is not an error: reading finds nothing
-/// ([`crate::Reading::Nothing`]).
+/// (`Reading::Nothing`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StegoError {
     /// The bytes are not a JPEG file this crate can parse.
@@ -20,10 +20,10 @@ pub enum StegoError {
     /// progressive photo whose scans leave out some bits.
     JpegProfile,
     /// The photo holds data after its image, or a field, that the crate does not follow. Opening
-    /// keeps such a photo as found ([`crate::AfterImage::AsFound`]); the strict setting
-    /// ([`crate::Length::Strict`]) refuses to write into it with this error, and into a photo
-    /// with a stale table of restart places, with XMP that describes gain maps the file lacks, or
-    /// of several scans, whose headers would move.
+    /// keeps such a photo as found (`AfterImage::AsFound`); the strict setting
+    /// (`Length::Strict`) refuses to write into it with this error, and into a photo
+    /// with a stale table of restart places, with an XMP container that describes what the file
+    /// lacks, or of several scans, whose headers would move.
     TrailingData,
     /// A reference in the photo's metadata (an extra image's place or size, a preview's offset)
     /// contradicts the file, or could not be written again after a change. Opening keeps such a
@@ -43,7 +43,7 @@ pub enum StegoError {
     /// The photo carries a vendor record of a kind not known to hold plain values (a Samsung SEF
     /// record), which may be a digest of the image. The strict setting refuses it with this error;
     /// `auto` and `always` keep it at its place, the length kept, with
-    /// [`crate::Notice::SuspectRecord`].
+    /// `Notice::SuspectRecord`.
     SuspectRecord,
     /// What follows the image cannot follow a new length of it: a camera's memory (an earlier
     /// photo's bytes before its next block, in the rest of its last sector, between blocks, or
@@ -98,7 +98,7 @@ pub enum StegoError {
     Crypto,
     /// The system refused the memory a photo, a message or the password stretch needs, or a
     /// photo is beyond what the crate can hold: 2^32 luminance coefficients or more, about 4
-    /// gigapixels. In the WebAssembly build, also a photo whose [`crate::memory_estimate`] passes
+    /// gigapixels. In the WebAssembly build, also a photo whose `memory_estimate` passes
     /// 3 GiB (about 50 megapixels), or a set whose job would not fit.
     Memory,
     /// The PIM is above [`crate::WorkFactor::MAX_PIM`].
@@ -351,6 +351,9 @@ impl fmt::Display for SetError {
         f.write_str(text)
     }
 }
+
+impl std::error::Error for SetError {}
+
 impl From<SetError> for StegoError {
     fn from(value: SetError) -> Self {
         Self::Set(value)
@@ -373,5 +376,20 @@ impl From<StcError> for StegoError {
             StcError::Stopped => Self::Stopped,
             StcError::Capacity | StcError::Infeasible | StcError::Input => Self::Coding,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host passes the crate's errors on with `?`, across threads and in its own error types.
+    #[test]
+    fn every_error_can_be_passed_on_from_any_thread() {
+        const fn passes<T: std::error::Error + Send + Sync + 'static>() {}
+        passes::<StegoError>();
+        passes::<SetError>();
+        passes::<StcError>();
+        passes::<CostError>();
     }
 }

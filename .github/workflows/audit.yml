@@ -1,7 +1,8 @@
 name: RustSec audit
 
-# The lockfile against the RustSec advisory database, on a change of the dependencies and once a
-# week. Follows secret-protection-core's .github/workflows/audit.yml.
+# The lock files of the library, the browser checks and the fuzz targets against the RustSec
+# advisory database, on a change of any workspace's dependencies and once a week. That the three
+# take the same versions is checked by CI, on every push.
 on:
   # Branches only, as for CI: a release tag adds nothing to check.
   push:
@@ -10,12 +11,22 @@ on:
       - Cargo.toml
       - Cargo.lock
       - lab/Cargo.toml
+      - xtask/Cargo.toml
+      - wasm/Cargo.toml
+      - wasm/Cargo.lock
+      - fuzz/Cargo.toml
+      - fuzz/Cargo.lock
       - .github/workflows/audit.yml
   pull_request:
     paths:
       - Cargo.toml
       - Cargo.lock
       - lab/Cargo.toml
+      - xtask/Cargo.toml
+      - wasm/Cargo.toml
+      - wasm/Cargo.lock
+      - fuzz/Cargo.toml
+      - fuzz/Cargo.lock
       - .github/workflows/audit.yml
   schedule:
     - cron: "41 4 * * 1"
@@ -32,13 +43,18 @@ permissions:
 
 jobs:
   audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: [Cargo.lock, wasm/Cargo.lock, fuzz/Cargo.lock]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Audit Cargo.lock against RustSec
+      - name: Audit the lock file against RustSec
         uses: actions-rust-lang/audit@72c09e02f132669d52284a3323acdb503cfc1a24 # v1.2.7
         with:
           createIssues: false
+          file: ${{ matrix.lockfile }}

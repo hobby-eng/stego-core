@@ -1,10 +1,10 @@
 //! StegoCode's core: password-protected records hidden in JPEG photos.
 //!
-//! The host admits photos with [`Cover::new`], hides with [`hide`] and reads with [`reveal`]. The
-//! library opens no file, network or clock, starts only the threads the host allows
-//! ([`Settings::workers`]; a [`strict`] job runs on a protected stack of its own, and so does each
-//! further worker, up to twice as many threads), and returns a file only after it reads back with
-//! every password.
+//! The host admits photos with `Cover::new`, hides with `hide` and reads with `reveal`, all of the
+//! `jpeg` feature. The library opens no file, network or clock, starts only the threads the host
+//! allows (`Settings::workers`; a [`strict`] job runs on a protected stack of its own, and so does
+//! each further worker, up to twice as many threads), and returns new files only after they were
+//! opened again and gave every message back under its password.
 //! [`strict`] runs a job where every page a secret goes in must be protected, or it is refused.
 //! The record format is experimental until the detectability tests are done. Each carrier format
 //! is a Cargo feature (`jpeg`, on by default); without any, only the format-free core is built.
