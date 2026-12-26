@@ -169,6 +169,12 @@ impl LayerKeys {
         self.cipher.as_bytes()
     }
 
+    /// The order's key, for the kept answers.
+    #[cfg(test)]
+    pub(crate) fn order_bytes(&self) -> &[u8] {
+        self.order.as_bytes()
+    }
+
     /// A keyed shuffle of `0..count`: the order in which the coder visits the sites, so that
     /// the changes spread over the whole photo.
     pub(crate) fn order(&self, count: usize, meter: &Meter<'_>) -> Result<Vec<u32>, StegoError> {

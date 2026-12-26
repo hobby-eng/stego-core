@@ -12,6 +12,7 @@ Fast gates (CORE-43):
 - `cargo clippy --workspace --all-targets -- -D warnings` (with the `stego-lab` tool, which turns `research` on)
 - `cargo test` and `cargo test --workspace`
 - the full self-test, slow and left out of the runs above: `cargo test --lib -- --exact self_test::tests::the_full_self_test_passes --ignored`, which must say 1 passed (CI and a release run it)
+- after a change of the format, of the records, keys or sets, or of what the JPEG codec reads: `cargo test --test reference -- --ignored`, which must say 1 passed (it needs Python 3.14 as `python3` with the packages of `tests/reference/requirements-records.txt`; CI does not run it)
 - `cargo clippy --no-default-features --lib --tests -- -D warnings` and `cargo test --no-default-features` (the core without any format)
 - `cargo clippy --lib --target wasm32-unknown-unknown`, `aarch64-linux-android` and `aarch64-apple-ios` with `-- -D warnings`, and `--all-targets` for `x86_64-pc-windows-gnu` and `aarch64-apple-darwin`
 - the browser build: `cargo fmt --check` and `cargo clippy --target wasm32-unknown-unknown -- -D warnings` with `--manifest-path wasm/Cargo.toml`, and in Node: `cargo build --release --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown`, then `node wasm/run.mjs wasm/target/wasm32-unknown-unknown/release/stego_core_wasm_checks.wasm`

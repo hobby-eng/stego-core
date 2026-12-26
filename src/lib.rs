@@ -33,6 +33,9 @@ mod hide;
 mod inspect;
 #[cfg(feature = "jpeg")]
 mod jpeg;
+#[cfg(test)]
+#[cfg(feature = "jpeg")]
+mod kept_answers;
 mod keys;
 #[cfg(feature = "jpeg")]
 mod length;
