@@ -16,8 +16,9 @@ pub enum StegoError {
     /// still show it, filling in or skipping what is wrong; writing is refused, since it could not
     /// be written back as it is.
     Damaged(Damage),
-    /// A JPEG feature that is valid but not supported yet, such as arithmetic coding, or a
-    /// progressive photo whose scans leave out some bits.
+    /// A JPEG feature that is valid but not supported yet, such as arithmetic coding, more than
+    /// ten blocks of all channels in one coding unit, or a progressive photo whose scans leave out
+    /// some bits.
     JpegProfile,
     /// The photo holds data after its image, or a field, that the crate does not follow. Opening
     /// keeps such a photo as found (`AfterImage::AsFound`); the strict setting

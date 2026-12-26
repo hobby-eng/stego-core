@@ -18,8 +18,8 @@ pub(crate) const ZIGZAG: [usize; COEFFICIENTS] = [
 pub(crate) const TABLES: usize = 4;
 // The longest scan script met has 16.
 const MAX_SCANS: usize = 32;
-// Bounds the parsed header before allocation, repeated DRI and DHT segments included.
-const MAX_SEGMENTS: usize = 65_536;
+/// Bounds the parsed header before allocation, repeated DRI and DHT segments included.
+pub(crate) const MAX_SEGMENTS: usize = 65_536;
 /// The highest bit position a scan may stop at (T.81 table B.3).
 const MAX_LOW: u8 = 13;
 const SOF0: u8 = 0xC0;
@@ -106,7 +106,9 @@ impl Frame {
             .map(|c| c.v)
             .max()
             .ok_or(StegoError::Jpeg)?;
-        // The luminance carries the record, so it must have the full sampling.
+        // The luminance carries the record, so it must have the full sampling. The limit of ten
+        // blocks is T.81's for one interleaved scan (B.2.3); it is asked of the whole frame here,
+        // of components coded in scans of their own too.
         if components[0].h != mh
             || components[0].v != mv
             || components.iter().map(|c| c.h * c.v).sum::<usize>() > 10
@@ -138,13 +140,17 @@ impl Frame {
 
     /// Chroma subsampling in J:a:b notation for the report, such as `4:2:0`.
     pub(crate) fn subsampling(&self) -> &'static str {
-        let Some(chroma) = self.components.get(1) else {
+        let [luma, cb, cr] = self.components.as_slice() else {
             return "grayscale";
         };
-        match (
-            self.components[0].h / chroma.h,
-            self.components[0].v / chroma.v,
-        ) {
+        // A name of the notation fits only chroma planes alike, each a whole part of the luminance.
+        if (cb.h, cb.v) != (cr.h, cr.v)
+            || !luma.h.is_multiple_of(cb.h)
+            || !luma.v.is_multiple_of(cb.v)
+        {
+            return "other";
+        }
+        match (luma.h / cb.h, luma.v / cb.v) {
             (1, 1) => "4:4:4",
             (2, 1) => "4:2:2",
             (2, 2) => "4:2:0",
@@ -567,4 +573,48 @@ fn entropy_end(data: &[u8], mut at: usize) -> Result<usize, StegoError> {
         }
     }
     Err(StegoError::Damaged(crate::Damage::CutShort))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frame of a 64 × 48 photo whose components have these sampling factors.
+    fn frame(factors: &[(u8, u8)]) -> Result<Frame, StegoError> {
+        let mut data = vec![8, 0, 48, 0, 64, factors.len() as u8];
+        for (id, (h, v)) in (1..).zip(factors) {
+            data.extend([id, h << 4 | v, 0]);
+        }
+        Frame::read(&data, 0..0)
+    }
+
+    #[test]
+    fn a_subsampling_has_a_name_only_when_the_factors_give_exactly_it() {
+        for (factors, name) in [
+            (&[(1, 1)][..], "grayscale"),
+            (&[(1, 1), (1, 1), (1, 1)], "4:4:4"),
+            (&[(2, 1), (2, 1), (2, 1)], "4:4:4"),
+            (&[(2, 1), (1, 1), (1, 1)], "4:2:2"),
+            (&[(2, 2), (1, 1), (1, 1)], "4:2:0"),
+            (&[(2, 2), (1, 2), (1, 2)], "4:2:2"),
+            (&[(1, 2), (1, 1), (1, 1)], "4:4:0"),
+            (&[(4, 1), (1, 1), (1, 1)], "4:1:1"),
+            // Factors with a remainder, chroma planes unlike each other, and a ratio with no name.
+            (&[(3, 1), (2, 1), (2, 1)], "other"),
+            (&[(2, 2), (1, 1), (2, 1)], "other"),
+            (&[(2, 2), (2, 1), (1, 1)], "other"),
+            (&[(4, 2), (1, 1), (1, 1)], "other"),
+        ] {
+            assert_eq!(frame(factors).unwrap().subsampling(), name, "{factors:?}");
+        }
+    }
+
+    /// T.81 allows three such components in scans of their own; this crate asks the limit of ten
+    /// blocks of the whole frame.
+    #[test]
+    fn a_frame_of_more_than_ten_blocks_is_outside_the_profile() {
+        let refused = frame(&[(2, 2), (2, 2), (2, 2)]).err();
+        assert_eq!(refused, Some(StegoError::JpegProfile));
+        assert!(frame(&[(2, 2), (2, 2), (1, 1)]).is_ok());
+    }
 }

@@ -3,10 +3,12 @@
 
 mod format;
 
-use crate::{Cover, PhotoInfo, StegoError, jpeg::past_zeros};
+use crate::jpeg::{MAX_SEGMENTS, past_zeros};
+use crate::{Cover, PhotoInfo, StegoError};
 pub use format::Format;
 
-/// Largest number of segments listed; a longer list is cut and marked.
+/// Largest number of segments listed; a longer list is cut and marked, and the walk goes on for
+/// the coding process and the end, as far as the core reads a header ([`MAX_SEGMENTS`]).
 const SEGMENTS_MAX: usize = 4096;
 /// Longest comment or label text shown.
 const TEXT_MAX: usize = 512;
@@ -46,7 +48,8 @@ impl Coding {
 /// One marker segment of the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
-    /// Byte offset of the marker.
+    /// Byte offset of the marker: of the last 0xFF before its code. Fill bytes before it (0xFF,
+    /// which the standard allows, or the zeros some cameras write) belong to no segment.
     pub offset: usize,
     /// The marker byte after 0xFF.
     pub marker: u8,
@@ -68,16 +71,23 @@ pub struct Inspection {
     pub format: Format,
     /// The coding process.
     pub coding: Coding,
-    /// `Ok` when the core can hide in it under the default settings; otherwise why not.
+    /// `Ok` when the core takes the file as it is built under the default settings; otherwise why
+    /// not. It says nothing of the room: a flat photo is taken and holds no message, so a host
+    /// that offers a photo for writing also asks [`Cover::capacity`] or [`crate::fit`].
     pub usable: Result<(), StegoError>,
     /// The facts of an admitted photo.
     pub photo: Option<PhotoInfo>,
     /// Every segment in file order.
     pub segments: Vec<Segment>,
-    /// Bytes after the end-of-image marker: extra images, depth maps, vendor trailers.
+    /// Bytes after the end-of-image marker: extra images, depth maps, vendor trailers. 0 also when
+    /// no end was found, which `complete` tells.
     pub trailing_bytes: usize,
-    /// Whether the segment list was cut at its limit.
+    /// Whether the segment list was cut at its limit; the other facts do not depend on it.
     pub truncated: bool,
+    /// Whether the walk through the segments reached the end-of-image marker, so that `coding` and
+    /// `trailing_bytes` say all there is: not in a file that is cut short, damaged or no JPEG, nor
+    /// past 65,536 segments.
+    pub complete: bool,
 }
 
 /// Inspects `bytes`. Cheap for any file; the full admission of a usable photo decodes it.
@@ -85,15 +95,7 @@ pub struct Inspection {
 pub fn inspect(bytes: &[u8]) -> Inspection {
     let format = Format::of(bytes);
     let jpeg = format == Format::Jpeg;
-    let (segments, end, truncated) = if jpeg {
-        walk(bytes)
-    } else {
-        (Vec::new(), 0, false)
-    };
-    let coding = segments
-        .iter()
-        .find_map(|s| coding_of(s.marker))
-        .unwrap_or(Coding::Unknown);
+    let walk = if jpeg { walk(bytes) } else { Walk::default() };
     let (usable, photo) = if jpeg {
         match Cover::new(bytes.to_vec()) {
             Ok(cover) => (
@@ -108,81 +110,110 @@ pub fn inspect(bytes: &[u8]) -> Inspection {
     Inspection {
         file_bytes: bytes.len(),
         format,
-        coding,
+        coding: walk.coding.unwrap_or(Coding::Unknown),
         usable,
         photo,
-        segments,
-        trailing_bytes: if end == 0 {
-            0
-        } else {
-            bytes.len().saturating_sub(end)
-        },
-        truncated,
+        segments: walk.segments,
+        trailing_bytes: walk.end.map_or(0, |end| bytes.len() - end),
+        truncated: walk.truncated,
+        complete: walk.end.is_some(),
     }
 }
 
-/// The segments up to the end-of-image marker, the offset after it (0 when none), and whether
-/// the list was cut.
-fn walk(bytes: &[u8]) -> (Vec<Segment>, usize, bool) {
-    let mut segments = vec![Segment {
+/// What the walk through a file's segments found.
+#[derive(Default)]
+struct Walk {
+    /// The first [`SEGMENTS_MAX`] segments.
+    segments: Vec<Segment>,
+    truncated: bool,
+    /// The coding process of the first frame header.
+    coding: Option<Coding>,
+    /// One past the end-of-image marker.
+    end: Option<usize>,
+}
+
+impl Walk {
+    fn note(&mut self, segment: Segment) {
+        self.coding = self.coding.or_else(|| coding_of(segment.marker));
+        if self.segments.len() < SEGMENTS_MAX {
+            self.segments.push(segment);
+        } else {
+            self.truncated = true;
+        }
+    }
+}
+
+/// The segments up to the end-of-image marker, or as far as they can be told apart.
+fn walk(bytes: &[u8]) -> Walk {
+    let mut walk = Walk::default();
+    walk.note(Segment {
         offset: 0,
         marker: 0xD8,
         name: "SOI",
         bytes: 2,
         label: String::new(),
-    }];
+    });
     let mut at = 2;
-    while segments.len() < SEGMENTS_MAX {
-        at = past_zeros(bytes, at);
-        let offset = at;
-        if bytes.get(at) != Some(&0xFF) {
-            return (segments, 0, false);
-        }
-        while bytes.get(at) == Some(&0xFF) {
-            at += 1;
-        }
-        let Some(&marker) = bytes.get(at) else {
-            return (segments, 0, false);
+    for _ in 0..MAX_SEGMENTS {
+        let Some((segment, end)) = segment_at(bytes, at) else {
+            break;
         };
-        at += 1;
-        if marker == 0xD9 {
-            segments.push(Segment {
-                offset,
-                marker,
-                name: "EOI",
-                bytes: at - offset,
-                label: String::new(),
-            });
-            return (segments, at, false);
-        }
-        let Some(length) = bytes
-            .get(at..at + 2)
-            .map(|two| usize::from(u16::from_be_bytes([two[0], two[1]])))
-        else {
-            return (segments, 0, false);
-        };
-        let Some(body) = bytes.get(at + 2..at + length.max(2)) else {
-            return (segments, 0, false);
-        };
-        let mut end = at + length.max(2);
-        if marker == 0xDA {
-            end = entropy_end(bytes, end);
-        }
-        segments.push(Segment {
-            offset,
-            marker,
-            name: name_of(marker),
-            bytes: end - offset,
-            label: label_of(marker, body),
-        });
         at = end;
+        let last = segment.marker == 0xD9;
+        walk.note(segment);
+        if last {
+            walk.end = Some(at);
+            break;
+        }
     }
-    (segments, 0, true)
+    walk
 }
 
-fn entropy_end(bytes: &[u8], mut at: usize) -> usize {
+/// The segment that starts at `at` or after fill bytes there, and one past its last byte.
+fn segment_at(bytes: &[u8], at: usize) -> Option<(Segment, usize)> {
+    let mut offset = past_zeros(bytes, at);
+    if bytes.get(offset) != Some(&0xFF) {
+        return None;
+    }
+    while bytes.get(offset + 1) == Some(&0xFF) {
+        offset += 1;
+    }
+    let marker = *bytes.get(offset + 1)?;
+    let after = offset + 2;
+    let (end, label) = if marker == 0xD9 {
+        (after, String::new())
+    } else {
+        let two = bytes.get(after..after + 2)?;
+        let length = usize::from(u16::from_be_bytes([two[0], two[1]])).max(2);
+        let body = bytes.get(after + 2..after + length)?;
+        let end = after + length;
+        let end = if marker == 0xDA {
+            entropy_end(bytes, end)
+        } else {
+            end
+        };
+        (end, label_of(marker, body))
+    };
+    let segment = Segment {
+        offset,
+        marker,
+        name: name_of(marker),
+        bytes: end - offset,
+        label,
+    };
+    Some((segment, end))
+}
+
+/// Where the coded data that starts at `start` ends: at the fill bytes of the next marker or at
+/// the marker itself, or at the end of the file.
+fn entropy_end(bytes: &[u8], start: usize) -> usize {
+    let mut at = start;
     while at + 1 < bytes.len() {
         if bytes[at] == 0xFF && !matches!(bytes[at + 1], 0 | 0xD0..=0xD7 | 0xFF) {
+            // A 0xFF of the coded data is always followed by 0x00, so one right before is fill.
+            while at > start && bytes[at - 1] == 0xFF {
+                at -= 1;
+            }
             return at;
         }
         at += 1;
@@ -210,6 +241,7 @@ const fn name_of(marker: u8) -> &'static str {
         0xC4 => "DHT",
         0xCC => "DAC",
         0xC5..=0xCF => "SOFn",
+        0xD9 => "EOI",
         0xDA => "SOS",
         0xDB => "DQT",
         0xDD => "DRI",

@@ -327,7 +327,8 @@ Fields:
 - `pub subsampling: &'static str`: Chroma subsampling, such as `4:2:0`.
 - `pub quality: Option<u8>`: The IJG quality the luminance table corresponds to, when it is a scaled standard table.
 - `pub scans: usize`: Number of scans.
-- `pub restart_interval: usize`: MCUs per restart interval, 0 for none.
+- `pub restart_interval: usize`: Restart interval of the first scan that codes the luminance, in that scan's MCUs, 0 for
+  none. Another scan of the photo may have another interval.
 - `pub nonzero_ac: usize`: Non-zero AC luminance coefficients of the full blocks.
 - `pub file_bytes: usize`: File size in bytes.
 - `pub extra_images: usize`: Images and data blocks the file holds besides the main one, kept byte for byte when it is
@@ -422,8 +423,9 @@ Variants:
   can have, or has bytes other than padding before a marker inside it. Other programs may
   still show it, filling in or skipping what is wrong; writing is refused, since it could not
   be written back as it is.
-- `JpegProfile`: A JPEG feature that is valid but not supported yet, such as arithmetic coding, or a
-  progressive photo whose scans leave out some bits.
+- `JpegProfile`: A JPEG feature that is valid but not supported yet, such as arithmetic coding, more than
+  ten blocks of all channels in one coding unit, or a progressive photo whose scans leave out
+  some bits.
 - `TrailingData`: The photo holds data after its image, or a field, that the crate does not follow. Opening
   keeps such a photo as found (`AfterImage::AsFound`); the strict setting
   (`Length::Strict`) refuses to write into it with this error, and into a photo
@@ -932,11 +934,17 @@ Fields:
 - `pub file_bytes: usize`: File size in bytes.
 - `pub format: Format`: What its first bytes say it is; the core takes JPEG only for now.
 - `pub coding: Coding`: The coding process.
-- `pub usable: Result<(), StegoError>`: `Ok` when the core can hide in it under the default settings; otherwise why not.
+- `pub usable: Result<(), StegoError>`: `Ok` when the core takes the file as it is built under the default settings; otherwise why
+  not. It says nothing of the room: a flat photo is taken and holds no message, so a host
+  that offers a photo for writing also asks `Cover::capacity` or `crate::fit`.
 - `pub photo: Option<PhotoInfo>`: The facts of an admitted photo.
 - `pub segments: Vec<Segment>`: Every segment in file order.
-- `pub trailing_bytes: usize`: Bytes after the end-of-image marker: extra images, depth maps, vendor trailers.
-- `pub truncated: bool`: Whether the segment list was cut at its limit.
+- `pub trailing_bytes: usize`: Bytes after the end-of-image marker: extra images, depth maps, vendor trailers. 0 also when
+  no end was found, which `complete` tells.
+- `pub truncated: bool`: Whether the segment list was cut at its limit; the other facts do not depend on it.
+- `pub complete: bool`: Whether the walk through the segments reached the end-of-image marker, so that `coding` and
+  `trailing_bytes` say all there is: not in a file that is cut short, damaged or no JPEG, nor
+  past 65,536 segments.
 
 Implements: `Clone`, `Debug`, `PartialEq`.
 
@@ -950,7 +958,8 @@ One marker segment of the file.
 
 Fields:
 
-- `pub offset: usize`: Byte offset of the marker.
+- `pub offset: usize`: Byte offset of the marker: of the last 0xFF before its code. Fill bytes before it (0xFF,
+  which the standard allows, or the zeros some cameras write) belong to no segment.
 - `pub marker: u8`: The marker byte after 0xFF.
 - `pub name: &'static str`: The marker's name, such as `APP1` or `DQT`.
 - `pub bytes: usize`: Bytes of the segment, marker and length included; for a scan, its entropy-coded data too.

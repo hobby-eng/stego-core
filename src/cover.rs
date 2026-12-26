@@ -77,7 +77,8 @@ pub struct PhotoInfo {
     pub quality: Option<u8>,
     /// Number of scans.
     pub scans: usize,
-    /// MCUs per restart interval, 0 for none.
+    /// Restart interval of the first scan that codes the luminance, in that scan's MCUs, 0 for
+    /// none. Another scan of the photo may have another interval.
     pub restart_interval: usize,
     /// Non-zero AC luminance coefficients of the full blocks.
     pub nonzero_ac: usize,

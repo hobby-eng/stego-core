@@ -21,7 +21,7 @@ pub(crate) use container::{Tail, Trailer};
 use edit::Patch;
 use huffman::Huffman;
 use std::ops::Range;
-pub(crate) use syntax::{COEFFICIENTS, Frame, ZIGZAG, past_zeros};
+pub(crate) use syntax::{COEFFICIENTS, Frame, MAX_SEGMENTS, ZIGZAG, past_zeros};
 use syntax::{Plan, Scan};
 
 /// Fewest coded bits a block of a sequential scan can take: one Huffman code for DC and one for AC.
@@ -262,7 +262,8 @@ impl Jpeg {
         &self.bytes
     }
 
-    /// Restart interval of the scan that holds the luminance, in MCUs (0 for none).
+    /// Restart interval of the first scan that codes the luminance, in that scan's MCUs (0 for
+    /// none).
     pub(crate) fn restart_interval(&self) -> usize {
         self.luma_scan().map_or(0, |scan| scan.restart)
     }
@@ -272,6 +273,7 @@ impl Jpeg {
         self.plan.scans.len()
     }
 
+    /// The first scan that codes the luminance; a sequential photo has only one.
     fn luma_scan(&self) -> Option<&Scan> {
         self.plan.scans.get(self.luma_scan_index()?)
     }
