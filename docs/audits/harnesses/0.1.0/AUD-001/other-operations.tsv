@@ -1,0 +1,10 @@
+source	line	form	operation
+lab/src/main.rs	57	CLI	help
+lab/src/main.rs	57	CLI	--help
+lab/src/main.rs	57	CLI	--version
+xtask/src/main.rs	18	developer	cargo xtask api
+xtask/src/main.rs	18	developer	cargo xtask api --check
+wasm/src/lib.rs	57	WASM	known_answers
+wasm/src/lib.rs	72	WASM	round_trip
+wasm/src/lib.rs	125	WASM	memory_limit
+wasm/src/lib.rs	151	WASM	strict_mode

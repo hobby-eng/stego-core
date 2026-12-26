@@ -23,4 +23,4 @@ Report a suspected defect in the public issue tracker, [GitHub Issues](https://g
 
 ## Security reviews
 
-AI-assisted reviews checked the code and its fixes against the workspace's audit procedure; the records identify the revisions and tests used ([audits](docs/audits/TARGETS.md)). An independent human security audit is still outstanding.
+An independent human security audit is still outstanding. The reviews so far were assisted by AI and followed the workspace's audit procedure. A review's report names the revision and the tests it used; reports and their index are kept in `docs/audits/`. [Targets](docs/audits/TARGETS.md) is the plan, not a report: what an audit runs on each system and what a major release's audit reads.
