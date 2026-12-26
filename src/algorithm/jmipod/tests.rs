@@ -256,12 +256,16 @@ fn flat_planes_hit_the_variance_floor() {
     let mut image = sample_plane(4, 3, 31);
     image.coefficients.to_mut().fill(0);
     let all: Vec<u32> = (0..image.coefficients.len() as u32).collect();
-    for (p, fi) in fisher_information(&image, &all).unwrap().iter().enumerate() {
+    let got = fisher_information(&image, &all).unwrap();
+    let reference = super::reference::fisher_information(&image);
+    for (p, (fi, by_formula)) in got.iter().zip(&reference).enumerate() {
         let expected = f64::from(image.quant[p % BLOCK]).powi(4) * 1e20;
-        assert!(
-            ((fi - expected) / expected).abs() < 1e-15,
-            "position {p}: {fi:e}"
-        );
+        for value in [fi, by_formula] {
+            assert!(
+                ((value - expected) / expected).abs() < 1e-15,
+                "position {p}: {value:e}"
+            );
+        }
     }
     let costs = JMiPod
         .costs(&image, &all, &vec![Permitted::Both; all.len()], 100.0)
@@ -280,6 +284,31 @@ fn flat_planes_hit_the_variance_floor() {
     assert!(expected.iter().any(|&e| e > 1e10 && e < 1e20));
     for (g, e) in got.iter().zip(&expected) {
         assert!(((g - e) / e).abs() < 1e-8);
+    }
+}
+
+/// The floor of the variances turns a NaN into itself, so a 0/0 on the way shows only in the
+/// values before it.
+#[test]
+fn the_reference_has_no_hidden_nan_in_a_plane_without_variance_or_almost_none() {
+    let of = |dc: i16, step: u16| {
+        let mut image = sample_plane(3, 2, 31);
+        image.quant = [step; BLOCK];
+        for (i, c) in image.coefficients.to_mut().iter_mut().enumerate() {
+            *c = if i % BLOCK == 0 { dc } else { 0 };
+        }
+        super::reference::residual_and_variances(&image)
+    };
+    let (residual, variance) = of(0, 16);
+    assert!(residual.iter().chain(&variance).all(|&v| v == 0.0));
+    // A plane of one value varies at its right and lower edges alone, beyond which zeros lie.
+    for (dc, step) in [(1, 1), (-1, 1), (1_000, 16)] {
+        let (residual, variance) = of(dc, step);
+        assert!(residual.iter().chain(&variance).all(|v| v.is_finite()));
+        let level = f64::from(dc) * f64::from(step) / 8.0;
+        // Away from the edges each window is flat, and its residual rounds to nothing.
+        assert!(residual[0].abs() <= 1e-12 * level.abs());
+        assert!(residual.iter().any(|r| r.abs() > 0.01 * level.abs()));
     }
 }
 

@@ -403,7 +403,9 @@ fn code_refined_ac(
     Ok(())
 }
 
-/// Whether `table` codes every symbol a scan of `band` could hold.
+/// Whether `table` codes the whole family of symbols of `band`: every run with every size its bit
+/// position allows, those included that a scan of its length or parameters never uses. A table
+/// that lacks one of them, though enough for the photo's own scans, is not taken for a fixed one.
 fn complete(table: &Huffman, band: &Band) -> bool {
     if band.first == 0 {
         return (0..=DC_CATEGORY_MAX).all(|size| table.has(size));

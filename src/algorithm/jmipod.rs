@@ -54,8 +54,9 @@ impl JMiPod {
 
 /// Per-direction change probabilities (`beta[i]` is each of +1 and −1, not their sum) and the
 /// Lagrange multiplier. Wet positions get zero; the payload is met within
-/// `1e-9 · max(payload_bits, 1)` bits. Errors: empty capacity, a bad payload, one-direction policies
-/// and invalid shapes. Uses about 16 bytes per position plus tile buffers.
+/// `1e-9 · max(payload_bits, 1)` bits, or, where the search ends before it gets there, within
+/// `max(1, 1e-6 · payload_bits)` bits, and a wider miss is an error. Errors: empty capacity, a bad
+/// payload or one the search does not reach, one-direction policies and invalid shapes. Uses about 16 bytes per position plus tile buffers.
 pub fn change_probabilities(
     plane: &DctPlane,
     positions: &[u32],

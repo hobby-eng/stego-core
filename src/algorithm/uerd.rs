@@ -1,5 +1,7 @@
 //! UERD costs (Guo, Ni, Su, Chen, Shi, TIFS 2015) for ±1 changes: the quantization step over the
-//! block's energy plus a quarter of its eight neighbours'. A block with zero energy costs infinity.
+//! block's energy plus a quarter of its eight neighbours', the edge blocks repeated. The cost is
+//! infinite where that sum is zero: the block and all eight neighbours without energy. A flat block
+//! beside one with energy has a finite cost.
 //! Matches conseal on four public photos.
 
 use crate::algorithm::juniward::check_positions;
@@ -115,6 +117,18 @@ mod tests {
             (cost - expected).abs() <= 1e-15 * expected,
             "{cost} vs {expected}"
         );
+    }
+
+    #[test]
+    fn a_flat_block_costs_infinity_only_where_no_neighbour_has_energy() {
+        // One coefficient of 2 in the corner block of 4 × 1 blocks: the next block has it as a
+        // neighbour once (rows repeat, so three times with the repeated ones), the last two do not.
+        let p = plane(4, 1, |i| if i == 1 { 2 } else { 0 });
+        let of_block = |b: usize| distortions(&p, &[(b * BLOCK + 9) as u32])[0];
+        let energy = 2.0 * f64::from(p.quant[1]);
+        let beside = f64::from(p.quant[9]) / (0.25 * 3.0 * energy);
+        assert!((of_block(1) - beside).abs() <= 1e-15 * beside);
+        assert!(of_block(2).is_infinite() && of_block(3).is_infinite());
     }
 
     #[test]

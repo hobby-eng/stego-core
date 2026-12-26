@@ -464,7 +464,8 @@ impl Jpeg {
         let window = &interval.windows[window];
         let scan = &self.plan.scans[interval.scan];
         let candidates = moves_in(
-            (&self.plan.frame, scan, window.units.clone()),
+            (&self.plan.frame, scan, &self.padding[interval.scan]),
+            window.units.clone(),
             chroma,
             (prices, moved),
             TRIES,
@@ -541,7 +542,8 @@ impl Jpeg {
         let window = &interval.windows[window];
         let scan = &self.plan.scans[interval.scan];
         let offers = moves_in(
-            (&self.plan.frame, scan, window.units.clone()),
+            (&self.plan.frame, scan, &self.padding[interval.scan]),
+            window.units.clone(),
             chroma,
             (prices, moved),
             WIDE_TRIES,
@@ -701,7 +703,8 @@ fn shuffle<T>(items: &mut [T], random: &mut dyn Random) -> Result<(), StegoError
 /// and never to zero, at a position not yet `moved`. Flat blocks, with fewer than
 /// [`FEWEST_NONZERO`] non-zero AC coefficients, are left alone.
 fn moves_in(
-    (frame, scan, units): (&Frame, &Scan, Range<usize>),
+    (frame, scan, padding): (&Frame, &Scan, &Padding),
+    units: Range<usize>,
     chroma: &[Vec<i16>],
     (prices, moved): (&Prices, &HashSet<(usize, usize)>),
     tries: usize,
@@ -731,7 +734,8 @@ fn moves_in(
             let Ok(mut coded) = <[i16; COEFFICIENTS]>::try_from(values) else {
                 continue;
             };
-            let Some(before) = ac_bits(&coded, ac) else {
+            let zrls = padding.zrls(index + 1, block);
+            let Some(before) = ac_bits(&coded, zrls, ac) else {
                 continue;
             };
             let complexity = uerd::complexity(&priced.energy, priced.size, block);
@@ -744,7 +748,7 @@ fn moves_in(
                         continue;
                     };
                     // A value the table cannot code is no move.
-                    let Some(change) = change_bits(&mut coded, k, step, before, ac) else {
+                    let Some(change) = change_bits(&mut coded, (k, step), before, zrls, ac) else {
                         continue;
                     };
                     let kind = match change.cmp(&0) {
@@ -823,16 +827,16 @@ mod tests {
         luma
     }
 
-    #[test]
-    fn a_zrl_before_a_block_s_end_comes_back_and_takes_either_length() {
-        // An encoder that writes a ZRL right before the end of chroma blocks: old Samsung phones
-        // in a few blocks of a photo, a Polaroid iF045 in four of ten (DEVIATIONS.md J14). Here
-        // the Cb blocks keep their first 40 coefficients, as a coarser encoder leaves them, and
-        // every second one gets a ZRL, each without AC three, the most such a block holds.
+    /// A photo whose encoder writes a ZRL right before the end of `component`'s blocks, and the
+    /// notes of it: old Samsung phones did in a few blocks of a photo, a Polaroid iF045 in four of
+    /// ten (DEVIATIONS.md J14). Here the blocks keep their first 40 coefficients, as a coarser
+    /// encoder leaves them, and every second one gets a ZRL, each without AC three, the most such a
+    /// block holds.
+    fn with_zrls(component: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
         let bytes = photo(0);
         let jpeg = Jpeg::read(bytes.clone()).unwrap();
         let mut owned = jpeg.planes.clone();
-        for block in owned[1].chunks_mut(COEFFICIENTS) {
+        for block in owned[component].chunks_mut(COEFFICIENTS) {
             for &index in &crate::jpeg::ZIGZAG[40..] {
                 block[index] = 0;
             }
@@ -845,22 +849,23 @@ mod tests {
             63 - last
         };
         let mut padding = jpeg.padding[0].clone();
-        let blocks = owned[1].len() / COEFFICIENTS;
+        let blocks = owned[component].len() / COEFFICIENTS;
         let mut noted = 0;
-        for (block, b) in owned[1].chunks(COEFFICIENTS).enumerate() {
+        for (block, b) in owned[component].chunks(COEFFICIENTS).enumerate() {
             let count = match trailing(b) {
                 63 => 3,
                 run if run > 16 && block % 2 == 0 => 1,
                 _ => continue,
             };
-            padding.note_zrls((1, block), count, blocks).unwrap();
+            padding
+                .note_zrls((component, block), count, blocks)
+                .unwrap();
             noted += 1;
         }
         assert!(
             noted > blocks / 8,
             "{noted} of {blocks} blocks, past the earlier limit"
         );
-        let zrls = padding.zrls.clone();
         let scan = &jpeg.plan.scans[0];
         let planes: Vec<&[i16]> = owned.iter().map(Vec::as_slice).collect();
         let coded =
@@ -872,6 +877,12 @@ mod tests {
         ]
         .concat();
         assert_ne!(habit, bytes);
+        (habit, padding.zrls)
+    }
+
+    #[test]
+    fn a_zrl_before_a_block_s_end_comes_back_and_takes_either_length() {
+        let (habit, zrls) = with_zrls(1);
         let read = Jpeg::read(habit.clone()).unwrap();
         assert_eq!(read.padding[0].zrls, zrls);
         let luma = longer(&read, 300);
@@ -884,6 +895,44 @@ mod tests {
         assert_eq!(again.padding[0].zrls, zrls, "the ZRLs stay where they were");
         let new = read.encode(&luma).unwrap();
         assert_eq!(Jpeg::read(new).unwrap().luma(), &luma[..]);
+    }
+
+    /// A value put among a block's last zeros leaves no room for the ZRL its encoder wrote there,
+    /// and the price of the move in bits counts it.
+    #[test]
+    fn the_bits_of_a_move_count_the_zrls_of_its_block() {
+        let (habit, _) = with_zrls(0);
+        let jpeg = Jpeg::read(habit).unwrap();
+        let padding = &jpeg.padding[0];
+        let mut luma = jpeg.luma().to_vec();
+        let place = crate::jpeg::ZIGZAG[60];
+        let noted: Vec<usize> = (0..luma.len() / COEFFICIENTS)
+            .filter(|&block| padding.zrls(0, block) != 0)
+            .collect();
+        assert!(noted.len() > 20, "{} blocks", noted.len());
+        let positions: Vec<u32> = noted
+            .iter()
+            .map(|block| (block * COEFFICIENTS + place) as u32)
+            .collect();
+        let found = jpeg.site_bits(&luma, &positions, &Meter::idle()).unwrap();
+        // What the coder itself writes for the block's AC coefficients.
+        let ac = jpeg.luma_ac().unwrap();
+        let coded = |block: &[i16], zrls| {
+            let mut writer = Writer::counter();
+            encode_block(&mut writer, (ac, ac), &mut i32::from(block[0]), block, zrls).unwrap();
+            writer.bits() as i64
+        };
+        for (&number, found) in noted.iter().zip(found) {
+            let block = &mut luma[number * COEFFICIENTS..][..COEFFICIENTS];
+            let zrls = padding.zrls(0, number);
+            let before = coded(block, zrls);
+            let moved = [1, -1].map(|value| {
+                block[place] = value;
+                coded(block, zrls) - before
+            });
+            block[place] = 0;
+            assert_eq!(found.map(i64::from), moved, "block {number}");
+        }
     }
 
     #[test]
@@ -986,9 +1035,10 @@ mod tests {
         chroma[0][1..COEFFICIENTS].fill(0);
         chroma[0][5] = 3;
         let prices = jpeg.prices(&chroma).unwrap();
-        let (frame, scan) = (&jpeg.plan.frame, &jpeg.plan.scans[0]);
+        let scan = &jpeg.plan.scans[0];
+        let coded = (&jpeg.plan.frame, scan, &jpeg.padding[0]);
         let none = HashSet::new();
-        let moves = moves_in((frame, scan, 0..WINDOW), &chroma, (&prices, &none), TRIES);
+        let moves = moves_in(coded, 0..WINDOW, &chroma, (&prices, &none), TRIES);
         assert_eq!(moves.len(), TRIES);
         assert!(moves.windows(2).all(|w| w[0].0 <= w[1].0));
         let ac = tables(scan, 1).unwrap().1;
@@ -1003,9 +1053,9 @@ mod tests {
             let mut block: [i16; COEFFICIENTS] = chroma[plane][start..start + COEFFICIENTS]
                 .try_into()
                 .unwrap();
-            let before = ac_bits(&block, ac).unwrap();
+            let before = ac_bits(&block, 0, ac).unwrap();
             block[position - start] = new;
-            let after = ac_bits(&block, ac).unwrap();
+            let after = ac_bits(&block, 0, ac).unwrap();
             assert_eq!(change, after as i32 - before as i32);
         }
         // A third shorten the code, a third lengthen it and a third keep its bits.
@@ -1023,7 +1073,7 @@ mod tests {
         // A position moved once is offered no more.
         let moved: HashSet<(usize, usize)> =
             moves.iter().map(|&(_, (p, at, _), _)| (p, at)).collect();
-        let again = moves_in((frame, scan, 0..WINDOW), &chroma, (&prices, &moved), TRIES);
+        let again = moves_in(coded, 0..WINDOW, &chroma, (&prices, &moved), TRIES);
         assert!(
             again
                 .iter()

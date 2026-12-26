@@ -106,7 +106,9 @@ fn decompress(plane: &DctPlane) -> Vec<f64> {
 }
 
 /// `wiener2(X, [2 2])` residual `X − F(X)`: window rows `y, y+1`, columns `x, x+1`, zeros
-/// outside, noise = mean local variance.
+/// outside, noise = mean local variance. In an image of zeros no window varies and the filter's
+/// quotient is 0/0; each sample is then its window's mean, which the filter returns whatever the
+/// gain, so the gain is 0 and nothing is left.
 fn wiener_residual(image: &[f64], width: usize, height: usize) -> Vec<f64> {
     let at = |y: usize, x: usize| {
         if y < height && x < width {
@@ -129,7 +131,12 @@ fn wiener_residual(image: &[f64], width: usize, height: usize) -> Vec<f64> {
         .iter()
         .zip(image)
         .map(|(&(mean, variance), &x)| {
-            let gain = (variance - noise).max(0.0) / variance.max(noise);
+            let scale = variance.max(noise);
+            let gain = if scale > 0.0 {
+                (variance - noise).max(0.0) / scale
+            } else {
+                0.0
+            };
             x - (mean + gain * (x - mean))
         })
         .collect()
@@ -157,12 +164,19 @@ fn pixel_variances(residual: &[f64], width: usize, height: usize) -> Vec<f64> {
         .collect()
 }
 
-/// `FI~` of every coefficient of the plane, in plane order; outside the grid the edge block
-/// repeats.
-pub(super) fn fisher_information(plane: &DctPlane) -> Vec<f64> {
+/// The Wiener residual of the plane's image and the variances of its pixels.
+pub(super) fn residual_and_variances(plane: &DctPlane) -> (Vec<f64>, Vec<f64>) {
     let (width, height) = (plane.blocks_wide * 8, plane.blocks_high * 8);
     let residual = wiener_residual(&decompress(plane), width, height);
     let variance = pixel_variances(&residual, width, height);
+    (residual, variance)
+}
+
+/// `FI~` of every coefficient of the plane, in plane order; outside the grid the edge block
+/// repeats.
+pub(super) fn fisher_information(plane: &DctPlane) -> Vec<f64> {
+    let width = plane.blocks_wide * 8;
+    let (_, variance) = residual_and_variances(plane);
     let blocks = plane.blocks_wide * plane.blocks_high;
     let mut inverse4 = vec![0.0; blocks * BLOCK];
     for b in 0..blocks {

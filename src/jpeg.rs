@@ -273,10 +273,14 @@ impl Jpeg {
     }
 
     fn luma_scan(&self) -> Option<&Scan> {
+        self.plan.scans.get(self.luma_scan_index()?)
+    }
+
+    fn luma_scan_index(&self) -> Option<usize> {
         self.plan
             .scans
             .iter()
-            .find(|scan| scan.selectors.iter().any(|s| s.component == 0))
+            .position(|scan| scan.selectors.iter().any(|s| s.component == 0))
     }
 
     /// The luminance AC Huffman table.
@@ -298,6 +302,8 @@ impl Jpeg {
         meter: &crate::progress::Meter<'_>,
     ) -> Result<Vec<[i16; 2]>, StegoError> {
         let table = self.luma_ac().ok_or(StegoError::Coding)?;
+        let scan = self.luma_scan_index().ok_or(StegoError::Coding)?;
+        let padding = &self.padding[scan];
         let mut out = Vec::new();
         out.try_reserve_exact(positions.len())
             .map_err(|_| StegoError::Memory)?;
@@ -317,15 +323,19 @@ impl Jpeg {
             let before = match last {
                 Some((at, bits)) if at == start => bits,
                 _ => {
-                    let bits = length::ac_bits(&block, table);
+                    let bits =
+                        length::ac_bits(&block, padding.zrls(0, start / COEFFICIENTS), table);
                     last = Some((start, bits));
                     bits
                 }
             };
             let index = position % COEFFICIENTS;
+            let zrls = padding.zrls(0, start / COEFFICIENTS);
             out.push([1, -1].map(|step| {
                 before
-                    .and_then(|before| length::change_bits(&mut block, index, step, before, table))
+                    .and_then(|before| {
+                        length::change_bits(&mut block, (index, step), before, zrls, table)
+                    })
                     .and_then(|bits| i16::try_from(bits).ok())
                     .unwrap_or(length::UNCODABLE)
             }));
@@ -791,8 +801,8 @@ fn put_symbol(writer: &mut Writer, table: &Huffman, symbol: u8) -> Result<(), St
     Ok(())
 }
 
-/// Codes `block` after `prediction`, with `zrls` ZRL symbols before its end where the photo's
-/// encoder wrote them (J14), as many as leave a zero for the end symbol.
+/// Codes `block` after `prediction`, with up to `zrls` ZRL symbols before its end
+/// ([`length::ac_symbols`]).
 fn encode_block(
     writer: &mut Writer,
     (dc, ac): (&Huffman, &Huffman),
@@ -808,30 +818,10 @@ fn encode_block(
     }
     put_symbol(writer, dc, size)?;
     writer.amplitude(difference, size);
-    let mut run = 0;
-    for &index in &ZIGZAG[1..] {
-        let value = i32::from(block[index]);
-        if value == 0 {
-            run += 1;
-            continue;
-        }
-        while run >= ZRL_RUN {
-            put_symbol(writer, ac, ZRL)?;
-            run -= ZRL_RUN;
-        }
-        let size = category(value);
-        if size > AC_CATEGORY_MAX {
-            return Err(StegoError::Coding);
-        }
-        put_symbol(writer, ac, symbol(run, size))?;
-        writer.amplitude(value, size);
-        run = 0;
-    }
-    if run > 0 {
-        for _ in 0..usize::from(zrls).min((run - 1) / ZRL_RUN) {
-            put_symbol(writer, ac, ZRL)?;
-        }
-        put_symbol(writer, ac, EOB)?;
-    }
-    Ok(())
+    length::ac_symbols(block, zrls, |symbol, value| {
+        put_symbol(writer, ac, symbol).ok()?;
+        writer.amplitude(value, symbol & 15);
+        Some(())
+    })
+    .ok_or(StegoError::Coding)
 }

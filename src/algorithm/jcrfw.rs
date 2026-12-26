@@ -118,10 +118,13 @@ impl JCrfw {
         self
     }
 
-    /// Change probabilities, costs and diagnostics per position. The payload is met within
-    /// `1e-9 · max(R, 1)` bits (see [`Solution::entropy_bits`]); zero payload gives `λ = 0`.
-    /// Errors: an invalid plane, wrong positions, one-direction permissions, or a payload that is not
-    /// finite or reaches the ternary capacity. Uses about 24 bytes per position.
+    /// Change probabilities, costs and diagnostics per position. The multiplier is found for a
+    /// payload within `1e-9 · max(R, 1)` bits, or, where the search ends before it gets there,
+    /// within `max(1, 1e-6 · R)` bits; a wider miss is an error. [`Solution::entropy_bits`] is
+    /// what the returned probabilities carry: compare it with the payload. Zero payload gives
+    /// `λ = 0`. Errors: an invalid plane, wrong positions, one-direction permissions, or
+    /// [`CostError::Payload`] for a payload that is negative or not finite, reaches the ternary
+    /// capacity or is not reached by the search. Uses about 24 bytes per position.
     pub fn change_probabilities(
         &self,
         plane: &DctPlane,

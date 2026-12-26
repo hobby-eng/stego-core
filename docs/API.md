@@ -2378,10 +2378,13 @@ pub fn change_probabilities(
 ) -> Result<Solution, CostError>
 ```
 
-Change probabilities, costs and diagnostics per position. The payload is met within
-`1e-9 · max(R, 1)` bits (see `Solution::entropy_bits`); zero payload gives `λ = 0`.
-Errors: an invalid plane, wrong positions, one-direction permissions, or a payload that is not
-finite or reaches the ternary capacity. Uses about 24 bytes per position.
+Change probabilities, costs and diagnostics per position. The multiplier is found for a
+payload within `1e-9 · max(R, 1)` bits, or, where the search ends before it gets there,
+within `max(1, 1e-6 · R)` bits; a wider miss is an error. `Solution::entropy_bits` is
+what the returned probabilities carry: compare it with the payload. Zero payload gives
+`λ = 0`. Errors: an invalid plane, wrong positions, one-direction permissions, or
+`CostError::Payload` for a payload that is negative or not finite, reaches the ternary
+capacity or is not reached by the search. Uses about 24 bytes per position.
 
 Implements: `Clone`, `Copy`, `CostModel`, `Debug`, `Default`.
 
@@ -2442,8 +2445,9 @@ pub fn change_probabilities(
 
 Per-direction change probabilities (`beta[i]` is each of +1 and −1, not their sum) and the
 Lagrange multiplier. Wet positions get zero; the payload is met within
-`1e-9 · max(payload_bits, 1)` bits. Errors: empty capacity, a bad payload, one-direction policies
-and invalid shapes. Uses about 16 bytes per position plus tile buffers.
+`1e-9 · max(payload_bits, 1)` bits, or, where the search ends before it gets there, within
+`max(1, 1e-6 · payload_bits)` bits, and a wider miss is an error. Errors: empty capacity, a bad
+payload or one the search does not reach, one-direction policies and invalid shapes. Uses about 16 bytes per position plus tile buffers.
 
 ### `stego_core::algorithm::jmipod::fisher_information` (function)
 
@@ -2760,7 +2764,8 @@ respected, and zeros treated by `rule`. Fails as `DctPlane::validate` does, and 
 Syndrome-trellis codes (Filler, Judas, Fridrich, TIFS 2011). The binary coder hides bits in the
 parities of cover elements at minimum cost. The ternary coder makes ±1 changes by embedding
 first into the second bit and then into the last one (Algorithm 1 of the paper); the other order
-fails on mostly wet covers.
+fails on mostly wet covers. Each layer is coded at the least cost for its own prices, the second
+given what the first chose; the pair together need not be the cheapest.
 
 ### `stego_core::algorithm::stc::HEIGHT` (constant)
 
@@ -2790,7 +2795,8 @@ Variants:
 
 - `Capacity`: More message bits than the cover can carry.
 - `Infeasible`: No assignment of the changeable elements produces the message (too many wet elements).
-- `Input`: Inputs have mismatched lengths, a zero segment, or invalid costs.
+- `Input`: Inputs have mismatched lengths, a zero segment, or invalid costs; or a search for λ was
+  given a target or a tolerance it cannot meet, or ended at no finite λ of its precision.
 - `Stopped`: The host asked the job to stop.
 
 Implements: `Clone`, `Copy`, `Debug`, `Display`, `Eq`, `Error`, `From`, `PartialEq`.
@@ -2819,7 +2825,9 @@ pub fn binary_embed(
 
 Embeds `message` into the parities `cover` (0 or 1 each) at minimum total `costs`.
 
-`f64::INFINITY` marks an element that must keep its parity; negative costs are allowed.
+`f64::INFINITY` marks an element that must keep its parity; negative costs are allowed. An
+empty message has nothing to carry and leaves the cover as it is, also where a negative cost
+would make a change cheaper than none.
 Returns the stego parities. Fails with `StcError::Input` for costs of another length than
 `cover`, fewer columns than cover elements, a NaN cost, a zero segment or a height outside 1
 to 16, `StcError::Capacity` when the message has more bits than the cover elements, and
@@ -2841,8 +2849,8 @@ pub fn binary_embed_with(
 ```
 
 `binary_embed` with the segments solved on up to `workers` threads, a number the host
-chooses (1 runs everything in the calling thread). The output does not depend on it. Fails
-as `binary_embed` does.
+chooses (1 runs everything in the calling thread). The output does not depend on it. An empty
+message leaves the cover as it is, and the call fails, as in `binary_embed`.
 
 ### `stego_core::algorithm::stc::binary_extract` (function)
 
@@ -2869,7 +2877,10 @@ pub fn column_prefix(bits: &[u8], columns: &[u32], height: usize) -> Vec<u16>
 
 XOR prefixes of the columns of the odd elements: `prefix[j]` is the XOR of
 `columns[i] & mask` over every `i < j` whose `bits[i]` is odd. One pass serves every message
-length that `prefix_extract` then reads.
+length that `prefix_extract` then reads. Only the first `min(bits.len(), columns.len())`
+elements are taken, where `binary_extract` reads nothing without a column for each. The
+prefixes hold 16 bits, so a height outside 1 to 16 is taken as the nearest, the heights the
+coder writes with.
 
 ### `stego_core::algorithm::stc::prefix_extract` (function)
 
@@ -2880,7 +2891,10 @@ pub fn prefix_extract(prefix: &[u16], length: usize, height: usize, segment: usi
 
 `binary_extract` from the XOR prefixes of `column_prefix`: bit `k` is the XOR, over the
 `height` bits before it in its segment, of bit `k − k'` of the XOR of bit `k'`'s columns. Costs
-`O(length · height)` instead of a pass over every element; gives the same bits.
+`O(length · height)` instead of a pass over every element. Gives the same bits as
+`binary_extract` for a height from 1 to 16, with a column for every element and the same
+height, segment and length in all three calls. Above 16, which no writer uses, the two differ:
+this one takes the height as 16, that one reads heights up to 32.
 
 ### `stego_core::algorithm::stc::lsb` (function)
 
@@ -2928,7 +2942,10 @@ pub fn ternary_embed(
 ) -> Result<Ternary, StcError>
 ```
 
-Embeds `message` (one bit per byte) with ±1 changes of `cover` values at minimum cost.
+Embeds `message` (one bit per byte) with ±1 changes of `cover` values, layer by layer: the
+second bits at the least cost of their layer's prices, then the parities at the least cost
+given those. Another choice in the first layer can make the pair cheaper together, so this is
+no minimum over all values that carry the message.
 
 `costs.plus(i)` and `costs.minus(i)` are the costs of `cover[i] + 1` and `cover[i] − 1`;
 `f64::INFINITY` forbids a direction. Columns are generated from `seed`. Fails with
@@ -3001,10 +3018,11 @@ pub fn solve_lambda_near(
 ) -> Result<f64, StcError>
 ```
 
-Finds λ near `guess` to relative precision `tolerance` (a cheaper search for repeated solves
-over slowly changing costs); falls back to `solve_lambda` when `guess` is not usable. Fails
-with `StcError::Capacity` when no λ carries `bits` bits: more than the changeable elements
-can carry.
+Finds λ near `guess` to relative precision `tolerance`, or to neighbouring `f64`s where that
+is coarser (a cheaper search for repeated solves over slowly changing costs); falls back to
+`solve_lambda` when `guess` is not a positive finite number. Fails with `StcError::Input`
+for a `tolerance` that is not a positive finite number, whatever the guess, and otherwise as
+`solve_lambda` does.
 
 ### `stego_core::algorithm::stc::solve_lambda` (function)
 
@@ -3012,9 +3030,11 @@ can carry.
 pub fn solve_lambda(costs: &Costs, bits: f64) -> Result<f64, StcError>
 ```
 
-Finds λ so that the optimal change distribution carries `bits` bits. Fails with
-`StcError::Capacity` when no λ carries them: more bits than the changeable elements can
-carry.
+Finds λ so that the optimal change distribution carries `bits` bits, to a relative precision
+of 1e-9 or to neighbouring `f64`s. Fails with `StcError::Capacity` when no λ carries them:
+as many bits as the changeable elements can carry or more, or fewer than elements without a
+price carry at every λ up to 1e300; and with `StcError::Input` for `bits` that are negative
+or not finite, and when the search ends at no finite λ of that precision.
 
 ### `stego_core::algorithm::stc::solve_lambda_with` (function)
 
@@ -3028,7 +3048,9 @@ Fails as `solve_lambda` does.
 ## `stego_core::algorithm::uerd`
 
 UERD costs (Guo, Ni, Su, Chen, Shi, TIFS 2015) for ±1 changes: the quantization step over the
-block's energy plus a quarter of its eight neighbours'. A block with zero energy costs infinity.
+block's energy plus a quarter of its eight neighbours', the edge blocks repeated. The cost is
+infinite where that sum is zero: the block and all eight neighbours without energy. A flat block
+beside one with energy has a finite cost.
 Matches conseal on four public photos.
 
 ### `stego_core::algorithm::uerd::Uerd` (struct)

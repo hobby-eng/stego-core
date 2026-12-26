@@ -139,6 +139,35 @@ fn solved_lambda_carries_the_payload_to_1e9_and_beta_grows_with_it() {
     }
 }
 
+/// The exact passes alone, started where eight of them cannot reach the answer: the way a photo
+/// would take to the wider accuracy, which none is known to take. From the table's start the same
+/// payloads end within the narrow one.
+#[test]
+fn passes_that_end_early_keep_a_payload_within_a_bit_and_refuse_a_wider_miss() {
+    let ln_fi = [0.0_f64; 1000];
+    let view = View {
+        values: &ln_fi,
+        order: None,
+    };
+    let from = |ln_lambda: f64, payload: f64| {
+        let mut out = vec![0.0; ln_fi.len()];
+        let found = exact(view, payload, ln_lambda, &mut out, Output::Beta)?;
+        let bits: f64 = out.iter().map(|&b| h3(b)).sum();
+        Ok::<_, CostError>((found, (bits - payload).abs()))
+    };
+    for payload in [0.5, 100.0] {
+        let start = table_lambda(view, payload).unwrap();
+        let (_, miss) = from(start, payload).unwrap();
+        assert!(miss <= 2e-9 * payload.max(1.0), "{payload}: {miss:e}");
+    }
+    // Every probability is at its floor there, so half a bit is missed by all of it.
+    let far = -600.0;
+    let (found, miss) = from(far, 0.5).unwrap();
+    assert!(miss > 1e-9 && miss <= 1.0, "{miss:e}");
+    assert!(found > far && found < table_lambda(view, 0.5).unwrap());
+    assert_eq!(from(far, 100.0).unwrap_err(), CostError::Payload);
+}
+
 #[test]
 fn solved_probabilities_satisfy_entropy_and_stationarity() {
     let original = [0.0, 1e-20, 0.0003, 0.1, 1.0, 5.0, 1e10, 1e39];

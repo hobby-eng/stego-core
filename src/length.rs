@@ -8,7 +8,7 @@ use crate::algorithm::stc::{STOP_CHECK, change_probabilities, solve_lambda_by};
 use crate::jpeg::UNCODABLE;
 use crate::progress::Meter;
 
-/// Bound on |κ·Δb|, so that every price stays finite.
+/// Bound on the exponent |κ·Δb + Δb²|, so that every price stays finite.
 const EXPONENT_CAP: f64 = 30.0;
 /// The multiplier κ is sought between -RANGE and RANGE per bit.
 const RANGE: f64 = 4.0;
@@ -81,7 +81,9 @@ fn lambda(
 }
 
 /// The κ at which the expected change in coded bits crosses zero for a fixed λ. It falls as κ
-/// grows: lengthening gets dearer and shortening cheaper.
+/// grows: lengthening gets dearer and shortening cheaper. Where it crosses nowhere between
+/// -[`RANGE`] and [`RANGE`], the answer is the end nearer to zero, and what is left is closed
+/// after coding.
 fn root(
     costs: &Costs,
     bits: &[[i16; 2]],
@@ -107,8 +109,9 @@ fn root(
 }
 
 /// Steers `costs` (lane order; `bits` the coded bits each change adds) so that a record of
-/// `message_bits` is expected to keep the coded length: each price times e^(κ·Δb), κ found with
-/// the coder's own λ, which is then found again under κ. Returns κ.
+/// `message_bits` is expected to keep the coded length: each price times e^(κ·Δb + Δb²)
+/// ([`factor`]), κ found with the coder's own λ, which is then found again under κ, and κ once
+/// more. Returns κ.
 pub(crate) fn steer(
     costs: &mut Costs,
     bits: &[[i16; 2]],

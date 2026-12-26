@@ -1,7 +1,8 @@
 //! Syndrome-trellis codes (Filler, Judas, Fridrich, TIFS 2011). The binary coder hides bits in the
 //! parities of cover elements at minimum cost. The ternary coder makes ±1 changes by embedding
 //! first into the second bit and then into the last one (Algorithm 1 of the paper); the other order
-//! fails on mostly wet covers.
+//! fails on mostly wet covers. Each layer is coded at the least cost for its own prices, the second
+//! given what the first chose; the pair together need not be the cheapest.
 
 use crate::algorithm::model::Costs;
 use crate::progress::{Meter, Stopped};
@@ -43,7 +44,8 @@ pub enum StcError {
     Capacity,
     /// No assignment of the changeable elements produces the message (too many wet elements).
     Infeasible,
-    /// Inputs have mismatched lengths, a zero segment, or invalid costs.
+    /// Inputs have mismatched lengths, a zero segment, or invalid costs; or a search for λ was
+    /// given a target or a tolerance it cannot meet, or ended at no finite λ of its precision.
     Input,
     /// The host asked the job to stop.
     Stopped,
@@ -90,7 +92,9 @@ fn bit_end(k: usize, n: usize, m: usize) -> usize {
 
 /// Embeds `message` into the parities `cover` (0 or 1 each) at minimum total `costs`.
 ///
-/// `f64::INFINITY` marks an element that must keep its parity; negative costs are allowed.
+/// `f64::INFINITY` marks an element that must keep its parity; negative costs are allowed. An
+/// empty message has nothing to carry and leaves the cover as it is, also where a negative cost
+/// would make a change cheaper than none.
 /// Returns the stego parities. Fails with [`StcError::Input`] for costs of another length than
 /// `cover`, fewer columns than cover elements, a NaN cost, a zero segment or a height outside 1
 /// to 16, [`StcError::Capacity`] when the message has more bits than the cover elements, and
@@ -108,8 +112,8 @@ pub fn binary_embed(
 }
 
 /// [`binary_embed`] with the segments solved on up to `workers` threads, a number the host
-/// chooses (1 runs everything in the calling thread). The output does not depend on it. Fails
-/// as [`binary_embed`] does.
+/// chooses (1 runs everything in the calling thread). The output does not depend on it. An empty
+/// message leaves the cover as it is, and the call fails, as in [`binary_embed`].
 pub fn binary_embed_with(
     cover: &[u8],
     costs: &[f64],
@@ -474,7 +478,10 @@ pub fn binary_extract(
 
 /// XOR prefixes of the columns of the odd elements: `prefix[j]` is the XOR of
 /// `columns[i] & mask` over every `i < j` whose `bits[i]` is odd. One pass serves every message
-/// length that [`prefix_extract`] then reads.
+/// length that [`prefix_extract`] then reads. Only the first `min(bits.len(), columns.len())`
+/// elements are taken, where [`binary_extract`] reads nothing without a column for each. The
+/// prefixes hold 16 bits, so a height outside 1 to 16 is taken as the nearest, the heights the
+/// coder writes with.
 #[must_use]
 pub fn column_prefix(bits: &[u8], columns: &[u32], height: usize) -> Vec<u16> {
     // An idle meter never stops.
@@ -516,7 +523,10 @@ pub(crate) fn column_prefix_by(
 
 /// [`binary_extract`] from the XOR prefixes of [`column_prefix`]: bit `k` is the XOR, over the
 /// `height` bits before it in its segment, of bit `k − k'` of the XOR of bit `k'`'s columns. Costs
-/// `O(length · height)` instead of a pass over every element; gives the same bits.
+/// `O(length · height)` instead of a pass over every element. Gives the same bits as
+/// [`binary_extract`] for a height from 1 to 16, with a column for every element and the same
+/// height, segment and length in all three calls. Above 16, which no writer uses, the two differ:
+/// this one takes the height as 16, that one reads heights up to 32.
 #[must_use]
 pub fn prefix_extract(prefix: &[u16], length: usize, height: usize, segment: usize) -> Vec<u8> {
     let height = height.clamp(1, 16);
@@ -615,7 +625,10 @@ fn invalid(costs: &Costs) -> bool {
         .any(|(plus, minus)| plus.is_nan() || plus < 0.0 || minus.is_nan() || minus < 0.0)
 }
 
-/// Embeds `message` (one bit per byte) with ±1 changes of `cover` values at minimum cost.
+/// Embeds `message` (one bit per byte) with ±1 changes of `cover` values, layer by layer: the
+/// second bits at the least cost of their layer's prices, then the parities at the least cost
+/// given those. Another choice in the first layer can make the pair cheaper together, so this is
+/// no minimum over all values that carry the message.
 ///
 /// `costs.plus(i)` and `costs.minus(i)` are the costs of `cover[i] + 1` and `cover[i] − 1`;
 /// `f64::INFINITY` forbids a direction. Columns are generated from `seed`. Fails with
@@ -855,52 +868,50 @@ fn entropy2(p: f64) -> f64 {
     }
 }
 
-/// Finds λ near `guess` to relative precision `tolerance` (a cheaper search for repeated solves
-/// over slowly changing costs); falls back to [`solve_lambda`] when `guess` is not usable. Fails
-/// with [`StcError::Capacity`] when no λ carries `bits` bits: more than the changeable elements
-/// can carry.
+/// Finds λ near `guess` to relative precision `tolerance`, or to neighbouring `f64`s where that
+/// is coarser (a cheaper search for repeated solves over slowly changing costs); falls back to
+/// [`solve_lambda`] when `guess` is not a positive finite number. Fails with [`StcError::Input`]
+/// for a `tolerance` that is not a positive finite number, whatever the guess, and otherwise as
+/// [`solve_lambda`] does.
 pub fn solve_lambda_near(
     costs: &Costs,
     bits: f64,
     guess: f64,
     tolerance: f64,
 ) -> Result<f64, StcError> {
+    check_target(bits)?;
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(StcError::Input);
+    }
     if !(guess.is_finite() && guess > 0.0) {
         return solve_lambda(costs, bits);
     }
-    let payload = |lambda: f64| -> f64 {
-        costs
+    let payload = |lambda: f64| -> Result<f64, StcError> {
+        Ok(costs
             .iter()
             .map(|(p, m)| entropy3(change_probabilities(lambda, p, m)))
-            .sum()
+            .sum())
     };
-    let (mut low, mut high) = (guess, guess);
-    while payload(low) <= bits {
+    let mut low = guess;
+    while payload(low)? <= bits {
         low *= 0.5;
-        if low < 1e-300 {
-            return Err(StcError::Capacity);
+        if low < LAMBDA_MIN {
+            // Prices so high that λ lies below, or more bits than there is room for.
+            low = 0.0;
+            if payload(low)? <= bits {
+                return Err(StcError::Capacity);
+            }
         }
     }
-    while payload(high) > bits {
-        high *= 2.0;
-        if high > 1e300 {
-            return Err(StcError::Capacity);
-        }
-    }
-    while high - low > high * tolerance {
-        let mid = 0.5 * (low + high);
-        if payload(mid) > bits {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    Ok(high)
+    let high = carrying_no_more(&payload, bits, guess)?;
+    halve(&payload, bits, (low, high), (tolerance, HALVINGS))
 }
 
-/// Finds λ so that the optimal change distribution carries `bits` bits. Fails with
-/// [`StcError::Capacity`] when no λ carries them: more bits than the changeable elements can
-/// carry.
+/// Finds λ so that the optimal change distribution carries `bits` bits, to a relative precision
+/// of 1e-9 or to neighbouring `f64`s. Fails with [`StcError::Capacity`] when no λ carries them:
+/// as many bits as the changeable elements can carry or more, or fewer than elements without a
+/// price carry at every λ up to 1e300; and with [`StcError::Input`] for `bits` that are negative
+/// or not finite, and when the search ends at no finite λ of that precision.
 pub fn solve_lambda(costs: &Costs, bits: f64) -> Result<f64, StcError> {
     solve_lambda_with(costs, bits, 1)
 }
@@ -924,39 +935,82 @@ pub(crate) fn solve_lambda_by(
     bits: f64,
     (workers, meter): (usize, &Meter<'_>),
 ) -> Result<f64, StcError> {
-    let payload = |lambda: f64| -> Result<f64, Stopped> {
-        chunked_sum(
+    check_target(bits)?;
+    let payload = |lambda: f64| -> Result<f64, StcError> {
+        Ok(chunked_sum(
             n,
             &|i| {
                 let (plus, minus) = cost(i);
                 entropy3(change_probabilities(lambda, plus, minus))
             },
             (workers, meter),
-        )
+        )?)
     };
     if payload(0.0)? <= bits {
         return Err(StcError::Capacity);
     }
-    let (mut low, mut high) = (0.0_f64, 1.0_f64);
+    let high = carrying_no_more(&payload, bits, 1.0)?;
+    // λ only weighs the costs against each other, and the reader never needs it.
+    halve(&payload, bits, (0.0, high), (1e-9, HALVINGS))
+}
+
+/// The least λ a search near a guess halves down to before it asks λ = 0.
+const LAMBDA_MIN: f64 = 1e-300;
+/// The largest λ a search doubles up to.
+const LAMBDA_MAX: f64 = 1e300;
+/// Halvings of a search's interval: 2,098 reach the least `f64` from the largest, as a search
+/// near a guess may need, and 53 more the neighbours of any number.
+const HALVINGS: usize = 2200;
+
+/// Refuses a number of bits no message has.
+fn check_target(bits: f64) -> Result<(), StcError> {
+    if bits.is_finite() && bits >= 0.0 {
+        Ok(())
+    } else {
+        Err(StcError::Input)
+    }
+}
+
+/// `from` doubled until its payload is at most `bits`.
+fn carrying_no_more(
+    payload: &dyn Fn(f64) -> Result<f64, StcError>,
+    bits: f64,
+    from: f64,
+) -> Result<f64, StcError> {
+    let mut high = from;
     while payload(high)? > bits {
         high *= 2.0;
-        if high > 1e300 {
+        if high > LAMBDA_MAX {
             return Err(StcError::Capacity);
         }
     }
-    for _ in 0..200 {
+    Ok(high)
+}
+
+/// The upper end of `[low, high]`, whose payloads lie above `bits` and at or below it, halved
+/// until its length is at most `tolerance` of that end or the ends are neighbouring `f64`s.
+/// [`StcError::Input`] when `halvings` end first or an end is not finite.
+fn halve(
+    payload: &dyn Fn(f64) -> Result<f64, StcError>,
+    bits: f64,
+    (mut low, mut high): (f64, f64),
+    (tolerance, halvings): (f64, usize),
+) -> Result<f64, StcError> {
+    for _ in 0..halvings {
         let mid = 0.5 * (low + high);
+        if !mid.is_finite() {
+            return Err(StcError::Input);
+        }
+        if high - low <= high * tolerance || mid <= low || mid >= high {
+            return Ok(high);
+        }
         if payload(mid)? > bits {
             low = mid;
         } else {
             high = mid;
         }
-        // λ only weighs the costs against each other, and the reader never needs it.
-        if high - low <= high * 1e-9 {
-            break;
-        }
     }
-    Ok(high)
+    Err(StcError::Input)
 }
 
 #[cfg(test)]
@@ -1382,6 +1436,34 @@ mod tests {
     }
 
     #[test]
+    fn layers_coded_in_turn_can_miss_the_cheapest_pair() {
+        // Two values and two message bits, one in each layer. Every way to move the values by one or
+        // leave them is read back; the cheapest that gives the message costs 2.5. The coder first
+        // takes the cheapest second bits, after which the parities leave it a pair that costs 3.
+        let costs = Costs::new(vec![1.0, 2.0], vec![1.0, 1.5]).unwrap();
+        let (cover, message, seed) = ([0, 0], [1, 0], 7);
+        let coded = ternary_embed(&cover, &costs, &message, seed, SEGMENT_BITS).unwrap();
+        assert_eq!(coded.layer_bits, [1, 1]);
+        let price = |i: usize, value: i32| match value {
+            0 => 0.0,
+            1 => costs.plus(i),
+            _ => costs.minus(i),
+        };
+        let carrying: Vec<([i32; 2], f64)> = (-1..=1)
+            .flat_map(|a| (-1..=1).map(move |b| [a, b]))
+            .filter(|pair| ternary_extract(pair, [1, 1], seed, SEGMENT_BITS) == message)
+            .map(|pair| (pair, price(0, pair[0]) + price(1, pair[1])))
+            .collect();
+        let cheapest = carrying
+            .iter()
+            .map(|&(_, cost)| cost)
+            .fold(f64::INFINITY, f64::min);
+        assert!((cheapest - 2.5).abs() < 1e-12, "{carrying:?}");
+        assert!((coded.distortion - 3.0).abs() < 1e-12, "{coded:?}");
+        assert!(carrying.iter().any(|(pair, _)| pair[..] == coded.stego));
+    }
+
+    #[test]
     fn ternary_stays_close_to_the_bound() {
         let mut rng = Rng(5);
         let (cover, costs) = case(&mut rng, 30_000, false);
@@ -1413,6 +1495,135 @@ mod tests {
         );
     }
 
+    /// `λ · price` at which an element of one allowed direction carries half a bit: ln((1 − p)/p)
+    /// with H(p) = 0.5, computed apart from this code to 40 digits.
+    const HALF_BIT: f64 = 2.090_456_507_088_289;
+
+    fn one_way(price: f64) -> Costs {
+        Costs::new(vec![price], vec![f64::INFINITY]).unwrap()
+    }
+
+    /// A price of 1e100 needs λ near 2e-100, 333 halvings below 1; 200 ended at a λ that carries
+    /// nothing and called it found.
+    #[test]
+    fn a_search_reaches_the_multiplier_of_any_price() {
+        for price in [1e-290, 1e-100, 1.0, 1e100, 1e290, 1e305] {
+            let costs = one_way(price);
+            for lambda in [
+                solve_lambda(&costs, 0.5).unwrap(),
+                solve_lambda_with(&costs, 0.5, 2).unwrap(),
+                solve_lambda_near(&costs, 0.5, 1.0, 1e-9).unwrap(),
+                solve_lambda_near(&costs, 0.5, f64::NAN, 1e-9).unwrap(),
+            ] {
+                let found = lambda * price;
+                assert!((found / HALF_BIT - 1.0).abs() < 3e-9, "{price}: {found}");
+            }
+        }
+    }
+
+    /// Near a guess at the top of its range the search starts from an interval as wide as `f64`
+    /// goes: 1,200 halvings ended before λ near 2e-60 and answered with `Input`.
+    #[test]
+    fn a_search_reaches_a_small_multiplier_from_the_largest_guess() {
+        let lambda = solve_lambda_near(&one_way(1e60), 0.5, 1e300, 1e-9).unwrap();
+        assert!((lambda * 1e60 / HALF_BIT - 1.0).abs() < 3e-9, "{lambda}");
+    }
+
+    #[test]
+    fn a_search_finer_than_f64_ends_at_neighbouring_numbers() {
+        let lambda = solve_lambda_near(&one_way(1.0), 0.5, 1.0, 1e-18).unwrap();
+        assert!((lambda - HALF_BIT).abs() < 4e-15, "{lambda}");
+    }
+
+    #[test]
+    fn a_search_refuses_a_target_or_a_tolerance_it_cannot_meet() {
+        let costs = one_way(1.0);
+        for bits in [f64::NAN, -1.0, f64::INFINITY] {
+            assert_eq!(solve_lambda(&costs, bits), Err(StcError::Input));
+            assert_eq!(solve_lambda_with(&costs, bits, 2), Err(StcError::Input));
+            for guess in [1.0, f64::NAN] {
+                let near = solve_lambda_near(&costs, bits, guess, 1e-6);
+                assert_eq!(near, Err(StcError::Input));
+            }
+        }
+        for tolerance in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            for guess in [1.0, f64::NAN, 0.0] {
+                let near = solve_lambda_near(&costs, 0.5, guess, tolerance);
+                assert_eq!(near, Err(StcError::Input), "{tolerance} {guess}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_tells_a_target_no_multiplier_carries() {
+        // One element of one direction carries at most a bit, and one without a price always one.
+        for (price, bits) in [(1.0, 1.0), (1.0, 2.0), (0.0, 0.5)] {
+            let costs = one_way(price);
+            assert_eq!(solve_lambda(&costs, bits), Err(StcError::Capacity));
+            for guess in [1.0, f64::NAN] {
+                let near = solve_lambda_near(&costs, bits, guess, 1e-6);
+                assert_eq!(near, Err(StcError::Capacity));
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_that_ends_early_or_past_every_number_is_no_answer() {
+        let payload = |lambda| Ok(entropy3(change_probabilities(lambda, 1.0, f64::INFINITY)));
+        let search = |halvings| halve(&payload, 0.5, (0.0, 1024.0), (1e-9, halvings));
+        assert_eq!(search(5), Err(StcError::Input));
+        assert!((search(HALVINGS).unwrap() - HALF_BIT).abs() < 1e-8);
+        // λ lies between the largest `f64` and its half, whose sum is no finite number.
+        let costs = one_way(HALF_BIT / 1.5e308);
+        let near = solve_lambda_near(&costs, 0.5, f64::MAX, 1e-6);
+        assert_eq!(near, Err(StcError::Input));
+    }
+
+    #[test]
+    fn an_empty_message_changes_nothing_at_any_price() {
+        for price in [-1.0, 1.0] {
+            for workers in [1, 2] {
+                let out = binary_embed_with(&[0], &[price], &[], &[1], 10, 128, workers);
+                assert_eq!(out, Ok(vec![0]));
+            }
+            // A bit the cover already gives is written at the least cost: the column has no other.
+            assert_eq!(
+                binary_embed(&[0], &[price], &[0], &[1], 10, 128),
+                Ok(vec![0])
+            );
+        }
+        // The arguments are checked for an empty message as well.
+        for (height, segment) in [(0, 128), (17, 128), (10, 0)] {
+            let out = binary_embed(&[0], &[1.0], &[], &[1], height, segment);
+            assert_eq!(out, Err(StcError::Input));
+        }
+        let nan = binary_embed(&[0], &[f64::NAN], &[], &[1], 10, 128);
+        assert_eq!(nan, Err(StcError::Input));
+    }
+
+    /// Seventeen elements carry seventeen bits, one column each. Only the first is odd, and its
+    /// column has its first and its 17th bit: a reader of height 17 finds the 17th in the last
+    /// message bit, and the prefixes, which hold 16 bits, do not.
+    #[test]
+    fn the_two_readings_part_above_the_height_of_a_prefix() {
+        let mut bits = [0; 17];
+        bits[0] = 1;
+        let mut cols = [1; 17];
+        cols[0] = 1 | 1 << 16;
+        let mut whole = vec![0; 17];
+        whole[0] = 1;
+        let by_prefix =
+            |height| prefix_extract(&column_prefix(&bits, &cols, height), 17, height, 32);
+        assert_eq!(by_prefix(17), whole);
+        assert_eq!(by_prefix(17), by_prefix(16));
+        assert_eq!(binary_extract(&bits, 17, &cols, 16, 32), whole);
+        whole[16] = 1;
+        assert_eq!(binary_extract(&bits, 17, &cols, 17, 32), whole);
+        // With fewer columns than elements one reads nothing and the other the first of them.
+        assert_eq!(binary_extract(&bits, 17, &cols[..3], 10, 32), []);
+        assert_eq!(column_prefix(&bits, &cols[..3], 10), [0, 1, 1, 1]);
+    }
+
     #[test]
     fn prefix_reading_gives_the_bits_of_a_full_pass_for_every_length() {
         let mut rng = Rng(0x5eed);
@@ -1421,13 +1632,14 @@ mod tests {
             (97, 10, 128),
             (5000, 10, 128),
             (5000, 10, SEGMENT_BITS),
+            (5000, 16, SEGMENT_BITS),
             (4096, 7, 5),
             (777, 16, 3),
         ] {
             let bits: Vec<u8> = (0..n).map(|_| (rng.next() & 1) as u8).collect();
             let cols = columns(n, height, rng.next());
             let prefix = column_prefix(&bits, &cols, height);
-            for length in [0, 1, 2, 3, 63, 128, 129, 300, n / 2, n, n + 5] {
+            for length in [0, 1, 2, 3, 63, 128, 129, 300, 1024, 1025, n / 2, n, n + 5] {
                 assert_eq!(
                     prefix_extract(&prefix, length, height, segment),
                     binary_extract(&bits, length, &cols, height, segment),

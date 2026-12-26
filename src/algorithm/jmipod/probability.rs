@@ -14,13 +14,14 @@ pub(crate) const MIN_BETA: f64 = 1e-300;
 /// `ln(1/MIN_BETA − 2)`, the cost of a coefficient at the floor.
 pub(crate) const RHO_MAX: f64 = 690.775_527_898_213_7;
 
-/// Payload accuracy of the result: `|Σ H3 − R| ≤ TOLERANCE · max(R, 1)` bits.
+/// Payload accuracy the exact passes search for: `|Σ H3 − R| ≤ TOLERANCE · max(R, 1)` bits.
 pub(crate) const TOLERANCE: f64 = 1e-9;
 
 /// The table search stops at a quarter of [`TOLERANCE`]; the exact pass then checks.
 const TABLE_TOLERANCE: f64 = 0.25 * TOLERANCE;
 
-/// Requirement 4.6, `max(1 bit, 1e-6 · R)`: accepted only if the exact passes run out.
+/// The wider accuracy, `max(1 bit, REQUIRED · R)`: accepted only where the exact passes end
+/// before [`TOLERANCE`] is met, for the last λ they computed.
 const REQUIRED: f64 = 1e-6;
 
 /// Below `k = ln a` of −40, `ρ = a/3` is exact in `f64` (relative error `a/9`).
@@ -202,7 +203,8 @@ struct Node {
 }
 
 impl Node {
-    /// Exact values from `ρ` and `e^−ρ`: `dρ/dk = ρ/(1 + ρ(1 − 2β))`, `dH3/dρ = −2ρβ(1 − 2β)`.
+    /// Exact values from `ρ` and `e^−ρ`: `dρ/dk = ρ/(1 + ρ(1 − 2β))` and, with `H3` in bits,
+    /// `dH3/dρ = −2ρβ(1 − 2β) / ln 2`.
     fn new(rho: f64, e: f64) -> Self {
         let keep = 1.0 / (1.0 + 2.0 * e);
         let beta = e * keep;
@@ -477,7 +479,9 @@ fn exact_pass(view: View<'_>, ln_lambda: f64, out: &mut [f64], output: Output) -
     (bits.value(), slope.value())
 }
 
-/// Exact passes from the table's `ln λ` until the exact payload is within `TOLERANCE`.
+/// Exact passes from the table's `ln λ` until the exact payload is within `TOLERANCE`. Where
+/// they end first, the last λ they computed is taken if its payload is within the wider
+/// accuracy of `REQUIRED`, and otherwise the payload is refused.
 fn exact(
     view: View<'_>,
     payload: f64,
@@ -505,7 +509,7 @@ fn exact(
         }
         ln_lambda = next;
     }
-    // `out` holds the last evaluated λ; keep it if it still meets requirement 4.6.
+    // `out` holds the last λ computed.
     if miss.abs() <= (REQUIRED * payload).max(1.0) {
         return Ok(evaluated);
     }

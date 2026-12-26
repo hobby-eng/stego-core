@@ -243,6 +243,8 @@ fn solution_carries_the_payload_and_satisfies_the_coupled_condition() {
             assert!((solution.entropy_bits - bits).abs() <= 2e-9 * bits);
             let total: f64 = beta.iter().map(|&b| h3(b)).sum();
             assert!((total - bits).abs() <= 2e-9 * bits, "{bits}: {total}");
+            // The published payload is what the returned probabilities carry.
+            assert!((solution.entropy_bits - total).abs() <= 1e-11 * total);
             // Recompute FI from the final β and check β·FI = λ log2(1/β − 2).
             let selection = Selection::new(&plane, &positions, &permitted).unwrap();
             let coupling =
