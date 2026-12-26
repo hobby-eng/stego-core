@@ -1,7 +1,9 @@
 //! Writes the first inputs of the `cover` target, small photos of the kinds the container follows
 //! (plain, with restart markers, greyscale, an extra image after the main one, a Samsung trailer,
 //! zeros after the image) and the test photo of three scans; and of the `reading` target, a photo
-//! written under the seeded keys of each mode, behind the byte that names the mode.
+//! written under the seeded keys of each mode, behind the byte that names the mode. It stops where
+//! a mode writes nothing or its photo does not read back: a run without that mode's seed would never
+//! open one of its records.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -9,7 +11,7 @@
 )]
 
 use jpeg_encoder::{ColorType, Encoder};
-use stego_core::research::{Plan, write};
+use stego_core::research::{Plan, read_back, write};
 use stego_core::{Cover, Mode, Settings};
 
 /// A textured `width` × `height` photo, in colour or grey, with restart markers every `restart`
@@ -107,9 +109,11 @@ fn main() {
     // written under the seeded keys of each mode, so that the reader opens a record.
     let large = Cover::new(photo(320, 240, true, 0)).unwrap();
     for choice in 0..4 {
-        let Ok(written) = write(&large, &plan(choice)) else {
-            continue;
-        };
+        let plan = plan(choice);
+        let written = write(&large, &plan).expect("each mode writes on this photo at its rate");
+        let new = Cover::new(written.file.clone()).unwrap();
+        let read = read_back(&new, &plan, written.secret_bytes, written.decoy_bytes);
+        assert_eq!(read, Ok(true), "mode {:?}", plan.settings.mode);
         let mut seed = vec![choice];
         seed.extend(&written.file);
         std::fs::write(format!("{reading}/written-{choice}.jpg"), seed).unwrap();

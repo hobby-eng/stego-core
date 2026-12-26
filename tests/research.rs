@@ -10,9 +10,11 @@
 #[path = "support/photos.rs"]
 mod photos;
 
-use photos::photo;
-use stego_core::research::{CodeBench, Plan, WHOLE_LAYER, selection_channel, write};
-use stego_core::{Cover, Mode, Settings, SiteRule, StegoError, Tuning};
+use photos::{photo, photo_bytes};
+use stego_core::research::{CodeBench, Plan, WHOLE_LAYER, read_back, selection_channel, write};
+use stego_core::{
+    Content, CostModel, Cover, Length, Mode, Settings, SiteRule, StegoError, Tuning, fit,
+};
 
 fn plan(mode: Mode, rule: SiteRule, rate: f64, share: f64) -> Plan {
     Plan {
@@ -43,6 +45,15 @@ fn every_mode_writes_a_file_that_reads_back_at_no_less_than_its_rate() {
         let plan = plan(mode, SiteRule::Grow1, 0.1, share);
         let measured = write(&cover, &plan).unwrap();
         assert!(measured.read_back, "{mode:?} {share}");
+        let new = Cover::new(measured.file.clone()).unwrap();
+        let reads = |secret, decoy| read_back(&new, &plan, secret, decoy).unwrap();
+        let (secret, decoy) = (measured.secret_bytes, measured.decoy_bytes);
+        assert!(reads(secret, decoy), "{mode:?} {share}");
+        // A size of 0, or a message of the two left out, is never read back.
+        assert!(!reads(0, None) && !reads(secret, Some(0)), "{mode:?}");
+        if share > 0.0 {
+            assert!(!reads(secret, None) && !reads(0, decoy), "{mode:?}");
+        }
         let bits: usize = measured.records.iter().map(|r| r.bits).sum();
         assert!(
             bits as f64 >= 0.1 * measured.nonzero_ac as f64 * 0.99,
@@ -51,9 +62,50 @@ fn every_mode_writes_a_file_that_reads_back_at_no_less_than_its_rate() {
         // The change list is the difference of the files, and the records counted the same.
         let counted: usize = measured.records.iter().map(|r| r.changes).sum();
         assert_eq!(measured.changes.len(), counted, "{mode:?}");
-        let new = Cover::new(measured.file.clone()).unwrap();
         assert_eq!(new.info().width, cover.info().width);
     }
+}
+
+#[test]
+fn the_standard_mode_reads_its_one_message_whatever_the_share() {
+    let cover = photo(480, 352, 21);
+    let plan = plan(Mode::Standard, SiteRule::Grow1, 0.1, 0.25);
+    let measured = write(&cover, &plan).unwrap();
+    assert!(measured.read_back);
+    assert_eq!(measured.decoy_bytes, None);
+    let new = Cover::new(measured.file).unwrap();
+    assert_eq!(
+        read_back(&new, &plan, measured.secret_bytes, None),
+        Ok(true)
+    );
+}
+
+/// A plan is for one photo, which no threshold can be asked of, as hiding in one photo refuses it.
+#[test]
+fn a_plan_with_a_threshold_is_refused() {
+    let cover = photo(480, 352, 21);
+    let with = |mode, needed| {
+        let mut plan = plan(mode, SiteRule::Grow1, 0.1, 0.0);
+        plan.settings.needed = needed;
+        plan
+    };
+    for (needed, error) in [
+        (None, None),
+        (Some(1), Some(StegoError::Threshold)),
+        (Some(2), Some(StegoError::Threshold)),
+    ] {
+        let plan = with(Mode::Standard, needed);
+        assert_eq!(write(&cover, &plan).err(), error);
+        assert_eq!(CodeBench::new(&cover, &plan).err(), error);
+        assert_eq!(selection_channel(&cover, &plan.settings, 0.1).err(), error);
+        let text = Content::text("x").unwrap();
+        assert_eq!(fit(&[&cover], &plan.settings, &text, None).err(), error);
+    }
+    // A mode the bench has no code for is named first.
+    assert_eq!(
+        CodeBench::new(&cover, &with(Mode::Nested, Some(2))).err(),
+        Some(StegoError::Profile)
+    );
 }
 
 #[test]
@@ -158,13 +210,46 @@ fn the_separate_mode_keeps_each_block_s_share_of_ones_over_both_records() {
 }
 
 #[test]
+fn no_selection_map_is_given_for_a_tuning_the_model_has_no_use_for() {
+    let cover = photo(480, 352, 5);
+    let map = |cost_model| {
+        let settings = Settings {
+            cost_model,
+            tuning: Tuning::parse("sigma=-4").unwrap(),
+            ..Settings::default()
+        };
+        selection_channel(&cover, &settings, 0.05).err()
+    };
+    assert_eq!(map(CostModel::JUniward), None);
+    assert_eq!(map(CostModel::JMiPod), Some(StegoError::Tuning));
+}
+
+/// Unknown data after the image keeps the plainest and the strict setting from writing.
+#[test]
+fn no_selection_map_is_given_for_a_photo_the_writer_refuses() {
+    let bytes = [&photo_bytes(480, 352, 5, 0)[..], b"unknown data"].concat();
+    let cover = Cover::new(bytes).unwrap();
+    for (length, error) in [
+        (Length::Plain, Some(StegoError::NotPlain)),
+        (Length::Strict, Some(StegoError::TrailingData)),
+        (Length::Always, None),
+    ] {
+        let mut plan = plan(Mode::Standard, SiteRule::Grow1, 0.05, 0.0);
+        plan.settings.length = length;
+        assert_eq!(write(&cover, &plan).err(), error, "{}", length.name());
+        let map = selection_channel(&cover, &plan.settings, 0.05).err();
+        assert_eq!(map, error, "{}", length.name());
+    }
+}
+
+#[test]
 fn no_selection_map_is_given_for_a_rate_the_writer_refuses() {
     let cover = photo(320, 240, 25);
     // Under frozen1 only coefficients of magnitude 2 and more move: half a bit per non-zero
     // coefficient is past what they carry.
     assert_eq!(
         selection_channel(&cover, &Settings::default(), 0.5).err(),
-        Some(stego_core::StegoError::MessageLong)
+        Some(StegoError::MessageLong)
     );
 }
 

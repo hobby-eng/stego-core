@@ -12,11 +12,13 @@ use std::process::ExitCode;
 use std::time::Instant;
 use stego_core::algorithm::stc::{HEIGHT, SEGMENT_BITS};
 use stego_core::research::{
-    CodeBench, Measurement, Plan, RecordStats, WHOLE_LAYER, read_back, selection_channel, write,
+    CodeBench, Measurement, PROTOCOL, Plan, RecordStats, WHOLE_LAYER, read_back, selection_channel,
+    write,
 };
-use stego_core::{Cover, Notice, Settings, StegoError};
+use stego_core::{Cover, Notice, Settings, StegoError, inspect};
 
 /// Why the tool stopped.
+#[derive(Debug)]
 enum Failure {
     /// A wrong command line; the text says what is expected.
     Usage(String),
@@ -32,24 +34,42 @@ impl From<StegoError> for Failure {
     }
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Usage(text) => f.write_str(text),
+            Self::Refused(error) => write!(f, "{error}"),
+            Self::File(path, error) => write!(f, "{path}: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
+impl Failure {
+    /// The exit code that tells the kinds apart.
+    const fn code(&self) -> u8 {
+        match self {
+            Self::File(..) => 1,
+            Self::Usage(_) => 2,
+            Self::Refused(_) => 3,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(code) => code,
-        Err(Failure::Usage(text)) => {
-            eprintln!("stego-lab: {text}");
-            ExitCode::from(2)
-        }
-        Err(Failure::Refused(error)) => {
-            println!(
-                "{}",
-                Object::default().text("error", &error.to_string()).finish()
-            );
-            ExitCode::from(3)
-        }
-        Err(Failure::File(path, error)) => {
-            eprintln!("stego-lab: {path}: {error}");
-            ExitCode::from(1)
+        Err(failure) => {
+            // A refusal is a result of the measurement, so it goes where the results go.
+            if matches!(failure, Failure::Refused(_)) {
+                let line = Object::default().text("error", &failure.to_string());
+                println!("{}", line.finish());
+            } else {
+                eprintln!("stego-lab: {failure}");
+            }
+            ExitCode::from(failure.code())
         }
     }
 }
@@ -196,6 +216,7 @@ fn command_selection(args: &[String]) -> Result<ExitCode, Failure> {
             .text("profile", profile_text)
             .num("rate", rate)
             .num("expected_changes", expected)
+            .int("protocol", PROTOCOL)
             .int("coefficients", beta.len() as i128)
             .finish()
     );
@@ -255,6 +276,7 @@ fn command_code(args: &[String]) -> Result<ExitCode, Failure> {
             .text("profile", profile_text)
             .num("rate", plan.rate)
             .int("seed", plan.seed)
+            .int("protocol", PROTOCOL)
             .int("nonzero_ac", bench.nonzero_ac() as i128)
             .int("bits", bench.bits() as i128)
             .int("sites", bench.sites() as i128)
@@ -290,49 +312,67 @@ fn command_admit(files: &[String]) -> Result<ExitCode, Failure> {
         return Err(Failure::Usage(help::usage("admit")));
     }
     for file in files {
-        let line = Object::default().text("file", file);
-        let line = match std::fs::read(file) {
-            Err(error) => line.text("unreadable", &error.to_string()),
-            Ok(bytes) => match Cover::new(bytes) {
-                Err(error) => line.text("refused", &format!("{error:?}")),
-                Ok(cover) => {
-                    let info = cover.info();
-                    let writable = cover
-                        .writable()
-                        .map_or_else(|e| format!("{e:?}"), |()| "yes".to_owned());
-                    // What the default settings do: keep the length, and whether data is kept as found.
-                    let notices = cover.notices(&Settings::default());
-                    let flag = |notice: Notice| {
-                        if notices.contains(&notice) {
-                            "yes"
-                        } else {
-                            "no"
-                        }
-                    };
-                    line.int("extra_images", info.extra_images as i128)
-                        .text("after_image", &format!("{:?}", info.after_image))
-                        .int("file_bytes", info.file_bytes as i128)
-                        .text("writable", &writable)
-                        .text("length_kept", flag(Notice::SameLength))
-                        .text("as_found", flag(Notice::KeptAsFound))
-                        .text("suspect_record", flag(Notice::SuspectRecord))
-                        .text(
-                            "camera_memory",
-                            if info.camera_memory { "yes" } else { "no" },
-                        )
-                        // From the photo itself: a refusal shows no notices.
-                        .text(
-                            "raw_reason",
-                            &cover
-                                .raw_reason()
-                                .map_or_else(|| "none".to_owned(), |r| format!("{r:?}")),
-                        )
-                }
-            },
-        };
-        println!("{}", line.finish());
+        println!("{}", admitted(file, std::fs::read(file)));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The line of `file`, whose bytes are `read`.
+fn admitted(file: &str, read: std::io::Result<Vec<u8>>) -> String {
+    let line = Object::default().text("file", file);
+    let line = match read {
+        Err(error) => line.text("unreadable", &error.to_string()),
+        Ok(bytes) => match Cover::new(bytes) {
+            Err(error) => line.text("refused", &format!("{error:?}")),
+            Ok(cover) => {
+                let info = cover.info();
+                let writable = cover
+                    .writable()
+                    .map_or_else(|e| format!("{e:?}"), |()| "yes".to_owned());
+                // What the default settings do: keep the length, and whether data is kept as found.
+                let notices = cover.notices(&Settings::default());
+                // A photo they refuse has no notices: the flags below say nothing of it.
+                let refused = notices
+                    .is_empty()
+                    .then(|| inspect(cover.bytes()).usable.err())
+                    .flatten();
+                let flag = |notice: Notice| {
+                    if notices.contains(&notice) {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                };
+                line.int("extra_images", info.extra_images as i128)
+                    .text("after_image", &format!("{:?}", info.after_image))
+                    .int("file_bytes", info.file_bytes as i128)
+                    .text("writable", &writable)
+                    .text(
+                        "writable_by_default",
+                        &refused.map_or_else(|| "yes".to_owned(), |e| format!("{e:?}")),
+                    )
+                    .text(
+                        "notices_apply",
+                        if notices.is_empty() { "no" } else { "yes" },
+                    )
+                    .text("length_kept", flag(Notice::SameLength))
+                    .text("as_found", flag(Notice::KeptAsFound))
+                    .text("suspect_record", flag(Notice::SuspectRecord))
+                    .text(
+                        "camera_memory",
+                        if info.camera_memory { "yes" } else { "no" },
+                    )
+                    // From the photo itself: a refusal shows no notices.
+                    .text(
+                        "raw_reason",
+                        &cover
+                            .raw_reason()
+                            .map_or_else(|| "none".to_owned(), |r| format!("{r:?}")),
+                    )
+            }
+        },
+    };
+    line.finish()
 }
 
 /// The changes as `u64` count, then for each `u32` block row, `u32` block column, `u8` position in
@@ -400,10 +440,7 @@ fn report(measured: &Measurement, plan: &Plan, profile_text: &str, seconds: f64)
             }),
         )
         .int("bits", bits as i128)
-        .num(
-            "rate_coded",
-            bits as f64 / measured.nonzero_ac.max(1) as f64,
-        )
+        .num("rate_coded", coded_rate(bits, measured.nonzero_ac))
         .int("changes", measured.changes.len() as i128)
         .text(
             "length_kept",
@@ -428,13 +465,102 @@ fn report(measured: &Measurement, plan: &Plan, profile_text: &str, seconds: f64)
         .int("file_bytes", measured.file.len() as i128)
         .num("seconds", seconds)
         .raw("version", &string(env!("CARGO_PKG_VERSION")))
+        .int("protocol", PROTOCOL)
         .finish()
+}
+
+/// The coded bits per non-zero AC coefficient; without any there is no rate, and the quotient is
+/// no finite number, which the line gives as `null`.
+fn coded_rate(bits: usize, nonzero_ac: usize) -> f64 {
+    bits as f64 / nonzero_ac as f64
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use stego_core::{CostModel, Mode, SiteRule};
+
+    #[test]
+    fn the_admission_line_tells_a_refusal_from_a_photo_without_notices() {
+        let photo = include_bytes!("../../tests/data/progressive.jpg");
+        let line = |bytes: &[u8]| admitted("a.jpg", Ok(bytes.to_vec()));
+        let taken = line(photo);
+        let has = |line: &str, field: &str| assert!(line.contains(field), "{field}: {line}");
+        for field in [
+            r#""writable":"yes""#,
+            r#""writable_by_default":"yes""#,
+            r#""notices_apply":"yes""#,
+            r#""length_kept":"no""#,
+        ] {
+            has(&taken, field);
+        }
+        // Unknown data after the image: a new length is refused for it, and a progressive photo
+        // cannot keep its own, which the default settings ask for.
+        let refused = line(&[&photo[..], b"data of a kind not known"].concat());
+        for field in [
+            r#""writable":"Layout""#,
+            r#""writable_by_default":"LengthNotKept""#,
+            r#""notices_apply":"no""#,
+            r#""after_image":"AsFound""#,
+        ] {
+            has(&refused, field);
+        }
+        // With a sequential photo the same data keeps the length.
+        let kept = [
+            &include_bytes!("../../tests/data/three-scans.jpg")[..],
+            b"data",
+        ]
+        .concat();
+        for field in [
+            r#""writable":"Layout""#,
+            r#""writable_by_default":"yes""#,
+            r#""length_kept":"yes""#,
+            r#""as_found":"yes""#,
+        ] {
+            has(&line(&kept), field);
+        }
+        has(&line(b"text"), r#""refused":"Jpeg""#);
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        has(&admitted("b.jpg", Err(missing)), r#""unreadable":"#);
+    }
+
+    #[test]
+    fn each_failure_has_its_text_and_exit_code() {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        for (failure, text, code) in [
+            (
+                Failure::File("a.jpg".to_owned(), missing),
+                "a.jpg: no such file",
+                1,
+            ),
+            (
+                Failure::Usage("RATE \"x\" is not a number".to_owned()),
+                "RATE \"x\" is not a number",
+                2,
+            ),
+            (
+                Failure::from(StegoError::Stopped),
+                "the job was stopped; nothing was saved",
+                3,
+            ),
+        ] {
+            let error: &dyn std::error::Error = &failure;
+            assert_eq!((error.to_string().as_str(), failure.code()), (text, code));
+        }
+    }
+
+    #[test]
+    fn a_photo_without_coefficients_has_a_null_rate() {
+        let line = |bits, nonzero_ac| {
+            Object::default()
+                .num("rate_coded", coded_rate(bits, nonzero_ac))
+                .finish()
+        };
+        assert_eq!(line(832, 0), r#"{"rate_coded":null}"#);
+        assert_eq!(line(0, 0), r#"{"rate_coded":null}"#);
+        assert_eq!(line(832, 1), r#"{"rate_coded":832}"#);
+        assert_eq!(line(832, 3_328), r#"{"rate_coded":0.25}"#);
+    }
 
     #[test]
     fn a_profile_names_mode_rule_model_and_tuning() {

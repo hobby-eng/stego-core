@@ -20,6 +20,7 @@ use crate::record::{LENGTH_BYTES, bodies, largest_body_bits, largest_body_bytes,
 use crate::report::Layer;
 use crate::reveal::{Reading, Watching, open_inner, open_keys, read};
 use crate::sites::{SiteRule, Sites};
+use crate::threshold::check_needed;
 use crate::tuning::{CLASSES, class_of, coded_pair, mode_counts, move_probabilities, shift_score};
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
@@ -67,17 +68,26 @@ impl Random for Seeded {
     }
 }
 
+/// The version of the rules by which a [`Plan`] gets its records' sizes. Results of different
+/// versions are not mixed. Version 1, which no result names, gave the decoy of the separate mode
+/// what the secret's rounded share left, and could lose a size class to a decimal's binary form.
+pub const PROTOCOL: u32 = 2;
+
 /// One measured write.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
-    /// Mode, rule, cost model and tuning; `needed` and `workers` as for hiding.
+    /// Mode, rule, cost model and tuning; `workers` as for hiding. A plan is for one photo, so
+    /// `needed` is none, and any number there fails with [`StegoError::Threshold`].
     pub settings: Settings,
     /// The coded size: bits per non-zero AC coefficient of the photo. The decoy, or the only
     /// message, takes the smallest size class at or above it (in the separate mode the two records
-    /// share it), so the coded rate is never below the plan's.
+    /// share it), so the coded rate is never below the plan's. A product that exceeds a whole
+    /// number of bits only by the rounding of an `f64` is that number: 0.07 of 19,200 coefficients
+    /// is 1,344 bits.
     pub rate: f64,
     /// In a mode with two messages, the secret's share of the bits. In the separate mode it is a
-    /// share of the whole, and the secret takes the smallest size class at or above it. In the
+    /// share of the whole, and each record takes the smallest size class at or above its own part
+    /// of the plan's bits, counted before any rounding. In the
     /// decoy and nested modes it is a share of the decoy's record, and the secret takes the
     /// largest class at or below it that the decoy can carry. 0 writes one message: in the decoy
     /// and nested modes the decoy alone, with the keys and framing it has beside a secret.
@@ -110,9 +120,13 @@ pub struct RecordStats {
     pub distortion: f64,
     /// The multiplier the expected changes are taken at.
     pub lambda: f64,
-    /// The optimal simulator's changes at that multiplier: the coder's bound.
+    /// The changes the optimal simulator expects at that multiplier and the coder's prices, after
+    /// tuning, balancing and steering: an expectation, no bound. A code may make fewer changes,
+    /// each at a higher price.
     pub expected_changes: f64,
-    /// The optimal simulator's distortion at that multiplier.
+    /// Those changes at the model's costs, the prices `distortion` sums. The simulator is optimal
+    /// at the coder's prices, so where tuning, balancing or steering made these differ from the
+    /// model's, this number bounds no code's `distortion`.
     pub expected_distortion: f64,
     /// Balancing: the expected shift before each round and after the last.
     pub balance: Vec<f64>,
@@ -135,7 +149,7 @@ pub struct Measurement {
     pub full_blocks: (usize, usize),
     /// Whether the new file came out at the exact length of the photo, asked for or not.
     pub length_kept: bool,
-    /// Chroma coefficients moved by one to keep it.
+    /// Chroma AC coefficients moved by one to keep it: a number only, in no list of `changes`.
     pub chroma_changes: usize,
     /// Bytes of the secret's synthetic file; 0 when the file holds a decoy alone.
     pub secret_bytes: usize,
@@ -143,7 +157,9 @@ pub struct Measurement {
     pub decoy_bytes: Option<usize>,
     /// Each record's coder, in writing order.
     pub records: Vec<RecordStats>,
-    /// Every changed coefficient: block row, block column, natural-order position, change.
+    /// Every luminance coefficient the records changed: block row, block column, natural-order
+    /// position, change. What keeping the length moved in the chroma is not listed
+    /// (`chroma_changes`).
     pub changes: Vec<(usize, usize, u8, i8)>,
     /// Expected changes per full block, row by row, over every record.
     pub expected_per_block: Vec<f32>,
@@ -167,11 +183,13 @@ struct Sizes {
 }
 
 /// Writes one file for `plan` and reads it back; a photo the program would not write into is
-/// refused the same way.
+/// refused the same way, and so is a threshold no single photo can have
+/// ([`StegoError::Threshold`]).
 pub fn write(cover: &Cover, plan: &Plan) -> Result<Measurement, StegoError> {
     if !(plan.rate.is_finite() && plan.rate > 0.0 && (0.0..1.0).contains(&plan.share)) {
         return Err(StegoError::Tuning);
     }
+    check_needed(plan.settings.needed, 1)?;
     cover.writable_with(&plan.settings)?;
     let rule = plan.settings.rule();
     let sites = Sites::find(cover.jpeg(), cover.jpeg().luma(), rule);
@@ -206,6 +224,18 @@ fn body_at_least(bits: usize) -> Result<usize, StegoError> {
         .ok_or(StegoError::MessageLong)
 }
 
+/// The smallest whole number of bits at or above `planned`, the product of a plan's rate, a
+/// photo's coefficients and a share. What the few roundings of such a product can add, under four
+/// parts in 2^52, does not count.
+fn whole_bits(planned: f64) -> usize {
+    let below = planned.floor();
+    if planned - below <= planned * (4.0 * f64::EPSILON) {
+        below as usize
+    } else {
+        planned.ceil() as usize
+    }
+}
+
 /// The largest body below the one that holds `bytes` of body.
 fn smaller_body(bytes: usize) -> Result<usize, StegoError> {
     bodies()
@@ -215,7 +245,8 @@ fn smaller_body(bytes: usize) -> Result<usize, StegoError> {
 }
 
 fn sizes(plan: &Plan, nonzero_ac: usize) -> Result<Sizes, StegoError> {
-    let target = (plan.rate * nonzero_ac as f64).ceil() as usize;
+    let planned = plan.rate * nonzero_ac as f64;
+    let target = whole_bits(planned);
     let mut out = Sizes {
         secret: 0,
         decoy: None,
@@ -259,9 +290,10 @@ fn sizes(plan: &Plan, nonzero_ac: usize) -> Result<Sizes, StegoError> {
             }
         }
         Mode::Separate => {
-            let secret = (target as f64 * plan.share).ceil() as usize;
-            out.secret = data_for(body_at_least(secret)?);
-            out.decoy = Some(data_for(body_at_least(target.saturating_sub(secret))?));
+            // Both parts come from the same planned bits, each rounded up on its own.
+            let part = |share: f64| body_at_least(whole_bits(planned * share)).map(data_for);
+            out.secret = part(plan.share)?;
+            out.decoy = Some(part(1.0 - plan.share)?);
         }
     }
     Ok(out)
@@ -515,7 +547,10 @@ fn reads_back(new: &Cover, plan: &Plan, sizes: &Sizes) -> Result<bool, StegoErro
 
 /// Whether the synthetic messages of `plan`, of `secret_bytes` and `decoy_bytes` as a
 /// [`Measurement`] reports them, open from `stego` with the real reader: the check of a file
-/// saved earlier. `Ok(false)` when they do not; fails only as the reader does: with
+/// saved earlier. `Ok(false)` when they do not, and, before any reading, when the sizes leave out
+/// a message the plan writes: none is named, a size is 0, or, with a share above 0, the secret or,
+/// in a mode of two messages, the decoy is missing. So a message left unchecked never counts as
+/// read. The standard mode has one message whatever the share. Fails only as the reader does: with
 /// [`StegoError::Memory`] where the system gives no pages for a message, or
 /// [`StegoError::Crypto`] when deriving a key fails.
 pub fn read_back(
@@ -524,11 +559,13 @@ pub fn read_back(
     secret_bytes: usize,
     decoy_bytes: Option<usize>,
 ) -> Result<bool, StegoError> {
-    let sizes = Sizes {
-        secret: secret_bytes,
-        decoy: decoy_bytes,
-        decoy_bits: None,
-    };
+    let two = plan.share > 0.0 && plan.settings.mode != Mode::Standard;
+    if (secret_bytes == 0 && (plan.share > 0.0 || decoy_bytes.is_none()))
+        || decoy_bytes == Some(0)
+        || (two && decoy_bytes.is_none())
+    {
+        return Ok(false);
+    }
     let covers = [stego];
     let opened = |reading: Reading, label: &[u8], bytes: usize| -> Result<bool, StegoError> {
         let expected = content(plan.seed, label, bytes)?;
@@ -538,12 +575,9 @@ pub fn read_back(
     };
     let work = WorkFactor::default();
     let decoy_keys = Keys::from_seed(plan.seed, DECOY);
-    // A plan with no message has nothing that could read back, and one with a secret share must
-    // name the secret's size: a secret left unchecked never counts as read.
-    let mut all =
-        (sizes.secret > 0 || sizes.decoy.is_some()) && !(plan.share > 0.0 && sizes.secret == 0);
-    if sizes.secret > 0 {
-        let secret = if plan.settings.mode == Mode::Nested && sizes.decoy.is_some() {
+    let mut all = true;
+    if secret_bytes > 0 {
+        let secret = if plan.settings.mode == Mode::Nested && decoy_bytes.is_some() {
             read(&covers, work, false, |cover, _| {
                 open_inner(
                     cover,
@@ -558,9 +592,9 @@ pub fn read_back(
                 open_keys(cover, &keys, Watching::NONE)
             })?
         };
-        all &= opened(secret, SECRET, sizes.secret)?;
+        all &= opened(secret, SECRET, secret_bytes)?;
     }
-    if let Some(bytes) = sizes.decoy {
+    if let Some(bytes) = decoy_bytes {
         let decoy = read(&covers, work, false, |cover, _| {
             open_keys(cover, &decoy_keys, Watching::NONE)
         })?;
@@ -589,8 +623,10 @@ pub fn coefficients(cover: &Cover) -> Vec<i16> {
 /// probability that the plan's main record changes each coefficient, by the writer's own costs,
 /// rule, tuning and balancing, in a fixed order (the analyst knows no key). Full blocks only, row
 /// by row, 64 per block in natural order. Fails with [`StegoError::Tuning`] for a rate that is
-/// not a positive number, [`StegoError::MessageLong`] for a rate the writer would refuse in this
-/// photo, and otherwise as writing the plan's main record does.
+/// not a positive number and for a tuning the cost model has no use for,
+/// [`StegoError::MessageLong`] for a rate the writer would refuse in this
+/// photo, and otherwise, a photo the settings do not write into included, as writing the plan's
+/// main record does.
 pub fn selection_channel(
     cover: &Cover,
     settings: &Settings,
@@ -599,12 +635,12 @@ pub fn selection_channel(
     if !(rate.is_finite() && rate > 0.0) {
         return Err(StegoError::Tuning);
     }
+    check_needed(settings.needed, 1)?;
+    cover.writable_with(settings)?;
     let rule = settings.rule();
     let (jpeg, luma) = (cover.jpeg(), cover.jpeg().luma());
     let sites = Sites::find(jpeg, luma, rule);
-    let bits = record_bits(body_at_least(
-        (rate * sites.nonzero_ac as f64).ceil() as usize
-    )?);
+    let bits = record_bits(body_at_least(whole_bits(rate * sites.nonzero_ac as f64))?);
     // A rate the writer would refuse has no map either.
     if bits > crate::hide::limit_bits(cover, luma, &sites, rule)? {
         return Err(StegoError::MessageLong);
@@ -663,6 +699,60 @@ mod tests {
         assert_eq!(draw(1, b"a"), draw(1, b"a"));
         assert_ne!(draw(1, b"a"), draw(2, b"a"));
         assert_ne!(draw(1, b"a"), draw(1, b"b"));
+    }
+
+    /// The bodies of the plan's records in a photo of `nonzero_ac` coefficients.
+    fn record_bodies(
+        mode: Mode,
+        rate: f64,
+        share: f64,
+        nonzero_ac: usize,
+    ) -> (usize, Option<usize>) {
+        let plan = Plan {
+            settings: Settings {
+                mode,
+                ..Settings::default()
+            },
+            rate,
+            share,
+            seed: 1,
+        };
+        let sizes = sizes(&plan, nonzero_ac).unwrap();
+        // 4 bytes of a body are its length, 21 the part's header, 2 the content's and 1 its name.
+        (sizes.secret + 28, sizes.decoy.map(|bytes| bytes + 28))
+    }
+
+    /// 53,280 × 0.03125 = 1,665 bits, a half of them 832.5: the smallest record of 832 bits (a body
+    /// of 64 bytes) is below it for both messages, and the next, of 960 (80 bytes), is the first at
+    /// or above it.
+    #[test]
+    fn both_records_of_the_separate_mode_reach_their_share() {
+        let bodies = |share, nonzero_ac| record_bodies(Mode::Separate, 0.03125, share, nonzero_ac);
+        assert_eq!(bodies(0.5, 53_280), (80, Some(80)));
+        // 1,664 bits: exactly the smallest record each; 1,696: 848 each.
+        assert_eq!(bodies(0.5, 53_248), (64, Some(64)));
+        assert_eq!(bodies(0.5, 54_272), (80, Some(80)));
+        // 6,656 bits: a quarter is 1,664, a record of 1,856 (192 bytes), the rest 4,992, one of
+        // 5,440 (640 bytes).
+        assert_eq!(bodies(0.25, 212_992), (192, Some(640)));
+    }
+
+    /// 0.07 × 19,200 is 1,344, the record of a body of 128 bytes, though the nearest `f64` to 0.07
+    /// lies above it and so does the product. A rate or a photo that asks for more takes the next
+    /// class, of 160 bytes.
+    #[test]
+    fn a_decimal_rate_that_meets_a_size_class_gives_that_class() {
+        let body = |rate, nonzero_ac| record_bodies(Mode::Standard, rate, 0.0, nonzero_ac).0;
+        let product = |rate: f64| rate * 19_200.0;
+        assert!(product(0.07) > 1_344.0);
+        assert_eq!(body(0.07, 19_200), 128);
+        assert_eq!(body(0.07, 19_201), 160);
+        assert_eq!(body(0.070_000_1, 19_200), 160);
+        assert_eq!(whole_bits(0.0), 0);
+        assert_eq!(whole_bits(0.25), 1);
+        assert_eq!(whole_bits(1_344.0), 1_344);
+        assert_eq!(whole_bits(1_344.000_001), 1_345);
+        assert_eq!(whole_bits(1_343.999_999), 1_344);
     }
 
     #[test]

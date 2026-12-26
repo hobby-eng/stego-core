@@ -16,6 +16,7 @@ use crate::mode::Mode;
 use crate::progress::Meter;
 use crate::report::Layer;
 use crate::sites::Sites;
+use crate::threshold::check_needed;
 use crate::tuning::{coded_pair, move_probabilities};
 
 /// The segment length that makes each layer one trellis, never cut.
@@ -66,6 +67,7 @@ impl CodeBench {
         if !(plan.rate.is_finite() && plan.rate > 0.0) {
             return Err(StegoError::Tuning);
         }
+        check_needed(plan.settings.needed, 1)?;
         cover.writable_with(&plan.settings)?;
         let rule = plan.settings.rule();
         let nonzero_ac = Sites::find(cover.jpeg(), cover.jpeg().luma(), rule).nonzero_ac;

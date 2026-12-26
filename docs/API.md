@@ -3321,6 +3321,16 @@ The stream of `seed` under `label`.
 
 Implements: `Random`.
 
+### `stego_core::research::PROTOCOL` (constant)
+
+```rust
+pub const PROTOCOL: u32 = 2
+```
+
+The version of the rules by which a `Plan` gets its records' sizes. Results of different
+versions are not mixed. Version 1, which no result names, gave the decoy of the separate mode
+what the secret's rounded share left, and could lose a size class to a decimal's binary form.
+
 ### `stego_core::research::Plan` (struct)
 
 ```rust
@@ -3331,12 +3341,16 @@ One measured write.
 
 Fields:
 
-- `pub settings: Settings`: Mode, rule, cost model and tuning; `needed` and `workers` as for hiding.
+- `pub settings: Settings`: Mode, rule, cost model and tuning; `workers` as for hiding. A plan is for one photo, so
+  `needed` is none, and any number there fails with `StegoError::Threshold`.
 - `pub rate: f64`: The coded size: bits per non-zero AC coefficient of the photo. The decoy, or the only
   message, takes the smallest size class at or above it (in the separate mode the two records
-  share it), so the coded rate is never below the plan's.
+  share it), so the coded rate is never below the plan's. A product that exceeds a whole
+  number of bits only by the rounding of an `f64` is that number: 0.07 of 19,200 coefficients
+  is 1,344 bits.
 - `pub share: f64`: In a mode with two messages, the secret's share of the bits. In the separate mode it is a
-  share of the whole, and the secret takes the smallest size class at or above it. In the
+  share of the whole, and each record takes the smallest size class at or above its own part
+  of the plan's bits, counted before any rounding. In the
   decoy and nested modes it is a share of the decoy's record, and the secret takes the
   largest class at or below it that the decoy can carry. 0 writes one message: in the decoy
   and nested modes the decoy alone, with the keys and framing it has beside a secret.
@@ -3365,8 +3379,12 @@ Fields:
 - `pub distortion: f64`: Sum of the model's costs of the changes, before tuning; a site the model prices as
   impossible counts at the cap of 10^12.
 - `pub lambda: f64`: The multiplier the expected changes are taken at.
-- `pub expected_changes: f64`: The optimal simulator's changes at that multiplier: the coder's bound.
-- `pub expected_distortion: f64`: The optimal simulator's distortion at that multiplier.
+- `pub expected_changes: f64`: The changes the optimal simulator expects at that multiplier and the coder's prices, after
+  tuning, balancing and steering: an expectation, no bound. A code may make fewer changes,
+  each at a higher price.
+- `pub expected_distortion: f64`: Those changes at the model's costs, the prices `distortion` sums. The simulator is optimal
+  at the coder's prices, so where tuning, balancing or steering made these differ from the
+  model's, this number bounds no code's `distortion`.
 - `pub balance: Vec<f64>`: Balancing: the expected shift before each round and after the last.
 - `pub kept_round: usize`: The balancing round whose costs were kept, 0 for the costs before balancing.
 
@@ -3388,11 +3406,13 @@ Fields:
 - `pub nonzero_ac: usize`: Non-zero AC coefficients of the photo's full blocks.
 - `pub full_blocks: (usize, usize)`: Full blocks of the luminance: rows, columns.
 - `pub length_kept: bool`: Whether the new file came out at the exact length of the photo, asked for or not.
-- `pub chroma_changes: usize`: Chroma coefficients moved by one to keep it.
+- `pub chroma_changes: usize`: Chroma AC coefficients moved by one to keep it: a number only, in no list of `changes`.
 - `pub secret_bytes: usize`: Bytes of the secret's synthetic file; 0 when the file holds a decoy alone.
 - `pub decoy_bytes: Option<usize>`: Bytes of the decoy's synthetic file, when the plan has one.
 - `pub records: Vec<RecordStats>`: Each record's coder, in writing order.
-- `pub changes: Vec<(usize, usize, u8, i8)>`: Every changed coefficient: block row, block column, natural-order position, change.
+- `pub changes: Vec<(usize, usize, u8, i8)>`: Every luminance coefficient the records changed: block row, block column, natural-order
+  position, change. What keeping the length moved in the chroma is not listed
+  (`chroma_changes`).
 - `pub expected_per_block: Vec<f32>`: Expected changes per full block, row by row, over every record.
 - `pub flows: [[u64; 3]; BOUNDS]`: Moves up and down across each magnitude boundary, and the sum over frequencies of
   |up − down|.
@@ -3409,7 +3429,8 @@ pub fn write(cover: &Cover, plan: &Plan) -> Result<Measurement, StegoError>
 ```
 
 Writes one file for `plan` and reads it back; a photo the program would not write into is
-refused the same way.
+refused the same way, and so is a threshold no single photo can have
+(`StegoError::Threshold`).
 
 ### `stego_core::research::read_back` (function)
 
@@ -3424,7 +3445,10 @@ pub fn read_back(
 
 Whether the synthetic messages of `plan`, of `secret_bytes` and `decoy_bytes` as a
 `Measurement` reports them, open from `stego` with the real reader: the check of a file
-saved earlier. `Ok(false)` when they do not; fails only as the reader does: with
+saved earlier. `Ok(false)` when they do not, and, before any reading, when the sizes leave out
+a message the plan writes: none is named, a size is 0, or, with a share above 0, the secret or,
+in a mode of two messages, the decoy is missing. So a message left unchecked never counts as
+read. The standard mode has one message whatever the share. Fails only as the reader does: with
 `StegoError::Memory` where the system gives no pages for a message, or
 `StegoError::Crypto` when deriving a key fails.
 
@@ -3453,8 +3477,10 @@ The steganalyst's selection channel: for a photo as observed and a declared `rat
 probability that the plan's main record changes each coefficient, by the writer's own costs,
 rule, tuning and balancing, in a fixed order (the analyst knows no key). Full blocks only, row
 by row, 64 per block in natural order. Fails with `StegoError::Tuning` for a rate that is
-not a positive number, `StegoError::MessageLong` for a rate the writer would refuse in this
-photo, and otherwise as writing the plan's main record does.
+not a positive number and for a tuning the cost model has no use for,
+`StegoError::MessageLong` for a rate the writer would refuse in this
+photo, and otherwise, a photo the settings do not write into included, as writing the plan's
+main record does.
 
 ## The stego-lab tool
 
@@ -3467,44 +3493,50 @@ stego-lab write COVER PROFILE RATE SHARE SEED OUT_JPEG OUT_CHANGES OUT_PMAP
     Hides synthetic messages at the planned rate, saves the new photo, its change list and its
     expected changes per block, and prints one JSON line: the plan (payload, seed, profile,
     mode, rule, model, tuning, share), the photo (sites, nonzero_ac, full_blocks as rows and
-    columns), the result (bits, rate_coded, changes, secret_bytes, decoy_bytes or null,
-    read_back, file_bytes, length_kept: yes when the new file came out at the photo's exact
-    length, chroma_changes: chroma coefficients moved to keep it, seconds, version), each
-    record's coder statistics in records (coder, bits, layer_bits, sites, one_way, wet, changes,
-    free, distortion, lambda, expected_changes, expected_distortion, balance, kept_round), and
-    the shift of the coefficient counts (flows, delta, shift). The change list is a u64 count,
-    then for each change a u32 block row, u32 block column, u8 natural-order position and i8
-    change; the expected changes are an f32 per full block, row by row.
+    columns), the result (bits, rate_coded: bits per non-zero AC coefficient, null in a photo
+    without any, changes, secret_bytes, decoy_bytes or null, read_back, file_bytes, length_kept:
+    yes when the new file came out at the photo's exact length, chroma_changes: chroma AC
+    coefficients moved to keep it, which changes and the change list leave out, seconds,
+    version, protocol: the rules of the records' sizes), each record's coder statistics in
+    records (coder, bits, layer_bits, sites, one_way, wet, changes, free, distortion, lambda,
+    expected_changes, expected_distortion, balance, kept_round), and the shift of the
+    coefficient counts (flows, delta, shift). The change list holds the luminance coefficients
+    the records changed: a u64 count, then for each change a u32 block row, u32 block column, u8
+    natural-order position and i8 change; the expected changes are an f32 per full block, row by
+    row.
 
 stego-lab read STEGO PROFILE RATE SHARE SEED SECRET_BYTES DECOY_BYTES|-
     Reads a saved photo back with the real reader and prints {"recovered":true|false};
-    SECRET_BYTES and DECOY_BYTES are write's secret_bytes and decoy_bytes, - for none; with a
-    SHARE above 0 a SECRET_BYTES of 0 never reads as recovered. Exits with 4 when the messages
-    do not read back.
+    SECRET_BYTES and DECOY_BYTES are write's secret_bytes and decoy_bytes, - for none; a size of
+    0, or with a SHARE above 0 a message left out, never reads as recovered. Exits with 4 when
+    the messages do not read back.
 
 stego-lab selection COVER PROFILE RATE OUT_BETA
     Saves the steganalyst's selection channel, an f32 change probability for each coefficient of
     the full blocks (block by block, row by row, 64 in natural order in each), and prints
-    profile, rate, expected_changes and coefficients.
+    profile, rate, expected_changes, protocol and coefficients.
 
 stego-lab code COVER PROFILE RATE SEED HEIGHT/SEGMENT…
     Writes the lone record of a standard or decoy profile in memory, codes its message again on
     the same sites at the same prices with each trellis code named (a height from 1 to 16; a
     segment in message bits, or whole for one trellis per layer), saves nothing, and prints one
-    JSON line: profile, rate, seed, nonzero_ac, bits, sites, lambda, the optimal simulator's
-    expected_changes and expected_distortion at the coder's prices, and in codes for each code
-    its height, segment, changes, distortion, read_back, as_written (true when it changed what
-    the written file changed, as the product's 10/1024 must) and seconds on one thread, or its
-    error. Exits with 4 when a message does not read back or 10/1024 does not come out as
-    written.
+    JSON line: profile, rate, seed, protocol, nonzero_ac, bits, sites, lambda, the optimal
+    simulator's expected_changes and expected_distortion at the coder's prices, and in codes for
+    each code its height, segment, changes, distortion, read_back, as_written (true when it
+    changed what the written file changed, as the product's 10/1024 must) and seconds on one
+    thread, or its error. Exits with 4 when a message does not read back or 10/1024 does not
+    come out as written.
 
 stego-lab admit FILE…
     Prints one JSON line per file: file, then unreadable with the reason, or refused with the
     error's name, or extra_images, after_image, file_bytes, writable (yes; Layout when only a
     record that keeps the length goes in; Metadata when Apple's table of restart places has a
-    form not known; Signed for the camera's own image authentication), length_kept, as_found,
-    suspect_record, raw_reason and camera_memory. An unreadable or refused file is reported in
-    its line and the command still exits with 0.
+    form not known; Signed for the camera's own image authentication; Video for one that XMP
+    declares behind a fault or in a photo kept as found), writable_by_default (yes, or why the
+    default settings refuse the photo), notices_apply (no when they do: length_kept, as_found
+    and suspect_record then say nothing), length_kept, as_found, suspect_record, raw_reason and
+    camera_memory. An unreadable or refused file is reported in its line and the command still
+    exits with 0.
 
 PROFILE is MODE/RULE/MODEL[,KEY=VALUE…]: a mode (standard, decoy, nested, separate), a site
 rule (frozen1, grow1, keep2, full, hfz6, hfz8, hfz10, shrink1, ones10), a cost model (juniward,

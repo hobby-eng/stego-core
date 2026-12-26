@@ -39,6 +39,11 @@ test = false
 doc = false
 bench = false
 
+# `seeds.rs` writes and reads a photo in every mode, minutes without optimization. The targets
+# themselves are built by cargo-fuzz, in release.
+[profile.dev]
+opt-level = 2
+
 [lints.rust]
 unsafe_code = "forbid"
 

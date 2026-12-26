@@ -20,21 +20,22 @@ pub const COMMANDS: [Command; 5] = [
         text: "Hides synthetic messages at the planned rate, saves the new photo, its change list and \
 its expected changes per block, and prints one JSON line: the plan (payload, seed, profile, mode, \
 rule, model, tuning, share), the photo (sites, nonzero_ac, full_blocks as rows and columns), the \
-result (bits, rate_coded, changes, secret_bytes, decoy_bytes or null, read_back, file_bytes, \
+result (bits, rate_coded: bits per non-zero AC coefficient, null in a photo without any, changes, \
+secret_bytes, decoy_bytes or null, read_back, file_bytes, \
 length_kept: yes when the new file came out at the photo's exact length, chroma_changes: chroma \
-coefficients moved to keep it, seconds, version), each record's coder statistics in records \
+AC coefficients moved to keep it, which changes and the change list leave out, seconds, version, protocol: the rules of the records' sizes), each record's coder statistics in records \
 (coder, bits, layer_bits, sites, one_way, wet, changes, free, distortion, lambda, \
 expected_changes, expected_distortion, balance, kept_round), and the shift of the coefficient \
-counts (flows, delta, shift). The change list is a u64 count, then for each change a u32 block \
-row, u32 block column, u8 natural-order position and i8 change; the expected changes are an f32 \
+counts (flows, delta, shift). The change list holds the luminance coefficients the records \
+changed: a u64 count, then for each change a u32 block row, u32 block column, u8 natural-order position and i8 change; the expected changes are an f32 \
 per full block, row by row.",
     },
     Command {
         name: "read",
         arguments: "STEGO PROFILE RATE SHARE SEED SECRET_BYTES DECOY_BYTES|-",
         text: "Reads a saved photo back with the real reader and prints {\"recovered\":true|false}; \
-SECRET_BYTES and DECOY_BYTES are write's secret_bytes and decoy_bytes, - for none; with a SHARE \
-above 0 a SECRET_BYTES of 0 never reads as recovered. Exits with 4 when the messages do not read \
+SECRET_BYTES and DECOY_BYTES are write's secret_bytes and decoy_bytes, - for none; a size of \
+0, or with a SHARE above 0 a message left out, never reads as recovered. Exits with 4 when the messages do not read \
 back.",
     },
     Command {
@@ -42,7 +43,7 @@ back.",
         arguments: "COVER PROFILE RATE OUT_BETA",
         text: "Saves the steganalyst's selection channel, an f32 change probability for each \
 coefficient of the full blocks (block by block, row by row, 64 in natural order in each), and \
-prints profile, rate, expected_changes and coefficients.",
+prints profile, rate, expected_changes, protocol and coefficients.",
     },
     Command {
         name: "code",
@@ -50,7 +51,7 @@ prints profile, rate, expected_changes and coefficients.",
         text: "Writes the lone record of a standard or decoy profile in memory, codes its message \
 again on the same sites at the same prices with each trellis code named (a height from 1 to 16; a \
 segment in message bits, or whole for one trellis per layer), saves nothing, and prints one JSON \
-line: profile, rate, seed, nonzero_ac, bits, sites, lambda, the optimal simulator's \
+line: profile, rate, seed, protocol, nonzero_ac, bits, sites, lambda, the optimal simulator's \
 expected_changes and expected_distortion at the coder's prices, and in codes for each code its \
 height, segment, changes, distortion, read_back, as_written (true when it changed what the \
 written file changed, as the product's 10/1024 must) and seconds on one thread, or its error. \
@@ -62,8 +63,10 @@ Exits with 4 when a message does not read back or 10/1024 does not come out as w
         text: "Prints one JSON line per file: file, then unreadable with the reason, or refused \
 with the error's name, or extra_images, after_image, file_bytes, writable (yes; Layout when only \
 a record that keeps the length goes in; Metadata when Apple's table of restart places has a form \
-not known; Signed for the camera's own image authentication), length_kept, as_found, \
-suspect_record, raw_reason and camera_memory. An unreadable or refused file is reported in its \
+not known; Signed for the camera's own image authentication; Video for one that XMP declares \
+behind a fault or in a photo kept as found), writable_by_default (yes, or why the default settings refuse the photo), \
+notices_apply (no when they do: length_kept, as_found and suspect_record then say nothing), \
+length_kept, as_found, suspect_record, raw_reason and camera_memory. An unreadable or refused file is reported in its \
 line and the command still exits with 0.",
     },
 ];
